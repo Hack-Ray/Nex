@@ -512,7 +512,9 @@ fn repeated_scans_find_the_same_as_full_scans() {
         let worker = PathBuf::from(env::var_os("NEX_CSHARP_WORKER").unwrap());
         fs::read(worker.with_file_name(name)).unwrap()
     };
-    let steps: [(&str, &dyn Fn(), [u64; 2]); 12] = [
+    /// A name, what to do, and how much is analyzed after it: SQL and C#.
+    type Step<'a> = (&'a str, &'a dyn Fn(), [u64; 2]);
+    let steps: [Step; 12] = [
         (
             "changed SQL",
             &|| sandbox.edit("Database/procs/SaveOrder.sql", "0", "1"),
