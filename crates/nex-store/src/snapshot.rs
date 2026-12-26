@@ -48,6 +48,12 @@ pub fn publish(
              schema_name TEXT NOT NULL, name TEXT NOT NULL,
              PRIMARY KEY (snapshot, id)
          );
+         CREATE TABLE IF NOT EXISTS lookup_rules (
+             snapshot INTEGER NOT NULL, id TEXT NOT NULL,
+             default_schema TEXT NOT NULL, folds_case INTEGER NOT NULL,
+             PRIMARY KEY (snapshot, id),
+             FOREIGN KEY (snapshot, id) REFERENCES objects(snapshot, id)
+         );
          CREATE TABLE IF NOT EXISTS edges (
              snapshot INTEGER NOT NULL REFERENCES snapshots(id),
              src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL,
@@ -69,6 +75,7 @@ pub fn publish(
     {
         let sql = "INSERT INTO objects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
         let mut insert = tx.prepare(sql)?;
+        let mut rules = tx.prepare("INSERT INTO lookup_rules VALUES (?, ?, ?, ?)")?;
         for object in &graph.objects {
             if cancelled() {
                 return Ok(None);
@@ -84,6 +91,14 @@ pub fn publish(
                 object.schema,
                 object.name,
             ])?;
+            if !object.database_kind.is_empty() {
+                rules.execute(params![
+                    id,
+                    object.id(),
+                    object.default_schema,
+                    object.folds_case
+                ])?;
+            }
         }
     }
     {
@@ -128,17 +143,40 @@ pub fn read(root: &Path, id: i64) -> Result<Graph> {
 }
 
 fn load(db: &Connection, id: i64) -> Result<Graph> {
-    let mut objects = db.prepare(
-        "SELECT source, language, kind, database_kind, db_name, schema_name, name
-         FROM objects WHERE snapshot = ? ORDER BY id",
+    // Older snapshots have no persisted lookup rules. Keep exact matching for
+    // unknown engines and use the original SQL Server defaults for legacy data.
+    let has_rules: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lookup_rules')",
+        [],
+        |row| row.get(0),
     )?;
+    let sql = if has_rules {
+        "SELECT source, language, kind, database_kind, db_name, schema_name, name,
+                default_schema, folds_case
+         FROM objects LEFT JOIN lookup_rules USING(snapshot, id)
+         WHERE snapshot = ? ORDER BY objects.id"
+    } else {
+        "SELECT source, language, kind, database_kind, db_name, schema_name, name, NULL, NULL
+         FROM objects WHERE snapshot = ? ORDER BY id"
+    };
+    let mut objects = db.prepare(sql)?;
     let objects = objects
         .query_map([id], |r| {
+            let database_kind: String = r.get(3)?;
+            let legacy_sql = database_kind.eq_ignore_ascii_case("sqlserver");
             Ok(Object {
                 source: r.get(0)?,
                 language: r.get(1)?,
                 kind: r.get(2)?,
-                database_kind: r.get(3)?,
+                database_kind,
+                default_schema: r.get::<_, Option<String>>(7)?.unwrap_or_else(|| {
+                    if legacy_sql {
+                        "dbo".into()
+                    } else {
+                        String::new()
+                    }
+                }),
+                folds_case: r.get::<_, Option<bool>>(8)?.unwrap_or(legacy_sql),
                 database: r.get(4)?,
                 schema: r.get(5)?,
                 name: r.get(6)?,

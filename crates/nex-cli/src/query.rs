@@ -1,4 +1,4 @@
-use nex_core::{latest_graph, Graph, Query};
+use nex_core::{config::Config, latest_graph, workspace::Workspace, Graph, Query};
 use std::{env, ffi::OsString, io};
 
 fn usage() -> io::Error {
@@ -8,14 +8,16 @@ fn usage() -> io::Error {
     )
 }
 
-fn resolve(graph: &Graph, value: &str) -> io::Result<String> {
+fn resolve(graph: &Graph, config: &Config, value: &str) -> io::Result<String> {
+    if graph.objects.iter().any(|o| o.id() == value) {
+        return Ok(value.to_owned());
+    }
+    let qualified = value
+        .split_once("::")
+        .map(|(key, name)| (config.id_of(key).unwrap_or(key), name));
     let mut matches = graph.objects.iter().filter(|o| {
-        let qualified = if o.schema.is_empty() {
-            o.name.clone()
-        } else {
-            format!("{}.{}", o.schema, o.name)
-        };
-        o.id() == value || qualified == value || format!("{}::{qualified}", o.source) == value
+        o.matches_name(value)
+            || qualified.is_some_and(|(source, name)| o.source == source && o.matches_name(name))
     });
     let Some(object) = matches.next() else {
         return Err(io::Error::new(io::ErrorKind::NotFound, "unknown object"));
@@ -47,14 +49,18 @@ pub fn run(command: &str, args: &[OsString]) -> io::Result<()> {
     if objects.iter().any(|s| s.is_empty() || s.starts_with("--")) {
         return Err(usage());
     }
-    let graph = latest_graph(&env::current_dir()?)?;
+    let cwd = env::current_dir()?;
+    let graph = latest_graph(&cwd)?;
+    let config = Workspace::open(&cwd)
+        .and_then(|w| w.config())
+        .map_err(io::Error::other)?;
     let query = Query::new(&graph);
     let steps = match (command, objects) {
-        ("deps", [start]) => Some(query.deps(&resolve(&graph, start)?, depth)),
-        ("refs", [start]) => Some(query.refs(&resolve(&graph, start)?, depth)),
+        ("deps", [start]) => Some(query.deps(&resolve(&graph, &config, start)?, depth)),
+        ("refs", [start]) => Some(query.refs(&resolve(&graph, &config, start)?, depth)),
         ("path" | "explain", [from, to]) => {
-            let from = resolve(&graph, from)?;
-            let to = resolve(&graph, to)?;
+            let from = resolve(&graph, &config, from)?;
+            let to = resolve(&graph, &config, to)?;
             if command == "path" {
                 query.path(&from, &to, depth)
             } else {
