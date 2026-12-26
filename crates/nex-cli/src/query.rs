@@ -99,22 +99,7 @@ pub fn run(command: &str, args: &[OsString]) -> io::Result<()> {
     let config = Workspace::open(&cwd)
         .and_then(|w| w.config())
         .map_err(io::Error::other)?;
-    let query = Query::new(&graph);
-    let steps = match (command, objects) {
-        ("deps", [start]) => Some(query.deps(&resolve(&graph, &config, start)?, depth)),
-        ("refs", [start]) => Some(query.refs(&resolve(&graph, &config, start)?, depth)),
-        ("path" | "explain", [from, to]) => {
-            let from = resolve(&graph, &config, from)?;
-            let to = resolve(&graph, &config, to)?;
-            if command == "path" {
-                query.path(&from, &to, depth)
-            } else {
-                query.explain(&from, &to, depth)
-            }
-        }
-        _ => return Err(usage()),
-    }
-    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no path within depth limit"))?;
+    let steps = steps(&graph, &config, command, objects, depth)?;
     for step in steps {
         let edge = step.edge;
         println!(
@@ -128,4 +113,30 @@ pub fn run(command: &str, args: &[OsString]) -> io::Result<()> {
         );
     }
     Ok(())
+}
+
+/// The terminal and MCP share name resolution, traversal and error handling.
+pub fn steps<'a>(
+    graph: &'a Graph,
+    config: &Config,
+    command: &str,
+    objects: &[&str],
+    depth: usize,
+) -> io::Result<Vec<nex_core::Step<'a>>> {
+    let query = Query::new(graph);
+    match (command, objects) {
+        ("deps", [start]) => Some(query.deps(&resolve(graph, config, start)?, depth)),
+        ("refs", [start]) => Some(query.refs(&resolve(graph, config, start)?, depth)),
+        ("path" | "explain", [from, to]) => {
+            let from = resolve(graph, config, from)?;
+            let to = resolve(graph, config, to)?;
+            if command == "path" {
+                query.path(&from, &to, depth)
+            } else {
+                query.explain(&from, &to, depth)
+            }
+        }
+        _ => return Err(usage()),
+    }
+    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no path within depth limit"))
 }
