@@ -417,6 +417,11 @@ INSERT dbo.B SELECT * FROM dbo.A;";
     assert_eq!(result.findings.len(), 1);
     assert_eq!(result.findings[0].code, "parse_error");
     assert_eq!(result.findings[0].line, 5);
+    let detail = &result.findings[0].detail;
+    assert!(detail
+        .strip_prefix("syntax error ")
+        .and_then(|detail| detail.strip_suffix("; only parsed statements are analyzed"))
+        .is_some_and(|number| number.parse::<u32>().is_ok()));
 }
 
 #[test]
@@ -483,10 +488,6 @@ fn syntax_errors_never_quote_the_script() {
     let file = "; the entire file is not analyzed";
     let cases = [
         (script.as_str(), file),
-        (
-            "SELECT 1 FROM secret_word secret_word secret_word",
-            "; this batch is not analyzed",
-        ),
         ("CREATE TABLE dbo.T(i int)\nGO\nSELECT 'secret_word", file),
         ("SELECT * FROM dbo.T\nGO\nSELECT [secret_word", file),
         ("SELECT * FROM dbo.T\nGO\nSELECT \"secret_word", file),
