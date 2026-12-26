@@ -32,7 +32,13 @@ pub fn publish(
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
     let mut db = connect(root, flags)?;
     db.execute_batch("PRAGMA foreign_keys = ON;")?;
-    let tx = db.transaction()?;
+    // Spill uncommitted pages to the WAL, never over the last committed graph.
+    // Check the returned mode: SQLite can decline a journal mode change.
+    let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(Error::InvalidQuery);
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY);
          CREATE TABLE IF NOT EXISTS objects (
@@ -106,6 +112,8 @@ pub fn publish(
 }
 
 /// The ID pins all queries to the same committed version, even during publication.
+/// As with read(), SQLite may need to create WAL sidecars. On read-only media
+/// keep the matching readable -wal and -shm files with the database.
 pub fn latest(root: &Path) -> Result<(i64, Graph)> {
     let db = connect(root, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let sql = "SELECT id FROM snapshots ORDER BY id DESC LIMIT 1";
