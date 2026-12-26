@@ -357,7 +357,7 @@ fn given_a_failed_use_then_only_explicit_databases_are_known_until_the_next_use(
 GO
 CREATE TABLE dbo.Orders(i int)
 GO
-uSe /* comment */ $(Arch)
+CREATE TABLE dbo.Partial(i int); uSe /* comment */ $(Arch)
 GO
 CREATE TABLE dbo.Log(i int)
 GO
@@ -370,38 +370,31 @@ GO
 USE Archive
 GO
 CREATE TABLE dbo.Events(i int)";
-    let mut result = analyze(&[script]).remove(0);
-    let detail = "the current database is unknown after a skipped batch with USE";
-    let errors = result.findings.iter().filter(|f| f.code == "parse_error");
-    assert!(errors.clone().next().is_some());
-    for error in errors {
-        assert_eq!(error.line, 5);
-        assert!(!error.detail.contains("Arch"));
-        assert!(error.detail.ends_with("this batch is not analyzed"));
-    }
-    result.findings.retain(|f| f.code != "parse_error");
-    assert_eq!(
-        describe(&result),
-        [
-            "3 define table Shop/dbo.Orders".to_owned(),
-            format!("7 - ? unknown_database: {detail}"),
-            format!("9 - ? unknown_database: {detail}"),
-            "11 define table Archive/dbo.Audit".to_owned(),
-            "13 - READS Shop/dbo.Orders".to_owned(),
-            "17 define table Archive/dbo.Events".to_owned(),
-        ]
-    );
+    expect(&[(
+        script,
+        &[
+            "3 define table Shop/dbo.Orders",
+            "5 - ? parse_error: syntax error 46010; this batch is not analyzed",
+            "7 - ? unknown_database: the current database is unknown after a skipped batch with USE",
+            "9 - ? unknown_database: the current database is unknown after a skipped batch with USE",
+            "11 define table Archive/dbo.Audit",
+            "13 - READS Shop/dbo.Orders",
+            "17 define table Archive/dbo.Events",
+        ],
+    )]);
 }
 
 #[test]
 #[ignore = "needs the .NET worker"]
 fn given_use_only_in_comments_or_literals_then_an_error_keeps_the_database() {
     let script = "USE Shop\nGO\nSELECT 'USE', [USE] FROM /* USE */\nGO\nSELECT * FROM dbo.Orders";
-    let result = analyze(&[script]).remove(0);
-    assert!(result.findings.iter().any(|f| f.code == "parse_error"));
-    assert_eq!(result.references.len(), 1);
-    assert_eq!(result.references[0].database.as_deref(), Some("Shop"));
-    assert_eq!(result.references[0].name, "Orders");
+    expect(&[(
+        script,
+        &[
+            "4 - ? parse_error: syntax error 46010; this batch is not analyzed",
+            "5 - READS Shop/dbo.Orders",
+        ],
+    )]);
 }
 
 #[test]
