@@ -4,7 +4,9 @@
 //! definitions are collected, then references are resolved with the rules of
 //! [`crate::resolve`]. A reference with no confirmed object becomes a gap.
 
-use crate::analysis::{validate, Analysis, Definition, Fragment, Registry, Unit, MAX_DETAIL};
+use crate::analysis::{
+    validate, Analysis, Definition, Fragment, Reference, Registry, Unit, MAX_DETAIL,
+};
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::resolve::{qualify, quote, resolve_with_rules, Candidate, Resolution};
@@ -214,7 +216,12 @@ impl Scan<'_> {
             self.gap(&object, "no_analyzer", reason.clone(), &entry.file, 1);
             return Ok(false);
         }
+        let analyzer = self.registry.entries[index].analyzer.as_ref();
+        let ends = |e: &&str| name.to_lowercase().ends_with(*e);
+        let binary = analyzer.is_ok_and(|a| a.binaries().iter().any(ends));
+        let shared = analyzer.is_ok_and(|a| a.needs_all_files());
         let text = match files::read(&entry.path) {
+            _ if binary => String::new(),
             Ok(text) => text,
             Err((code, detail)) => {
                 self.gap(&object, code, detail, &entry.file, 1);
@@ -226,20 +233,25 @@ impl Scan<'_> {
             file: entry.file.clone(),
             embedded: None,
         };
-        let unit = Unit {
+        let mut unit = Unit {
             file: entry.file,
             text,
-            parameters: String::new(),
+            ..Unit::default()
         };
+        if shared {
+            unit.source = source.to_owned();
+            unit.path = Some(entry.path);
+        }
         self.queue(index, origin, unit)?;
-        Ok(true)
+        Ok(!binary)
     }
 
     fn queue(&mut self, index: usize, origin: Origin, unit: Unit) -> Result<()> {
         let batch = self.pending.entry(index).or_default();
         batch.0 += unit.text.len();
         batch.1.push((origin, unit));
-        if batch.0 >= BATCH_BYTES {
+        let analyzer = self.registry.entries[index].analyzer.as_ref();
+        if batch.0 >= BATCH_BYTES && !analyzer.is_ok_and(|a| a.needs_all_files()) {
             self.analyze(index)?;
         }
         Ok(())
@@ -313,6 +325,7 @@ impl Scan<'_> {
             file: origin.file.clone(),
             text: fragment.text,
             parameters: fragment.parameters,
+            ..Unit::default()
         };
         self.queue(index, origin, unit)
     }
@@ -414,7 +427,9 @@ impl Scan<'_> {
         }
         let owner = |from: Option<usize>| from.and_then(|i| owners[i].as_ref()).unwrap_or(&base);
 
+        let mut unknown = BTreeSet::new();
         for r in &analysis.references {
+            let file = r.file.as_ref().unwrap_or(file);
             let line = origin.line(r.line);
             let name = Name {
                 database: r.database.as_deref(),
@@ -424,7 +439,7 @@ impl Scan<'_> {
             };
             let found = match rules {
                 Some(rules) => self.locate(index, origin, rules, &name)?,
-                None => index.code(&origin.source, &entry.language, &name),
+                None => index.code(self.config, &origin.source, &entry.language, r),
             };
             match found {
                 Found::One(object) if r.uncertain => {
@@ -433,7 +448,12 @@ impl Scan<'_> {
                     self.gap(owner(r.from), "ambiguous", detail, file, line);
                 }
                 Found::Missing(code, _) if r.uncertain && code != "ambiguous" => {}
+                Found::One(object) if r.incoming => {
+                    self.edge(&object, owner(r.from), &r.kind, file, line);
+                }
                 Found::One(object) => self.edge(owner(r.from), &object, &r.kind, file, line),
+                // Once per caller, not for every use of a library that nobody scans.
+                Found::Missing("unknown_package", _) if !unknown.insert((r.from, &r.package)) => {}
                 Found::Missing(code, detail) => self.gap(owner(r.from), code, detail, file, line),
             }
         }
@@ -572,8 +592,10 @@ struct Index {
     databases: HashMap<(String, String), Databases>,
     /// By database kind and normalized name. Unique and sorted by ID.
     objects: HashMap<(String, String), BTreeMap<String, Object>>,
-    /// By source, language and exact name.
-    code: HashMap<(String, String, String), BTreeMap<String, Object>>,
+    /// By source, language, package and exact name.
+    code: HashMap<[String; 4], BTreeMap<String, Object>>,
+    /// Sources by language and package.
+    packages: HashMap<(String, String), BTreeSet<String>>,
 }
 
 #[derive(Default)]
@@ -601,7 +623,14 @@ impl Index {
                 match rules {
                     None => {
                         let object = code(source, &entry.language, d);
-                        let key = (source.clone(), entry.language.clone(), d.name.clone());
+                        let language = entry.language.clone();
+                        if let Some(package) = &d.package {
+                            let key = (language.clone(), package.clone());
+                            let sources = index.packages.entry(key).or_default();
+                            sources.insert(source.clone());
+                        }
+                        let package = d.package.clone().unwrap_or_default();
+                        let key = [source.clone(), language, package, d.name.clone()];
                         let same = index.code.entry(key).or_default();
                         same.insert(object.id(), object);
                     }
@@ -676,15 +705,42 @@ impl Index {
         (found.clone(), confirmed.collect())
     }
 
-    /// Code is only looked up in its own source; names there have no database rules.
-    fn code(&self, source: &str, language: &str, name: &Name) -> Found {
-        let key = (source.to_owned(), language.to_owned(), name.name.to_owned());
+    /// Names in code have no database rules. Another source is only used when the analyzer
+    /// confirmed it, or when no other source has the package.
+    fn code(&self, config: &Config, source: &str, language: &str, r: &Reference) -> Found {
+        let shown = match &r.package {
+            Some(package) => format!("{} in {package}", r.name),
+            None => r.name.clone(),
+        };
+        let source = match (&r.source, &r.package) {
+            (Some(confirmed), _) => confirmed,
+            (None, None) => source,
+            (None, Some(package)) => {
+                let key = (language.to_owned(), package.clone());
+                let sources: Vec<_> = self.packages.get(&key).into_iter().flatten().collect();
+                match sources.as_slice() {
+                    [one] => *one,
+                    [] => {
+                        let detail = format!("{package}; no source defines it");
+                        return Found::Missing("unknown_package", detail);
+                    }
+                    several => {
+                        let mut names: Vec<_> = several.iter().map(|s| config.name(s)).collect();
+                        names.sort_unstable();
+                        let detail = format!("{shown} may be from {}", names.join(" or "));
+                        return Found::Missing("ambiguous", detail);
+                    }
+                }
+            }
+        };
+        let package = r.package.as_deref().unwrap_or_default();
+        let key = [source, language, package, &r.name].map(str::to_owned);
         let all = self.code.get(&key).into_iter().flat_map(BTreeMap::values);
-        let mut matches = all.filter(|o| name.targets.contains(&o.kind));
+        let mut matches = all.filter(|o| r.targets.contains(&o.kind));
         match (matches.next(), matches.next()) {
             (Some(object), None) => Found::One(object.clone()),
-            (None, _) => Found::Missing("not_found", name.name.to_owned()),
-            _ => Found::Missing("ambiguous", name.name.to_owned()),
+            (None, _) => Found::Missing("not_found", shown),
+            _ => Found::Missing("ambiguous", shown),
         }
     }
 }
@@ -698,5 +754,6 @@ fn describe(config: &Config, object: &Object) -> String {
 }
 
 fn code(source: &str, language: &str, d: &Definition) -> Object {
-    Object::code(source, language, &d.kind, &d.name)
+    let package = d.package.as_deref().unwrap_or_default();
+    Object::packaged(source, language, &d.kind, package, &d.name)
 }

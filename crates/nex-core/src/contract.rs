@@ -80,7 +80,7 @@ fn unit((index, text): (usize, &&str)) -> Unit {
     Unit {
         file: format!("sample/{index}"),
         text: (*text).to_owned(),
-        parameters: String::new(),
+        ..Unit::default()
     }
 }
 
