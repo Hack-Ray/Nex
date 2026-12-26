@@ -182,6 +182,8 @@ added  db::dbo.archiveorder  procs/ArchiveOrder.sql:1
 
 每個物件下方依序是距離、來自哪一張圖、依賴者、關係、被依賴者與位置。
 
+`--json` 列出全部。`changes` 是變更的物件，`dependents` 是所有變更共用的依賴者，每個關係只列一次，並附上兩張圖各自的距離（到最近的變更）與位置。要找某個變更影響誰，從它的 `object` 開始，找出 `uses` 相同的項目，再用這些項目的 `object` 繼續找。變更的 `old` 有位置時走有 `old` 的項目，`new` 有位置時走有 `new` 的項目。
+
 | 變動 | 呼叫端的來源 |
 | --- | --- |
 | `deleted` | 快照中的舊圖 |

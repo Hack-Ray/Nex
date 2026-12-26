@@ -1,7 +1,7 @@
 //! Workspace commands: read arguments, call the settings service, print its report.
 
 use nex_core::error::{Error, Result};
-use nex_core::impact::{impact, Change, Dependent, ImpactReport, Kind, Origin, Place};
+use nex_core::impact::{impact, Change, ImpactReport, Kind, Origin, Place, User};
 use nex_core::printable;
 use nex_core::scan::{scan, scan_full, AnalyzerInfo, GapInfo, ScanReport};
 use nex_core::status::{status, SnapshotEntry, SourceStatus, State, StatusReport};
@@ -449,7 +449,9 @@ fn impact_text(report: &ImpactReport) -> String {
         let files = files.map(|f| format!("  {}  {}", word(f.change), printable(&f.file)));
         lines.extend(shorten(files, SHOWN_FILES, "  "));
     }
-    let changes = report.changes.iter().map(change_text);
+    let users = report.users();
+    let changes = report.changes.iter();
+    let changes = changes.map(|change| change_text(change, &users.of(change)));
     lines.extend(shorten(changes, SHOWN_CHANGES, ""));
     if report.changes.is_empty() {
         lines.push(match report.complete {
@@ -481,7 +483,7 @@ fn impact_text(report: &ImpactReport) -> String {
     lines.join("\n")
 }
 
-fn change_text(change: &Change) -> String {
+fn change_text(change: &Change, users: &[User]) -> String {
     let places = if change.new.is_empty() {
         &change.old
     } else {
@@ -500,24 +502,23 @@ fn change_text(change: &Change) -> String {
         line += &format!("  {}", printable(detail));
     }
     let mut lines = vec![line];
-    let dependents = change.dependents.iter().map(dependent_text);
+    let dependents = users.iter().map(user_text);
     lines.extend(shorten(dependents, SHOWN_DEPENDENTS, "  "));
     lines.join("\n")
 }
 
-fn dependent_text(dependent: &Dependent) -> String {
-    let side = dependent.new.as_ref().or(dependent.old.as_ref());
-    let places = side.map(|side| side.places.as_slice()).unwrap_or_default();
+fn user_text(user: &User) -> String {
+    let dependent = user.dependent;
     let place = |p: &Place| format!("{}:{}", printable(&p.file), p.line);
-    let places: Vec<_> = places.iter().map(place).collect();
-    let graph = match dependent.graph {
+    let places: Vec<_> = user.places().iter().map(place).collect();
+    let graph = match user.graph() {
         Origin::Old => "old",
         Origin::New => "new",
         Origin::Both => "both",
     };
     format!(
         "  {}  {graph}  {}  {} {}  {}",
-        dependent.distance(),
+        user.distance(),
         printable(&dependent.name),
         dependent.relation,
         printable(&dependent.uses_name),

@@ -1,6 +1,6 @@
 use crate::{Edge, Graph};
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 #[derive(Debug)]
 pub struct Step<'a> {
@@ -32,9 +32,35 @@ impl<'a> Query<'a> {
         self.walk(start, depth, true)
     }
 
-    // Expand each object once, retaining all evidence at its shortest distance.
-    fn walk(&self, start: &str, limit: usize, reverse: bool) -> Vec<Step<'a>> {
-        let links = self.links[usize::from(reverse)].get_or_init(|| {
+    /// What uses any of the objects, directly or through others, with the distance to the
+    /// nearest one. It has every relation that [`Self::refs`] gives for each of them.
+    pub fn refs_of_all<'s>(
+        &'s self,
+        starts: impl IntoIterator<Item = &'s str>,
+        limit: usize,
+    ) -> Vec<Step<'a>> {
+        let mut distance: HashMap<&str, usize> = starts.into_iter().map(|id| (id, 0)).collect();
+        let mut queue: VecDeque<_> = distance.keys().copied().collect();
+        let mut steps = Vec::new();
+        while let Some(node) = queue.pop_front() {
+            let depth = distance[node] + 1;
+            if depth > limit {
+                continue;
+            }
+            for &edge in self.links(true).get(node).into_iter().flatten() {
+                steps.push(Step { depth, edge });
+                distance.entry(&edge.from).or_insert_with(|| {
+                    queue.push_back(&edge.from);
+                    depth
+                });
+            }
+        }
+        steps.sort_unstable_by_key(|step| (step.depth, &step.edge.from, step.edge));
+        steps
+    }
+
+    fn links(&self, reverse: bool) -> &Links<'a> {
+        self.links[usize::from(reverse)].get_or_init(|| {
             let mut links = Links::new();
             for edge in &self.graph.edges {
                 if !edge.kind.eq_ignore_ascii_case("CONTAINS") {
@@ -43,7 +69,12 @@ impl<'a> Query<'a> {
                 }
             }
             links
-        });
+        })
+    }
+
+    // Expand each object once, retaining all evidence at its shortest distance.
+    fn walk(&self, start: &str, limit: usize, reverse: bool) -> Vec<Step<'a>> {
+        let links = self.links(reverse);
         let mut distance = BTreeMap::from([(start, 0)]);
         let mut queue = VecDeque::from([start]);
         let mut steps = Vec::new();
@@ -139,6 +170,31 @@ mod tests {
         assert_eq!((refs[1].depth, refs[1].edge.line), (2, 1));
         assert!(query.path("a", "c", 1).is_none());
         assert!(query.explain("folder", "b", 1).is_none());
+    }
+
+    #[test]
+    fn users_of_several_objects_come_once_with_the_nearest_distance() {
+        let edges = vec![
+            edge("a", "b", 1),
+            edge("b", "c", 2),
+            edge("c", "a", 3),
+            edge("d", "a", 4),
+        ];
+        let graph = Graph {
+            objects: vec![],
+            edges,
+            gaps: vec![],
+        };
+        let query = Query::new(&graph);
+        let shown = |starts: &[&'static str], limit| -> Vec<(usize, u32)> {
+            let steps = query.refs_of_all(starts.iter().copied(), limit);
+            steps.iter().map(|s| (s.depth, s.edge.line)).collect()
+        };
+        // With two starts the relation between them still leads to one of them.
+        assert_eq!(shown(&["b", "c"], 1), [(1, 1), (1, 2)]);
+        assert_eq!(shown(&["b", "c"], 9), [(1, 1), (1, 2), (2, 3), (2, 4)]);
+        assert_eq!(shown(&["d"], 9), []);
+        assert_eq!(shown(&["b"], 0), []);
     }
 
     #[test]

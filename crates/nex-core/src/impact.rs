@@ -28,7 +28,7 @@ use crate::workspace::Workspace;
 use crate::{Edge, Graph, Object, Query};
 use nex_store::{Analyses, DefinedAt, Version};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Serialize)]
 pub struct ImpactReport {
@@ -37,6 +37,11 @@ pub struct ImpactReport {
     pub other_bases: Vec<SnapshotEntry>,
     pub sources: Vec<SourceImpact>,
     pub changes: Vec<Change>,
+    /// Everything that uses a changed object, directly or through others. Changes share it:
+    /// each relation is here only once. [`Self::users`] tells whom a single change concerns.
+    pub dependents: Vec<Dependent>,
+    /// The limit for the distance of dependents, if there is one.
+    pub depth: Option<usize>,
     /// What could not be compared. Objects in it are not listed as deleted.
     pub unconfirmed: Vec<Unconfirmed>,
     /// Everything could be compared. Otherwise a change can be missing in `changes`.
@@ -75,11 +80,10 @@ pub struct Change {
     pub reason: Option<String>,
     /// For people.
     pub detail: Option<String>,
-    /// Where the object was and is defined.
+    /// Where the object was and is defined. Its dependents come from the old graph when it
+    /// has an old place, and from the new one when it has a new place.
     pub old: Vec<Place>,
     pub new: Vec<Place>,
-    /// Everything that uses the object, directly or through others.
-    pub dependents: Vec<Dependent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -96,14 +100,14 @@ pub enum Origin {
     Both,
 }
 
-/// One relation on the way to the changed object.
+/// One relation on the way to a changed object.
 #[derive(Debug, Serialize)]
 pub struct Dependent {
     /// Object ID.
     pub object: String,
     pub name: String,
     pub relation: String,
-    /// Object ID and name of what it uses.
+    /// Object ID and name of what it uses: a changed object, or another dependent.
     pub uses: String,
     pub uses_name: String,
     /// The graph that has the relation.
@@ -112,18 +116,109 @@ pub struct Dependent {
     pub new: Option<Evidence>,
 }
 
-impl Dependent {
+#[derive(Debug, Serialize)]
+pub struct Evidence {
+    /// To the nearest changed object.
+    pub distance: usize,
+    pub places: Vec<Place>,
+}
+
+/// One dependent of a single change.
+#[derive(Debug, Clone, Copy)]
+pub struct User<'a> {
+    pub dependent: &'a Dependent,
+    /// Distance to that change in the old and in the new graph.
+    distances: [Option<usize>; 2],
+}
+
+impl<'a> User<'a> {
     pub fn distance(&self) -> usize {
-        let sides = [&self.old, &self.new];
-        let distances = sides.into_iter().flatten().map(|e| e.distance);
+        let distances = self.distances.into_iter().flatten();
         distances.min().unwrap_or_default()
+    }
+
+    /// The graph in which the change concerns it.
+    pub fn graph(&self) -> Origin {
+        origin(self.distances.map(|d| d.is_some()))
+    }
+
+    pub fn places(&self) -> &'a [Place] {
+        let side = match self.graph() {
+            Origin::Old => &self.dependent.old,
+            _ => &self.dependent.new,
+        };
+        side.as_ref().map_or(&[], |side| &side.places)
     }
 }
 
-#[derive(Debug, Serialize)]
-pub struct Evidence {
-    pub distance: usize,
-    pub places: Vec<Place>,
+fn origin([old, new]: [bool; 2]) -> Origin {
+    match (old, new) {
+        (true, true) => Origin::Both,
+        (true, false) => Origin::Old,
+        _ => Origin::New,
+    }
+}
+
+/// The dependents of a report by what they use.
+pub struct Users<'a> {
+    by_used: HashMap<&'a str, Vec<usize>>,
+    all: &'a [Dependent],
+    depth: usize,
+}
+
+impl ImpactReport {
+    pub fn users(&self) -> Users<'_> {
+        let mut by_used: HashMap<_, Vec<_>> = HashMap::new();
+        for (index, d) in self.dependents.iter().enumerate() {
+            by_used.entry(&*d.uses).or_default().push(index);
+        }
+        Users {
+            by_used,
+            all: &self.dependents,
+            depth: self.depth.unwrap_or(usize::MAX),
+        }
+    }
+}
+
+impl<'a> Users<'a> {
+    /// The nearest first.
+    pub fn of(&self, change: &'a Change) -> Vec<User<'a>> {
+        let mut found: BTreeMap<usize, [Option<usize>; 2]> = BTreeMap::new();
+        let in_graph = [
+            |d: &Dependent| d.old.is_some(),
+            |d: &Dependent| d.new.is_some(),
+        ];
+        let starts = [!change.old.is_empty(), !change.new.is_empty()];
+        for side in [0, 1].into_iter().filter(|&side| starts[side]) {
+            let mut distance = HashMap::from([(&*change.object, 0)]);
+            let mut queue = VecDeque::from([&*change.object]);
+            while let Some(node) = queue.pop_front() {
+                let next = distance[node] + 1;
+                let users = self.by_used.get(node).filter(|_| next <= self.depth);
+                for &index in users.into_iter().flatten() {
+                    let dependent = &self.all[index];
+                    if !in_graph[side](dependent) {
+                        continue;
+                    }
+                    let known = distance.entry(&dependent.object).or_insert_with(|| {
+                        queue.push_back(&dependent.object);
+                        next
+                    });
+                    // Only the shortest ways, like in other queries.
+                    if *known == next {
+                        found.entry(index).or_default()[side] = Some(next);
+                    }
+                }
+            }
+        }
+        let user = |(index, distances): (usize, _)| User {
+            dependent: &self.all[index],
+            distances,
+        };
+        let mut users: Vec<_> = found.into_iter().map(user).collect();
+        users.sort_by_key(|u| (u.distance(), &*u.dependent.name, &*u.dependent.uses_name));
+        users
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -214,7 +309,8 @@ pub fn impact(
         &paths,
     );
     comparison.notes(&mut unconfirmed);
-    let changes = comparison.changes(depth);
+    let changes = comparison.changes();
+    let dependents = comparison.dependents(&changes, depth);
     let sources = comparison.sources();
     let sure = changes.iter().all(|c| c.change != Kind::Unconfirmed);
     Ok(ImpactReport {
@@ -226,6 +322,8 @@ pub fn impact(
             .collect(),
         sources,
         changes,
+        dependents,
+        depth: (depth != usize::MAX).then_some(depth),
         unconfirmed: unconfirmed.into_iter().collect(),
     })
 }
@@ -582,12 +680,11 @@ impl<'a> Comparison<'a> {
         same.any(|f| self.old.files.get(&f.source, &f.file).is_none())
     }
 
-    fn changes(&self, depth: usize) -> Vec<Change> {
+    fn changes(&self) -> Vec<Change> {
         let mut found: BTreeMap<String, Change> = BTreeMap::new();
         let mut add = |old: Option<&str>, new: Option<&str>, (change, reason, detail): Finding| {
             let id = new.or(old).unwrap_or_default().to_owned();
-            // A missing object has a graph of its own. An object that exists has one in each.
-            let one = self.change(old, new, change, reason, detail, depth);
+            let one = self.change(old, new, change, reason, detail);
             found.entry(id).or_insert(one);
         };
         for (id, object) in &self.old.objects {
@@ -854,7 +951,6 @@ impl<'a> Comparison<'a> {
         change: Kind,
         reason: Option<String>,
         detail: Option<String>,
-        depth: usize,
     ) -> Change {
         let id = new.or(old).unwrap_or_default();
         let side = if new.is_some() { &self.new } else { &self.old };
@@ -867,65 +963,62 @@ impl<'a> Comparison<'a> {
             detail,
             old: old.map(|id| self.old.places(id)).unwrap_or_default(),
             new: new.map(|id| self.new.places(id)).unwrap_or_default(),
-            dependents: self.dependents(old, new, depth),
         }
     }
 
-    fn dependents(&self, old: Option<&str>, new: Option<&str>, depth: usize) -> Vec<Dependent> {
-        let now = |id: &str| {
-            self.renamed[0]
-                .get(id)
-                .map_or(id, String::as_str)
-                .to_owned()
-        };
-        let mut found: BTreeMap<(String, String, String), [Option<Evidence>; 2]> = BTreeMap::new();
-        let mut add =
-            |index: usize, distance: usize, key: (String, String, String), edge: &Edge| {
-                let sides = found.entry(key).or_default();
-                let evidence = sides[index].get_or_insert_with(|| Evidence {
-                    distance,
-                    places: Vec::new(),
-                });
-                evidence.places.push(Place {
-                    file: edge.file.clone(),
-                    line: edge.line,
-                });
-            };
-        for step in old
-            .map(|id| self.old.query.refs(id, depth))
-            .unwrap_or_default()
-        {
-            let edge = step.edge;
-            let key = (now(&edge.from), edge.kind.clone(), now(&edge.to));
-            add(0, step.depth, key, edge);
+    /// Those of all changes together, so that common callers do not multiply with them.
+    fn dependents(&self, changes: &[Change], depth: usize) -> Vec<Dependent> {
+        fn mapped<'m>(ids: &'m HashMap<String, String>, id: &'m str) -> &'m str {
+            ids.get(id).map_or(id, String::as_str)
         }
-        for step in new
-            .map(|id| self.new.query.refs(id, depth))
-            .unwrap_or_default()
-        {
+        let [now, before] = &self.renamed;
+        let mut found: BTreeMap<(&str, &str, &str), [Option<Evidence>; 2]> = BTreeMap::new();
+        let mut add = |index: usize, distance: usize, key, edge: &Edge| {
+            let sides = found.entry(key).or_default();
+            let evidence = sides[index].get_or_insert_with(|| Evidence {
+                distance,
+                places: Vec::new(),
+            });
+            evidence.places.push(Place {
+                file: edge.file.clone(),
+                line: edge.line,
+            });
+        };
+        let old = changes.iter().filter(|c| !c.old.is_empty());
+        let old = old.map(|c| mapped(before, &c.object));
+        for step in self.old.query.refs_of_all(old, depth) {
             let edge = step.edge;
-            let key = (edge.from.clone(), edge.kind.clone(), edge.to.clone());
-            add(1, step.depth, key, edge);
+            add(
+                0,
+                step.depth,
+                (mapped(now, &edge.from), &*edge.kind, mapped(now, &edge.to)),
+                edge,
+            );
+        }
+        let new = changes.iter().filter(|c| !c.new.is_empty());
+        for step in self.new.query.refs_of_all(new.map(|c| &*c.object), depth) {
+            let edge = step.edge;
+            add(1, step.depth, (&edge.from, &edge.kind, &edge.to), edge);
         }
         let mut all: Vec<_> = found
             .into_iter()
             .map(|((from, relation, to), [old, new])| Dependent {
-                name: self.name(&from),
-                object: from,
-                relation,
-                uses_name: self.name(&to),
-                uses: to,
-                graph: match (&old, &new) {
-                    (Some(_), Some(_)) => Origin::Both,
-                    (Some(_), None) => Origin::Old,
-                    _ => Origin::New,
-                },
+                name: self.name(from),
+                object: from.to_owned(),
+                relation: relation.to_owned(),
+                uses_name: self.name(to),
+                uses: to.to_owned(),
+                graph: origin([old.is_some(), new.is_some()]),
                 old,
                 new,
             })
             .collect();
         all.sort_by(|a, b| {
-            let key = |d: &Dependent| (d.distance(), d.name.clone(), d.uses_name.clone());
+            let distance = |d: &Dependent| {
+                let sides = [&d.old, &d.new].into_iter().flatten();
+                sides.map(|e| e.distance).min()
+            };
+            let key = |d| (distance(d), &*d.name, &*d.uses_name);
             key(a).cmp(&key(b))
         });
         all

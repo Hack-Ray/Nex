@@ -16,10 +16,11 @@ fn compare(sandbox: &Sandbox) -> ImpactReport {
 
 /// `<change>[/reason] <name>: <distance> <graph> <dependent>, ...`
 fn changes(report: &ImpactReport) -> Vec<String> {
+    let all = report.users();
     let one = |c: &nex_core::impact::Change| {
         let reason = c.reason.iter().map(|r| format!("/{r}")).collect::<String>();
-        let users = c.dependents.iter();
-        let users = users.map(|d| format!("{} {:?} {}", d.distance(), d.graph, d.name));
+        let users = all.of(c).into_iter();
+        let users = users.map(|u| format!("{} {:?} {}", u.distance(), u.graph(), u.dependent.name));
         let users = users.collect::<Vec<_>>().join(", ");
         format!("{:?}{reason} {}: {users}", c.change, c.name)
     };
@@ -72,12 +73,9 @@ fn deleted_new_and_changed_procedures_use_the_right_graph() {
         ]
     );
     // The evidence says where to look, in both versions.
-    let save = &report.changes[2];
-    let keeps = save
-        .dependents
-        .iter()
-        .find(|d| d.name.ends_with("keeps"))
-        .unwrap();
+    let users = report.users().of(&report.changes[2]);
+    let keeps = users.iter().find(|u| u.dependent.name.ends_with("keeps"));
+    let keeps = keeps.unwrap().dependent;
     let place = |e: &Option<nex_core::impact::Evidence>| {
         let place = &e.as_ref().unwrap().places[0];
         (place.file.clone(), place.line)
@@ -481,4 +479,66 @@ fn differences_that_a_broken_file_can_explain_are_unconfirmed() {
     assert_eq!(changes(&report), NOTHING);
     assert_eq!(notes(&report), [broken]);
     assert!(!report.complete);
+}
+
+/// A file that many use: its objects have the same callers, which are listed only once.
+#[test]
+fn changes_share_their_callers() {
+    let sandbox = Sandbox::new("shared-callers");
+    let count = 40;
+    let table = |i: usize| format!("table T{i}\nuses T{}\nend\n", (i + 1) % count);
+    let tables: String = (0..count).map(table).collect();
+    sandbox.write("app/tables.sql", &tables);
+    for i in 0..count {
+        let text = format!("proc P{i}\nuses T{i}\nend\nproc Q{i}\nuses P{i}\n");
+        sandbox.write(&format!("app/p{i}.sql"), text);
+    }
+    sandbox.scan();
+    sandbox.write("app/tables.sql", format!("option x\n{tables}"));
+    sandbox.write("app/p0.sql", "proc P0\nuses T1\nend\nproc Q0\nuses P0\n");
+    let report = compare(&sandbox);
+    assert_eq!(report.changes.len(), count + 1);
+    // One for every relation of the two graphs, not for each of the changes.
+    assert_eq!(report.dependents.len(), 3 * count + 1);
+    assert!(report
+        .dependents
+        .iter()
+        .all(|d| d.old.is_some() || d.new.is_some()));
+
+    // Each change still has all of its own, with the distances and graphs of it. The tables
+    // form a ring, so P0 still leads to T0 in the new graph, but on a longer way.
+    let all = report.users();
+    for change in &report.changes[1..] {
+        let users = all.of(change);
+        assert_eq!(users.len(), 3 * count, "{}", change.name);
+    }
+    let last = report.changes.iter().find(|c| c.name.ends_with(".t0"));
+    let shown: Vec<_> = all
+        .of(last.unwrap())
+        .iter()
+        .take(4)
+        .map(|u| {
+            assert!(!u.places().is_empty());
+            format!("{} {:?} {}", u.distance(), u.graph(), u.dependent.name)
+        })
+        .collect();
+    let expected = [
+        "1 Old local::dbo.p0",
+        "1 Both local::dbo.t39",
+        "2 Both local::dbo.p39",
+        "2 Both local::dbo.q0",
+    ];
+    assert_eq!(shown, expected);
+
+    // With a limit, a relation can be near to one change and too far from another.
+    let near = impact(&sandbox.open(), &sandbox.registry(), None, 1).unwrap();
+    assert_eq!(near.depth, Some(1));
+    let users = near.users();
+    let of = |name: &str| {
+        let change = near.changes.iter().find(|c| c.name.ends_with(name));
+        let users = users.of(change.unwrap()).into_iter();
+        users.map(|u| u.dependent.name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(of(".t5"), ["local::dbo.p5", "local::dbo.t4"]);
+    assert_eq!(of(".p0"), ["local::dbo.q0"]);
 }
