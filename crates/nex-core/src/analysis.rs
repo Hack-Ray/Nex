@@ -9,8 +9,11 @@
 //! New languages and databases only need another [`Registry::register`] call.
 
 use crate::error::{Error, Result};
-use crate::DatabaseRules;
+use crate::{printable, DatabaseRules};
 use serde::{Deserialize, Serialize};
+
+/// Longest detail of a finding, in characters. The core cuts longer ones.
+pub const MAX_DETAIL: usize = 300;
 
 pub trait SourceAnalyzer {
     /// For example `tsql` or `csharp`.
@@ -55,6 +58,9 @@ pub struct Analysis {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
+    /// Index of the earlier definition whose code makes this change, for example a
+    /// procedure that alters a table. `None` means the file.
+    pub from: Option<usize>,
     /// Open vocabulary in lower case, for example `table` or `method`.
     pub kind: String,
     /// The database that the script selected, when it says so.
@@ -69,6 +75,9 @@ pub struct Definition {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reference {
+    /// The text may also mean something that is no object, such as a method of a column.
+    /// It never becomes a relation, and a gap only when such an object exists.
+    pub uncertain: bool,
     /// Index of the definition that contains the reference. `None` means the file.
     pub from: Option<usize>,
     /// Open vocabulary in upper case, for example `READS`, `WRITES` or `EXECUTES`.
@@ -89,6 +98,8 @@ pub struct Finding {
     pub from: Option<usize>,
     /// Stable, in lower case, for example `dynamic_sql`.
     pub code: String,
+    /// For people. Never quote the text: it can contain passwords, and snapshots keep this.
+    /// Names of objects are fine. See [`MAX_DETAIL`].
     pub detail: String,
     pub line: u32,
 }
@@ -122,7 +133,7 @@ pub fn validate(analyzer: &dyn SourceAnalyzer, units: &[Unit], results: &[Analys
     }
     for (unit, result) in units.iter().zip(results) {
         check(analyzer, unit, result)
-            .map_err(|reason| invalid(analyzer, format!("{}: {reason}", unit.file)))?;
+            .map_err(|reason| invalid(analyzer, format!("{}: {reason}", printable(&unit.file))))?;
     }
     Ok(())
 }
@@ -165,8 +176,11 @@ fn check(
             .then_some(())
             .ok_or_else(|| "a name is empty".to_owned())
     };
-    for d in &result.definitions {
+    for (index, d) in result.definitions.iter().enumerate() {
         line(d.line)?;
+        if d.from.is_some_and(|from| from >= index) {
+            return Err(format!("definition {index} is not inside an earlier one"));
+        }
         word(&d.kind, u8::is_ascii_lowercase)?;
         named(&[Some(&d.name), d.schema.as_ref(), d.database.as_ref()])?;
     }

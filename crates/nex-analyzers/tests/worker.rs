@@ -48,11 +48,11 @@ fn answer(request: &Value) -> Value {
         match text.split_once(' ') {
             _ if text.is_empty() => {}
             Some(("table", name)) => definitions.push(json!({
-                "kind": "table", "database": null, "schema": null, "name": name,
+                "from": null, "kind": "table", "database": null, "schema": null, "name": name,
                 "line": line, "partial": false
             })),
             Some(("reads", name)) => references.push(json!({
-                "from": null, "kind": "READS", "targets": ["table"], "database": null,
+                "uncertain": false, "from": null, "kind": "READS", "targets": ["table"], "database": null,
                 "schemas": ["dbo"], "name": name, "line": line
             })),
             _ => findings.push(json!({
@@ -184,7 +184,7 @@ impl Sandbox {
 fn healthy() {
     let samples = contract::Samples {
         valid: "table a\nreads a",
-        broken: "???",
+        broken: "??? nex_contract_secret",
     };
     contract::check(&worker("healthy", LONG), &samples);
 }

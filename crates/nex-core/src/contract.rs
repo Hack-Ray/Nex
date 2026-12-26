@@ -1,13 +1,16 @@
 //! One test suite for every analyzer. Call [`check`] from a test of each new analyzer;
 //! it panics with the broken rule.
 
-use crate::analysis::{line_count, validate, Analysis, SourceAnalyzer, Unit};
+use crate::analysis::{line_count, validate, Analysis, SourceAnalyzer, Unit, MAX_DETAIL};
+
+/// Stands for a password in [`Samples::broken`].
+pub const SECRET: &str = "nex_contract_secret";
 
 pub struct Samples<'a> {
     /// Valid text without parameters that yields a reference, a fragment or a finding.
     /// Three empty lines in front of it must not change its meaning.
     pub valid: &'a str,
-    /// Text that the analyzer cannot fully understand.
+    /// Text that the analyzer cannot fully understand, with [`SECRET`] inside a literal.
     pub broken: &'a str,
 }
 
@@ -52,6 +55,18 @@ pub fn check(analyzer: &dyn SourceAnalyzer, samples: &Samples) {
     );
     assert_eq!(results[0], results[2], "{language}: units are not isolated");
     assert_eq!(run(&[valid])[0], results[0], "{language}: not repeatable");
+
+    // Details are stored and printed, so they must not quote the text or grow with it.
+    assert!(samples.broken.contains(SECRET), "{language}: no secret");
+    let long = samples.broken.replace(SECRET, &SECRET.repeat(1000));
+    for finding in run(&[samples.broken, &long])
+        .iter()
+        .flat_map(|r| &r.findings)
+    {
+        let detail = &finding.detail;
+        assert!(!detail.contains(SECRET), "{language}: quotes the text");
+        assert!(detail.chars().count() <= MAX_DETAIL, "{language}: too long");
+    }
 
     // Line numbers follow the source text whatever its line endings are.
     let lf = valid.replace("\r\n", "\n");

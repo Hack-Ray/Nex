@@ -44,11 +44,16 @@ fn describe(result: &Analysis) -> Vec<String> {
         let schema: Vec<_> = d.schema.iter().cloned().collect();
         let verb = if d.partial { "change" } else { "define" };
         let name = join(&d.database, &schema, &d.name);
-        lines.push((d.line, format!("{verb} {} {name}", d.kind)));
+        let inside = d.from.map(|_| owner(d.from) + " ").unwrap_or_default();
+        lines.push((d.line, format!("{inside}{verb} {} {name}", d.kind)));
     }
     for r in &result.references {
         let name = join(&r.database, &r.schemas, &r.name);
-        lines.push((r.line, format!("{} {} {name}", owner(r.from), r.kind)));
+        let maybe = if r.uncertain { "maybe " } else { "" };
+        lines.push((
+            r.line,
+            format!("{} {maybe}{} {name}", owner(r.from), r.kind),
+        ));
     }
     for f in &result.findings {
         lines.push((
@@ -76,7 +81,7 @@ fn real_worker_passes_the_contract() {
         &worker(),
         &contract::Samples {
             valid: "CREATE PROCEDURE dbo.SaveOrder AS\nBEGIN\n  UPDATE dbo.Orders\n  SET Total = 1;\n  EXEC (@sql);\nEND",
-            broken: "SELECT FORM WHERE",
+            broken: "EXEC dbo.Login N'nex_contract_secret",
         },
     );
 }
@@ -221,8 +226,8 @@ fn reads_and_writes_have_the_line_of_the_name() {
             &[
                 "1 define procedure dbo.p",
                 "2 p DROPS dbo.a",
-                "3 change table dbo.b",
                 "3 p WRITES dbo.c",
+                "3 p change table dbo.b",
             ],
         ),
     ]);
@@ -265,7 +270,8 @@ fn names_that_are_not_tables_are_left_out() {
         // Built-in functions, methods and system objects.
         (
             "SELECT COUNT(*), LEN(x), n.c.value('.', 'int'), hierarchyid::GetRoot() FROM STRING_SPLIT('a', ',')\nCROSS APPLY t.X.nodes('/a') n(c) CROSS APPLY OPENJSON('x')\nSELECT * FROM sys.objects; SELECT * FROM Information_Schema.Tables; EXEC sys.sp_addextendedproperty",
-            &[],
+            // These two only matter when such functions exist.
+            &["1 - maybe EXECUTES n/c.value", "2 - maybe EXECUTES t/X.nodes"],
         ),
     ]);
 }
@@ -329,7 +335,7 @@ fn batches_and_errors_keep_the_rest_and_the_lines() {
             "CREATE TABLE dbo.a (i int)\nGO\nCREATE PROC dbo.bad AS SELECT FORM x WHERE\nGO\nSELECT * FROM dbo.a",
             &[
                 "1 define table dbo.a",
-                "4 - ? parse_error: Incorrect syntax near GO.",
+                "4 - ? parse_error: syntax error 46010; this part is not analyzed",
                 "5 - READS dbo.a",
             ],
         ),
@@ -358,4 +364,142 @@ fn parameters_of_other_drivers_are_reported() {
         describe(&results[1]),
         ["1 - ? unsupported_parameters: T-SQL has no parameters like %s"]
     );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn empty_parts_of_names_are_left_out() {
+    expect(&[
+        (
+            "SELECT Demo..Tax(1)\nSELECT * FROM Demo..Orders\nEXEC Demo..SaveOrder\nSELECT * FROM Demo..Lines(1)\nCREATE TABLE Demo..Items (i int)",
+            &[
+                "1 - EXECUTES Demo/Tax",
+                "2 - READS Demo/Orders",
+                "3 - EXECUTES Demo/SaveOrder",
+                "4 - EXECUTES Demo/Lines",
+                "5 define table Demo/Items",
+            ],
+        ),
+        (
+            "EXEC ..p\nSELECT ..f(1)\nEXEC srv.Demo..p",
+            &[
+                "1 - EXECUTES p",
+                "2 - EXECUTES f",
+                "3 - ? linked_server: srv.Demo..p",
+            ],
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn syntax_errors_never_quote_the_script() {
+    let script = format!(
+        "SELECT 1\nEXEC dbo.Login N'password={}",
+        "x".repeat(100_000)
+    );
+    let texts = [
+        script.as_str(),
+        "SELECT 1 FROM secret_word secret_word secret_word",
+        "SELECT ' secret_word",
+        "SELECT [secret_word",
+        "/* secret_word",
+    ];
+    for (text, result) in texts.iter().zip(analyze(&texts)) {
+        assert!(!result.findings.is_empty(), "{:.60}", text);
+        for finding in &result.findings {
+            assert_eq!(finding.code, "parse_error");
+            let detail = &finding.detail;
+            let number = detail
+                .strip_prefix("syntax error ")
+                .and_then(|d| d.strip_suffix("; this part is not analyzed"));
+            assert!(
+                number.is_some_and(|n| n.parse::<u32>().is_ok()),
+                "{detail:.200}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn objects_inside_create_schema_belong_to_it() {
+    expect(&[
+        (
+            "CREATE SCHEMA sales AUTHORIZATION bob\nCREATE TABLE Orders (i int REFERENCES dbo.c(i))\nCREATE VIEW v AS SELECT * FROM Orders\nCREATE TABLE other.t (i int)\nGO\nCREATE TABLE a (i int)\nGO\nCREATE SCHEMA AUTHORIZATION bob CREATE TABLE b (i int)",
+            &[
+                "2 Orders REFERENCES dbo.c",
+                "2 define table sales.Orders",
+                "3 define view sales.v",
+                "3 v READS Orders",
+                "4 define table other.t",
+                "6 define table a",
+                "8 define table bob.b",
+            ],
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn changes_inside_a_module_belong_to_it() {
+    expect(&[
+        (
+            "CREATE PROC dbo.Move AS\nALTER TABLE dbo.Fact SWITCH TO dbo.Arch\nALTER TABLE dbo.Fact ADD x int REFERENCES dbo.c(i)\nALTER TABLE #t ADD y int\nGO\nALTER TABLE dbo.Fact REBUILD",
+            &[
+                "1 define procedure dbo.Move",
+                "2 Move WRITES dbo.Arch",
+                "2 Move change table dbo.Fact",
+                "3 Fact REFERENCES dbo.c",
+                "3 Move change table dbo.Fact",
+                "6 change table dbo.Fact",
+            ],
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn writetext_and_updatetext_write() {
+    expect(&[
+        (
+            "WRITETEXT dbo.Docs.Body @p 'x'\nWRITETEXT BULK Shop..Docs.Body @p 'x'\nUPDATETEXT Docs.Body @p 0 NULL 'x'\nUPDATETEXT dbo.Docs.Body @p 0 NULL dbo.Old.Body @q\nWRITETEXT #t.Body @p 'x'",
+            &[
+                "1 - WRITES dbo.Docs",
+                "2 - WRITES Shop/Docs",
+                "3 - WRITES Docs",
+                "4 - READS dbo.Old",
+                "4 - WRITES dbo.Docs",
+            ],
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn functions_named_like_xml_methods_are_not_dropped() {
+    expect(&[
+        (
+            "SELECT dbo.value('a', 'int'), dbo.query('/a')\nSELECT sales.value('a', 'b'), sales.exist('/a', 'b'), sales.VALUE('/a', 'b'), x.query(@p)\nSELECT * FROM dbo.nodes('/a')",
+            &[
+                "1 - EXECUTES dbo.query",
+                "1 - EXECUTES dbo.value",
+                "2 - EXECUTES sales.VALUE",
+                "2 - EXECUTES sales.exist",
+                "2 - EXECUTES sales.value",
+                "2 - EXECUTES x.query",
+                "3 - EXECUTES dbo.nodes",
+            ],
+        ),
+        (
+            "SELECT Data.value('(/a)[1]', 'int'), d.Data.query('a') FROM dbo.Docs d\nUPDATE dbo.Docs SET Data.modify('delete /a')\nSELECT @x.value('a', 'int')",
+            &[
+                "1 - READS dbo.Docs",
+                "1 - maybe EXECUTES Data.value",
+                "1 - maybe EXECUTES d/Data.query",
+                "2 - WRITES dbo.Docs",
+                "2 - maybe EXECUTES Data.modify",
+            ],
+        ),
+    ]);
 }

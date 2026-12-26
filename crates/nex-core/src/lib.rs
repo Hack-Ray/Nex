@@ -55,6 +55,22 @@ pub fn plain(path: &Path) -> PathBuf {
     path.to_owned()
 }
 
+/// Text for a terminal. Names come from scanned projects, so characters that start new lines,
+/// move the cursor or reorder text are shown as escapes.
+pub fn printable(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hidden = matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}');
+        if c.is_control() || hidden {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
 fn find_root(start: &Path) -> io::Result<PathBuf> {
     let start = start.canonicalize()?;
     // Stay inside the nearest repository, including Git worktrees.

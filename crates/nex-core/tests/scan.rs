@@ -1,7 +1,7 @@
 //! Scans with synthetic analyzers for a language and databases that nex does not know.
 
 use nex_core::analysis::{
-    Analysis, Definition, Finding, Fragment, Reference, Registry, SourceAnalyzer, Unit,
+    Analysis, Definition, Finding, Fragment, Reference, Registry, SourceAnalyzer, Unit, MAX_DETAIL,
 };
 use nex_core::error::{Error, Result};
 use nex_core::scan::{scan, ScanReport};
@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs, process};
 
 /// A database whose scripts have one statement per line:
-/// `define <kind> <name>`, `change <kind> <name>`, `use <database>` or `<EDGE> <name>`.
+/// `define <kind> <name>`, `change <kind> <name>`, `use <database>` or `<EDGE> <name>`,
+/// where `?` after the name makes it uncertain. A change after a routine belongs to it.
 struct FakeSql(&'static str);
 
 impl DatabaseRules for FakeSql {
@@ -63,6 +64,7 @@ impl FakeSql {
         };
         let mut selected = None;
         let mut from = None;
+        let mut routine = None;
         for (line, text) in (1..).zip(unit.text.lines()) {
             let words: Vec<_> = text.split_whitespace().collect();
             match words.as_slice() {
@@ -70,19 +72,25 @@ impl FakeSql {
                 ["use", name] => selected = Some((*name).to_owned()),
                 [verb @ ("define" | "change"), kind, name] => {
                     let (database, schema, name) = parts(name);
+                    let partial = *verb == "change";
                     from = Some(result.definitions.len());
+                    if !partial {
+                        routine = from.filter(|_| *kind == "routine");
+                    }
                     result.definitions.push(Definition {
+                        from: routine.filter(|_| partial),
                         kind: (*kind).into(),
                         database: database.or(selected.clone()),
                         schema,
                         name,
                         line,
-                        partial: *verb == "change",
+                        partial,
                     });
                 }
-                [edge, name] if edge.bytes().all(|b| b.is_ascii_uppercase()) => {
+                [edge, name, rest @ ..] if edge.bytes().all(|b| b.is_ascii_uppercase()) => {
                     let (database, schema, name) = parts(name);
                     result.references.push(Reference {
+                        uncertain: rest == ["?"],
                         from,
                         kind: (*edge).into(),
                         targets: vec!["table".into(), "routine".into()],
@@ -136,6 +144,7 @@ fn code_unit(unit: &Unit) -> Analysis {
             ["fn", name] => {
                 from = Some(result.definitions.len());
                 result.definitions.push(Definition {
+                    from: None,
                     kind: "function".into(),
                     database: None,
                     schema: None,
@@ -145,6 +154,7 @@ fn code_unit(unit: &Unit) -> Analysis {
                 });
             }
             ["call", name] => result.references.push(Reference {
+                uncertain: false,
                 from,
                 kind: "CALLS".into(),
                 targets: vec!["function".into()],
@@ -283,11 +293,17 @@ fn every_analyzer_passes_the_same_contract() {
     let samples = |valid, broken| contract::Samples { valid, broken };
     contract::check(
         &FakeSql("fakedb"),
-        &samples("define routine save\nWRITES orders", "define ("),
+        &samples(
+            "define routine save\nWRITES orders",
+            "define ('nex_contract_secret'",
+        ),
     );
     contract::check(
         &FakeCode,
-        &samples("fn save\nsql fakedb WRITES orders|READS items", "???"),
+        &samples(
+            "fn save\nsql fakedb WRITES orders|READS items",
+            "??? nex_contract_secret",
+        ),
     );
 }
 
@@ -441,12 +457,15 @@ fn given_scripts_that_name_their_database_then_separate_objects_only_when_needed
     );
     sandbox.write(
         "app/2.fsql",
-        "define routine save\nWRITES orders\nREADS SHOP/orders",
+        "use shop\ndefine routine save\nWRITES orders\nREADS SHOP/orders",
     );
+    // Statements outside of definitions may leave the only database out.
+    sandbox.write("app/4.fsql", "READS orders");
     let one_name = [
+        "4.fsql READS orders 4.fsql:1",
         "orders READS orders 1.fsql:3",
-        "save READS orders 2.fsql:3",
-        "save WRITES orders 2.fsql:2",
+        "save READS orders 2.fsql:4",
+        "save WRITES orders 2.fsql:3",
     ];
     assert_eq!(gaps(&sandbox.scan(&registry())), [""; 0]);
     assert_eq!(edges(&sandbox.graph()), one_name);
@@ -458,16 +477,177 @@ fn given_scripts_that_name_their_database_then_separate_objects_only_when_needed
     let report = sandbox.scan(&registry());
     assert_eq!(
         gaps(&report),
-        ["local 2.fsql:2 ambiguous: orders may be local::main.orders in archive or local::main.orders in shop"]
+        ["local 4.fsql:1 ambiguous: orders may be local::main.orders in archive or local::main.orders in shop"]
     );
     assert_eq!(
         edges(&sandbox.graph()),
         [
             "archive/orders READS archive/orders 3.fsql:3",
-            "save READS shop/orders 2.fsql:3",
             "shop/orders READS shop/orders 1.fsql:3",
+            "shop/save READS shop/orders 2.fsql:4",
+            "shop/save WRITES shop/orders 2.fsql:3",
         ]
     );
+}
+
+#[test]
+fn given_only_some_scripts_that_name_their_database_then_do_not_assume_the_same_one() {
+    let sandbox = Sandbox::new();
+    sandbox.write("app/1.fsql", "define table orders\ndefine table items");
+    sandbox.write("app/2.fsql", "use Archive\ndefine table log\nREADS items");
+    sandbox.write(
+        "app/3.fsql",
+        "define routine save\nWRITES archive/main.orders\nREADS archive/main.log\nREADS main.items\nREADS log",
+    );
+    let unconfirmed = "no source confirms that it is this database";
+    let not_named = format!("local 2.fsql:3 cross_database: Archive..items; {unconfirmed}");
+    let same_name = format!("local 3.fsql:2 cross_database: archive.main.orders; {unconfirmed}");
+    let one_database = "local 3.fsql:5 ambiguous: log may be local::main.log in archive";
+    assert_eq!(
+        gaps(&sandbox.scan(&registry())),
+        [not_named.as_str(), &same_name, one_database]
+    );
+    let sure = [
+        "save READS archive/log 3.fsql:3",
+        "save READS items 3.fsql:4",
+    ];
+    assert_eq!(edges(&sandbox.graph()), sure);
+
+    // The same name with and without a database gives two objects.
+    sandbox.write(
+        "app/2.fsql",
+        "use Archive\ndefine table log\ndefine table orders",
+    );
+    sandbox.write("app/4.fsql", "READS orders");
+    assert_eq!(
+        gaps(&sandbox.scan(&registry())),
+        [
+            one_database,
+            "local 4.fsql:1 ambiguous: orders may be local::main.orders or local::main.orders in archive",
+        ]
+    );
+    let graph = sandbox.graph();
+    let orders = graph.objects.iter().filter(|o| o.name == "orders");
+    assert_eq!(orders.count(), 2);
+    assert_eq!(
+        edges(&graph),
+        [sure[0], sure[1], "save WRITES archive/orders 3.fsql:2"][..]
+    );
+
+    // Without any name there is no proof that this source is the archive.
+    sandbox.write("app/2.fsql", "define table log");
+    sandbox.write("app/4.fsql", "use archive\nREADS orders");
+    let report = sandbox.scan(&registry());
+    let codes: Vec<_> = report.gaps.iter().map(|g| (&*g.file, g.line)).collect();
+    assert_eq!(codes, [("3.fsql", 2), ("3.fsql", 3), ("4.fsql", 2)]);
+    assert!(report.gaps.iter().all(|g| g.code == "cross_database"));
+}
+
+#[test]
+fn given_bound_source_with_several_databases_then_do_not_pick_the_only_match() {
+    let sandbox = Sandbox::new();
+    sandbox.write("db/1.fsql", "use Shop\ndefine table orders");
+    sandbox.write(
+        "app/a.fcode",
+        "fn a\nsql fakedb READS orders|READS shop/orders",
+    );
+    sandbox.write("app/b.fsql", "define routine b\nREADS main.orders");
+    sandbox.add("db", "db");
+    sandbox.open().bind("local", "db").unwrap();
+    assert_eq!(gaps(&sandbox.scan(&registry())), [""; 0]);
+    assert_eq!(sandbox.graph().edges.len(), 2 + 1 - 1);
+
+    sandbox.write("db/2.fsql", "use Audit\ndefine table log");
+    assert_eq!(
+        gaps(&sandbox.scan(&registry())),
+        [
+            "local a.fcode:2 ambiguous: orders may be db::main.orders in shop",
+            "local b.fsql:2 ambiguous: main.orders may be db::main.orders in shop",
+        ]
+    );
+    assert_eq!(edges(&sandbox.graph()), ["a READS shop/orders a.fcode:2"]);
+}
+
+#[test]
+fn given_change_inside_a_routine_then_the_routine_makes_it() {
+    let sandbox = Sandbox::new();
+    sandbox.write("app/1.fsql", "define table fact\ndefine table other");
+    sandbox.write(
+        "app/2.fsql",
+        "define routine move\nchange table fact\nREFERENCES other",
+    );
+    sandbox.write("app/3.fsql", "define routine night\nEXECUTES move");
+    sandbox.write(
+        "app/4.fsql",
+        "define routine lost\nchange table gone\nREFERENCES other",
+    );
+    let report = sandbox.scan(&registry());
+    assert_eq!(gaps(&report), ["local 4.fsql:2 not_found: gone"]);
+    assert!(report.gaps[0].from.ends_with(":lost"), "{:?}", report.gaps);
+    let graph = sandbox.graph();
+    assert_eq!(
+        edges(&graph),
+        [
+            "fact REFERENCES other 2.fsql:3",
+            "lost REFERENCES other 4.fsql:3",
+            "move ALTERS fact 2.fsql:2",
+            "night EXECUTES move 3.fsql:2",
+        ]
+    );
+    let fact = graph.objects.iter().find(|o| o.name == "fact").unwrap();
+    assert_eq!(Query::new(&graph).refs(&fact.id(), 5).len(), 2);
+}
+
+#[test]
+fn given_uncertain_reference_then_gap_only_if_the_object_exists() {
+    let sandbox = Sandbox::new();
+    sandbox.write("app/1.fsql", "define routine x.value\ndefine routine value");
+    sandbox.write(
+        "app/2.fsql",
+        "EXECUTES x.value ?\nEXECUTES c.value ?\nEXECUTES n/c.value ?\nEXECUTES value ?",
+    );
+    assert_eq!(
+        gaps(&sandbox.scan(&registry())),
+        [
+            "local 2.fsql:1 ambiguous: x.value may be local::x.value or no object",
+            "local 2.fsql:4 ambiguous: value may be local::main.value or local::x.value",
+        ]
+    );
+    assert!(sandbox.graph().edges.is_empty());
+}
+
+#[test]
+fn given_long_detail_then_cut_it_between_characters() {
+    let sandbox = Sandbox::new();
+    sandbox.write("app/a.fcode", "fn a\n???");
+    let mut registry = Registry::default();
+    let long: Behaviour = |units| {
+        changed(units, |a| {
+            a.findings[0].detail = "密".repeat(MAX_DETAIL + 1);
+            let exact = "碼".repeat(MAX_DETAIL);
+            let more = Finding {
+                detail: exact,
+                ..a.findings[0].clone()
+            };
+            a.findings.push(more);
+        })
+    };
+    registry.register(Box::new(Scripted(long))).unwrap();
+    let details = ["密".repeat(MAX_DETAIL - 1) + "…", "碼".repeat(MAX_DETAIL)];
+    let report = sandbox.scan(&registry);
+    let mut found: Vec<_> = report.gaps.iter().map(|g| g.detail.clone()).collect();
+    found.sort_by_key(|d| d.starts_with('碼'));
+    assert_eq!(found, details);
+    let stored = sandbox.graph().gaps;
+    assert!(stored
+        .iter()
+        .all(|g| g.reference.chars().count() <= MAX_DETAIL + 13));
+}
+
+#[test]
+fn printable_text_stays_on_one_line_and_moves_no_cursor() {
+    let shown = nex_core::printable("a\nb\t\u{1b}[2K\r\u{9b}\u{202e}é 訂單\\");
+    assert_eq!(shown, "a\\nb\\t\\u{1b}[2K\\r\\u{9b}\\u{202e}é 訂單\\");
 }
 
 #[test]
@@ -603,7 +783,7 @@ fn given_failed_or_inconsistent_analyzer_then_publish_nothing() {
     sandbox.write("app/a.fcode", "fn a\n");
     sandbox.scan(&registry());
     let before = sandbox.graph();
-    let cases: [(&str, Behaviour); 9] = [
+    let cases: [(&str, Behaviour); 10] = [
         ("synthetic", |_| Err(Error::new("synthetic", "stopped"))),
         ("invalid_analysis", |_| Ok(vec![])),
         ("invalid_analysis", |_| Ok(vec![Analysis::default()])),
@@ -623,6 +803,9 @@ fn given_failed_or_inconsistent_analyzer_then_publish_nothing() {
         }),
         ("invalid_analysis", |u| {
             changed(u, |a| a.definitions[0].name.clear())
+        }),
+        ("invalid_analysis", |u| {
+            changed(u, |a| a.definitions[0].from = Some(0))
         }),
         ("invalid_analysis", |u| {
             changed(u, |a| {

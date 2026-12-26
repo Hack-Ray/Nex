@@ -20,11 +20,13 @@ internal static partial class TSqlAnalyzer
             try
             {
                 Parse(text, walker);
+                Check(text, walker);
             }
             catch (Exception error) when (error is not OutOfMemoryException)
             {
                 // A defect that one file triggers must not hide all others.
-                Console.Error.WriteLine($"nex-sql-worker: file {id}: {error}");
+                // The message of the exception could quote the file.
+                Console.Error.WriteLine($"nex-sql-worker: file {id}: {error.GetType()}\n{error.StackTrace}");
                 walker = new Walker();
                 walker.Report("analysis_failed", "the SQL analyzer cannot process this file", 1);
             }
@@ -45,10 +47,27 @@ internal static partial class TSqlAnalyzer
         using var reader = new StringReader(text);
         var script = parser.Parse(reader, out var errors);
         // The parser leaves out what it cannot read and continues with the next batch.
+        // Its messages quote the text, sometimes all of it, so only their number is kept.
         foreach (var error in errors)
-            walker.Report("parse_error", error.Message, error.Line);
+            walker.Report("parse_error", $"syntax error {error.Number}; this part is not analyzed", error.Line);
         script?.Accept(walker);
     }
+
+    /// <summary>nex rejects the whole scan for a result that breaks these rules.</summary>
+    private static void Check(string text, Walker walker)
+    {
+        var last = LineEnd().Count(text) + 1;
+        var names = walker.Definitions.SelectMany(d => new[] { d.Database, d.Schema, d.Name })
+            .Concat(walker.References.SelectMany(r => r.Schemas.Append(r.Database).Append(r.Name)));
+        var lines = walker.Definitions.Select(d => d.Line)
+            .Concat(walker.References.Select(r => r.Line))
+            .Concat(walker.Findings.Select(f => f.Line));
+        if (names.Contains("") || lines.Any(line => line < 1 || line > last))
+            throw new InvalidDataException("the result is not valid");
+    }
+
+    [GeneratedRegex(@"\r\n|\r|\n")]
+    private static partial Regex LineEnd();
 
     [GeneratedRegex(@"^([ \t]*GO[ \t]+)(\d+)(?=[ \t]*(?:--[^\r\n]*)?\r?$)", RegexOptions.Multiline | RegexOptions.IgnoreCase)]
     private static partial Regex RepeatedBatch();
@@ -68,7 +87,11 @@ internal sealed class Walker : TSqlFragmentVisitor
         "sp_executesql", "sp_prepare", "sp_prepexec", "sp_cursoropen", "sp_cursorprepare", "sp_cursorprepexec",
     };
 
-    private static readonly HashSet<string> XmlMethods = ["value", "exist", "query", "modify", "nodes"];
+    /// <summary>Methods of xml columns and the number of their arguments. Case matters.</summary>
+    private static readonly Dictionary<string, int> XmlMethods = new()
+    {
+        ["value"] = 2, ["exist"] = 1, ["query"] = 1, ["modify"] = 1, ["nodes"] = 1,
+    };
 
     /// <summary>A common table expression sees itself and the ones before it.</summary>
     private sealed record Scope(CommonTableExpression Expression, Scope? Outer);
@@ -79,6 +102,7 @@ internal sealed class Walker : TSqlFragmentVisitor
     // Table references that a write already covers.
     private readonly HashSet<TSqlFragment> _handled = [];
     private string? _database;
+    private string? _newSchema;
     private int? _owner;
     private IReadOnlyList<string> _schemas = [];
     private bool _inTrigger;
@@ -147,6 +171,15 @@ internal sealed class Walker : TSqlFragmentVisitor
         (_owner, _schemas, _inTrigger, _inModule) = saved;
     }
 
+    /// <summary>`CREATE SCHEMA sales CREATE TABLE Orders (...)` creates sales.Orders.</summary>
+    public override void ExplicitVisit(CreateSchemaStatement node)
+    {
+        // Without a name the schema is called like its owner.
+        _newSchema = Text(node.Name) ?? Text(node.Owner);
+        node.AcceptChildren(this);
+        _newSchema = null;
+    }
+
     public override void ExplicitVisit(CreateTableStatement node)
     {
         var saved = _owner;
@@ -192,14 +225,14 @@ internal sealed class Walker : TSqlFragmentVisitor
     public override void Visit(MethodSpecifier node) =>
         Report("external_code", "the body is in a .NET assembly", node.StartLine);
 
-    public override void Visit(UseStatement node) => _database = node.DatabaseName.Value;
+    public override void Visit(UseStatement node) => _database = Text(node.DatabaseName);
 
     private int? Define(string kind, SchemaObjectName name, string? schema = null, bool partial = false)
     {
         if (IsTemporary(name))
             return null;
-        Definitions.Add(new Definition(kind, Text(name.DatabaseIdentifier) ?? _database,
-            Schema(name) ?? schema, name.BaseIdentifier.Value, name.StartLine, partial));
+        Definitions.Add(new Definition(partial ? _owner : null, kind, Text(name.DatabaseIdentifier) ?? _database,
+            Schema(name) ?? schema ?? _newSchema, name.BaseIdentifier.Value, name.StartLine, partial));
         return Definitions.Count - 1;
     }
 
@@ -275,6 +308,25 @@ internal sealed class Walker : TSqlFragmentVisitor
     public override void Visit(InsertBulkStatement node) =>
         Refer("WRITES", Tables, node.To, node.To.StartLine);
 
+    public override void Visit(WriteTextStatement node) => Column("WRITES", node.Column);
+
+    public override void Visit(UpdateTextStatement node)
+    {
+        Column("WRITES", node.Column);
+        if (node.SourceColumn is { } source)
+            Column("READS", source);
+    }
+
+    /// <summary>The table of `table.column`.</summary>
+    private void Column(string kind, ColumnReferenceExpression column)
+    {
+        var parts = column.MultiPartIdentifier?.Identifiers;
+        if (parts is null || parts.Count < 2 || Text(parts[^2]) is not { } table)
+            Report("ambiguous_target", "the statement does not name the table of its column", column.StartLine);
+        else
+            Refer(kind, Tables, Part(parts, 5), Part(parts, 4), Part(parts, 3), table, column.StartLine);
+    }
+
     public override void ExplicitVisit(ExecuteSpecification node)
     {
         var line = node.ExecutableEntity.StartLine;
@@ -297,16 +349,14 @@ internal sealed class Walker : TSqlFragmentVisitor
 
     public override void Visit(FunctionCall node)
     {
-        // Built-in functions have no schema. `a.b.f()` can also be a method of a column.
-        if (node.CallTarget is not MultiPartIdentifierCallTarget target || IsMethod(node.FunctionName, node.Parameters))
+        // Built-in functions have no schema.
+        if (node.CallTarget is not MultiPartIdentifierCallTarget target)
             return;
         var parts = target.MultiPartIdentifier.Identifiers;
-        Refer("EXECUTES", Functions,
-            parts.Count > 2 ? parts[^3].Value : null,
-            parts.Count > 1 ? parts[^2].Value : null,
-            parts[^1].Value,
+        Refer("EXECUTES", Functions, Part(parts, 3), Part(parts, 2), Part(parts, 1),
             node.FunctionName.Value,
-            node.FunctionName.StartLine);
+            node.FunctionName.StartLine,
+            IsMethod(node.FunctionName, node.Parameters, parts));
     }
 
     // ---- Table sources -------------------------------------------------------------------
@@ -321,8 +371,8 @@ internal sealed class Walker : TSqlFragmentVisitor
     public override void Visit(SchemaObjectFunctionTableReference node)
     {
         var name = node.SchemaObject;
-        if (name.Identifiers.Count == 1 || !IsMethod(name.BaseIdentifier, node.Parameters))
-            Refer("EXECUTES", Functions, name, name.StartLine);
+        Refer("EXECUTES", Functions, name, name.StartLine,
+            IsMethod(name.BaseIdentifier, node.Parameters, name.Identifiers.SkipLast(1).ToList()));
     }
 
     public override void Visit(FullTextTableReference node) =>
@@ -416,12 +466,20 @@ internal sealed class Walker : TSqlFragmentVisitor
 
     // ---- Names ---------------------------------------------------------------------------
 
-    private void Refer(string kind, IReadOnlyList<string> targets, SchemaObjectName name, int line) =>
+    private void Refer(
+        string kind, IReadOnlyList<string> targets, SchemaObjectName name, int line, bool uncertain = false) =>
         Refer(kind, targets, Text(name.ServerIdentifier), Text(name.DatabaseIdentifier), Schema(name),
-            name.BaseIdentifier.Value, line);
+            name.BaseIdentifier.Value, line, uncertain);
 
     private void Refer(
-        string kind, IReadOnlyList<string> targets, string? server, string? database, string? schema, string name, int line)
+        string kind,
+        IReadOnlyList<string> targets,
+        string? server,
+        string? database,
+        string? schema,
+        string name,
+        int line,
+        bool uncertain = false)
     {
         // Temporary objects live in the session, system objects belong to SQL Server.
         if (name.StartsWith('#') || Same(schema, "sys") || Same(schema, "INFORMATION_SCHEMA"))
@@ -432,7 +490,7 @@ internal sealed class Walker : TSqlFragmentVisitor
             return;
         }
         IReadOnlyList<string> schemas = schema is not null ? [schema] : database is not null ? [] : _schemas;
-        References.Add(new Reference(_owner, kind, targets, database ?? _database, schemas, name, line));
+        References.Add(new Reference(uncertain, _owner, kind, targets, database ?? _database, schemas, name, line));
     }
 
     /// <summary>Names that hide tables: common table expressions and the rows of a trigger.</summary>
@@ -448,9 +506,18 @@ internal sealed class Walker : TSqlFragmentVisitor
         return scope;
     }
 
-    /// <summary>XML methods look like functions with a schema, but only accept literals.</summary>
-    private static bool IsMethod(Identifier name, IList<ScalarExpression> parameters) =>
-        XmlMethods.Contains(name.Value) && parameters.Count > 0 && parameters.All(p => p is StringLiteral);
+    /// <summary>
+    /// Whether `x.value('...', '...')` is probably a method of an xml column and not a function
+    /// in the schema x. Methods only accept literals, and their first one is XQuery. After
+    /// `alias.column` any text is accepted as such; after a single name it must look like it.
+    /// </summary>
+    private static bool IsMethod(Identifier name, IList<ScalarExpression> parameters, IList<Identifier> target) =>
+        XmlMethods.TryGetValue(name.Value, out var count)
+        && parameters.Count == count
+        && parameters.All(p => p is StringLiteral)
+        && target.Count > 0
+        && !Same(target[^1].Value, DefaultSchema)
+        && (target.Count > 1 || ((StringLiteral)parameters[0]).Value.IndexOfAny([.. "/.([@<$*:"]) >= 0);
 
     private static bool IsTemporary(SchemaObjectName name) => name.BaseIdentifier.Value.StartsWith('#');
 
@@ -459,6 +526,10 @@ internal sealed class Walker : TSqlFragmentVisitor
     /// <summary>`db..name` has an empty schema.</summary>
     private static string? Text(Identifier? identifier) =>
         string.IsNullOrEmpty(identifier?.Value) ? null : identifier.Value;
+
+    /// <summary>A part counted from the end, starting at 1.</summary>
+    private static string? Part(IList<Identifier> parts, int fromEnd) =>
+        parts.Count >= fromEnd ? Text(parts[^fromEnd]) : null;
 
     private static string Join(SchemaObjectName name) => string.Join('.', name.Identifiers.Select(i => i.Value));
 

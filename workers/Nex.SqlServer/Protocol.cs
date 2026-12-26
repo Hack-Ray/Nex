@@ -35,9 +35,10 @@ internal sealed record Result(
     IReadOnlyList<object> Fragments);
 
 internal sealed record Definition(
-    string Kind, string? Database, string? Schema, string Name, int Line, bool Partial);
+    int? From, string Kind, string? Database, string? Schema, string Name, int Line, bool Partial);
 
 internal sealed record Reference(
+    bool Uncertain,
     int? From,
     string Kind,
     IReadOnlyList<string> Targets,
