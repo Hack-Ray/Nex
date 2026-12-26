@@ -47,7 +47,7 @@ jobs:
           $zip = 'dist/nex-x86_64-pc-windows-msvc.zip'
           Compress-Archive -Path target/x86_64-pc-windows-msvc/release/nex.exe -DestinationPath $zip
           "$((Get-FileHash $zip).Hash.ToLower())  $(Split-Path $zip -Leaf)" | Set-Content dist/SHA256SUMS
-      # Windows clients default to Restricted, which blocks script modules but not "irm | iex".
+      # Windows clients default to Restricted, so the documented "irm | iex" must work there.
       - name: Install and uninstall under the Restricted execution policy
         shell: powershell
         run: |

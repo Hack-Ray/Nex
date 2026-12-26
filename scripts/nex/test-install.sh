@@ -12,8 +12,13 @@ mkdir -p "$HOME" "$root/bad" "$root/project/.git"
 
 cp "$dist/nex-x86_64-unknown-linux-musl.tar.gz" "$dist/SHA256SUMS" "$root/bad/"
 echo tampered >>"$root/bad/nex-x86_64-unknown-linux-musl.tar.gz"
-if NEX_DIST="$root/bad" sh <"$scripts/install.sh"; then fail "tampered package must be rejected"; fi
+if NEX_DIST="$root/bad" sh <"$scripts/install.sh" 2>"$root/error"; then fail "tampered package must be rejected"; fi
+grep -q 'checksum mismatch' "$root/error" || fail "tampered package must be rejected by its checksum"
 [ ! -e "$HOME/.local/bin/nex" ] || fail "tampered package must not be installed"
+
+mkdir -p "$HOME/.local/bin/nex"
+if NEX_DIST=$dist sh <"$scripts/install.sh" 2>/dev/null; then fail "a directory named nex must be reported"; fi
+rmdir "$HOME/.local/bin/nex"
 
 NEX_DIST=$dist sh <"$scripts/install.sh"
 NEX_DIST=$dist sh <"$scripts/install.sh"

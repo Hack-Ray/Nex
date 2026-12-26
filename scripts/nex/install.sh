@@ -46,6 +46,10 @@ main() {
     )
 
     mkdir -p "$install_dir"
+    if [ -d "$install_dir/nex" ]; then
+        echo "nex: $install_dir/nex is a directory; move it away and retry" >&2
+        exit 1
+    fi
     # Rename within one directory so an interrupted update keeps the old binary.
     cp "$work/nex" "$staged"
     chmod 755 "$staged"
