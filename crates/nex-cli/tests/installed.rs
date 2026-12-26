@@ -4,9 +4,14 @@
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Output};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::{env, fs};
 
-struct Sandbox(PathBuf);
+/// Linux does not start a program that is open for writing, and a process that another test
+/// starts at that moment has it open too. So these tests run one after the other.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+struct Sandbox(PathBuf, #[allow(dead_code)] MutexGuard<'static, ()>);
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
@@ -17,7 +22,9 @@ impl Drop for Sandbox {
 impl Sandbox {
     /// Spaces and other scripts are common in the names of users.
     fn new(name: &str) -> Self {
-        let sandbox = Self(env::temp_dir().join(format!("nex é 安裝 {name} {}", process::id())));
+        let turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        let folder = env::temp_dir().join(format!("nex é 安裝 {name} {}", process::id()));
+        let sandbox = Self(folder, turn);
         fs::create_dir_all(sandbox.0.join("Nex/bin")).unwrap();
         fs::create_dir_all(sandbox.0.join("project")).unwrap();
         fs::copy(env!("CARGO_BIN_EXE_nex"), sandbox.nex()).unwrap();
