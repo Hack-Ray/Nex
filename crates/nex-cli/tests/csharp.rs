@@ -467,7 +467,12 @@ namespace Other { class SqlCommand { public SqlCommand(string s) { } } class A {
     sandbox.ok(&["bind", "local", "db"]);
     assert_eq!(
         sandbox.scan(),
-        [dynamic, gap(9, "not_found: dbo.Order"), broken, unterminated]
+        [
+            dynamic,
+            gap(9, "not_found: dbo.Order"),
+            broken,
+            unterminated
+        ]
     );
     assert_eq!(
         trace(&sandbox),
