@@ -8,7 +8,7 @@
 //! nex     {"type":"analyze","id":0,"language":"tsql","database_kind":"sqlserver",
 //!          "file":"SaveOrder.sql","parameters":"","text":"CREATE PROCEDURE ..."}
 //! nex     {"type":"end","count":1}
-//! worker  {"type":"hello","protocol":1,"version":"0.1.0","analyzers":[{"language":"tsql","database_kind":"sqlserver"}]}
+//! worker  {"type":"hello","protocol":1,"analyzers":[{"language":"tsql","database_kind":"sqlserver"}]}
 //! worker  {"type":"result","id":0,"language":"tsql","database_kind":"sqlserver",
 //!          "definitions":[...],"references":[...],"findings":[...],"fragments":[]}
 //! worker  {"type":"end","count":1}
@@ -17,12 +17,12 @@
 //! An analyzer that needs all files at once also gets `"source"`, an ID, and `"path"`, the
 //! place of the file. For a binary file `text` is empty; the worker may read it there.
 //!
-//! `version` is that of nex, taken from the same `Cargo.toml` when the worker is built. nex
-//! only accepts its own.
-//!
 //! The worker then exits with code 0. Results may come in any order. Anything else fails
 //! the scan: another version, unreadable or missing output, an early end, a failure exit
 //! code or silence. stderr is only passed on to the user.
+//!
+//! The hello of a worker also has `"version":"0.1.0"`, which it takes from the same
+//! `Cargo.toml` as nex when it is built. nex only accepts its own version.
 
 use nex_core::analysis::{Analysis, SourceAnalyzer, Unit};
 use nex_core::error::{Error, Result};
@@ -38,8 +38,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const PROTOCOL: u32 = 1;
-/// All packages of the workspace share it, and the workers read it from the same file.
-pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Protects nex from a worker that never ends its line.
 const MAX_LINE: u64 = 256 * 1024 * 1024;
 
@@ -91,6 +89,9 @@ struct Served {
     language: String,
     database_kind: String,
 }
+
+/// All packages of the workspace share it, and the workers read it from the same file.
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct Worker {
     program: PathBuf,
@@ -343,6 +344,36 @@ impl SourceAnalyzer for Worker {
     }
 }
 
+/// The worker that came with this nex.
+fn shipped(name: &str) -> Result<Option<PathBuf>> {
+    let missing = |reason: String| {
+        let message = format!("{reason}; nothing was scanned");
+        Error::new("worker_not_found", message)
+    };
+    // The real place, also when nex was started by a link.
+    let nex = env::current_exe()
+        .and_then(|nex| nex.canonicalize())
+        .map_err(|e| missing(format!("the folder of nex could not be read: {e}")))?;
+    let beside = nex.with_file_name(name);
+    if beside.is_file() {
+        return Ok(Some(nex_core::plain(&beside)));
+    }
+    // On Windows `bin` has only nex, and the rest is in a folder per version. So replacing
+    // nex.exe is all it takes to switch to the workers of another version.
+    let versions = nex.parent().map(|bin| bin.with_file_name("versions"));
+    let Some(versions) = versions.filter(|folder| folder.is_dir()) else {
+        return Ok(None);
+    };
+    let installed = nex_core::plain(&versions.join(VERSION).join(name));
+    if installed.is_file() {
+        return Ok(Some(installed));
+    }
+    let installed = installed.display();
+    Err(missing(format!(
+        "{installed} does not exist, but nex {VERSION} needs it; install nex again"
+    )))
+}
+
 /// Never searches the current folder or PATH, so a scanned project cannot supply it.
 ///
 /// Without a worker the scan continues and reports gaps. A wrong setting is an error
@@ -359,34 +390,8 @@ pub(crate) fn find(variable: &str, name: &str) -> Result<std::result::Result<Pat
         };
     }
     let name = format!("{name}{EXE_SUFFIX}");
-    let missing = |reason: String| {
-        let message = format!("{reason}; nothing was scanned");
-        Error::new("worker_not_found", message)
-    };
-    // The real place, also when nex was started by a link.
-    let nex = env::current_exe()
-        .and_then(|nex| nex.canonicalize())
-        .map_err(|e| missing(format!("the folder of nex could not be read: {e}")))?;
-    let beside = nex.with_file_name(&name);
-    if beside.is_file() {
-        return Ok(Ok(nex_core::plain(&beside)));
-    }
-    // On Windows `bin` has only nex, and the rest is in a folder per version. So replacing
-    // nex.exe is all it takes to switch to the workers of another version.
-    let versions = nex.parent().map(|bin| bin.with_file_name("versions"));
-    if let Some(versions) = versions.filter(|folder| folder.is_dir()) {
-        let installed = versions.join(VERSION).join(&name);
-        if installed.is_file() {
-            return Ok(Ok(nex_core::plain(&installed)));
-        }
-        return Err(missing(format!(
-            "{} does not exist, but nex {VERSION} needs it; install nex again",
-            nex_core::plain(&installed).display()
-        )));
-    }
-    Ok(Err(format!(
-        "{name} is not next to nex and {variable} is not set"
-    )))
+    Ok(shipped(&name)?
+        .ok_or_else(|| format!("{name} is not next to nex and {variable} is not set")))
 }
 
 /// Never outlives the batch.

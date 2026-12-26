@@ -26,10 +26,10 @@ fn main() {
         ("healthy_worker_passes_the_contract", healthy),
         ("large_batches_do_not_block_the_pipes", large_batches),
         ("failures_keep_the_last_snapshot", failures),
-        ("worker_of_another_release_is_rejected", other_release),
         ("projects_come_with_their_places", projects),
         ("silent_worker_is_stopped", silent_worker_is_stopped),
         ("program_that_cannot_start_fails_the_scan", cannot_start),
+        ("worker_of_another_release_is_rejected", other_release),
     ];
     for (name, test) in tests {
         test();
@@ -261,27 +261,6 @@ fn failures() {
     assert_eq!((next.snapshot, next.edges), (report.snapshot + 1, 2));
 }
 
-/// The protocol can stay the same while the meaning of the results changes.
-fn other_release() {
-    let sandbox = Sandbox::new("release");
-    let mine = || worker("healthy", LONG).release("1.2.3");
-    let report = sandbox.scan(mine().env(RELEASE, "1.2.3")).unwrap();
-    let before = latest_graph(&sandbox.0).unwrap();
-    fs::write(sandbox.0.join("b.sql"), "reads Orders\n").unwrap();
-    for (worker, reason) in [
-        (mine().env(RELEASE, "1.2.4"), "is version 1.2.4"),
-        (mine(), "does not tell its version"),
-    ] {
-        let error = sandbox.scan(worker).unwrap_err();
-        assert_eq!(error.code, "worker_failed");
-        assert!(error.message.contains(reason), "{error}");
-        assert!(error.message.contains("nex 1.2.3"), "{error}");
-        assert_eq!(latest_graph(&sandbox.0).unwrap(), before);
-    }
-    let next = sandbox.scan(mine().env(RELEASE, "1.2.3")).unwrap();
-    assert_eq!((next.snapshot, next.edges), (report.snapshot + 1, 2));
-}
-
 /// One process gets the files of all sources, and reads what is not text on its own.
 fn projects() {
     let sandbox = Sandbox::new("projects");
@@ -361,4 +340,25 @@ fn cannot_start() {
     assert_eq!(error.code, "worker_failed");
     assert!(error.message.contains("could not start"), "{error}");
     assert!(latest_graph(&sandbox.0).is_err());
+}
+
+/// The protocol can stay the same while the meaning of the results changes.
+fn other_release() {
+    let sandbox = Sandbox::new("release");
+    let mine = || worker("healthy", LONG).release("1.2.3");
+    let report = sandbox.scan(mine().env(RELEASE, "1.2.3")).unwrap();
+    let before = latest_graph(&sandbox.0).unwrap();
+    fs::write(sandbox.0.join("b.sql"), "reads Orders\n").unwrap();
+    for (worker, reason) in [
+        (mine().env(RELEASE, "1.2.4"), "is version 1.2.4"),
+        (mine(), "does not tell its version"),
+    ] {
+        let error = sandbox.scan(worker).unwrap_err();
+        assert_eq!(error.code, "worker_failed");
+        assert!(error.message.contains(reason), "{error}");
+        assert!(error.message.contains("nex 1.2.3"), "{error}");
+        assert_eq!(latest_graph(&sandbox.0).unwrap(), before);
+    }
+    let next = sandbox.scan(mine().env(RELEASE, "1.2.3")).unwrap();
+    assert_eq!((next.snapshot, next.edges), (report.snapshot + 1, 2));
 }
