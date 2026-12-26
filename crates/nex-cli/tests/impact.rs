@@ -720,6 +720,69 @@ public class OrderService
     );
 }
 
+/// The same for files that no project compiles, and when only the project decides.
+#[test]
+#[ignore = "needs the .NET workers"]
+fn code_that_the_project_leaves_out_does_not_hide_changes() {
+    let sandbox = Sandbox::new(true);
+    let project = |more: &str| {
+        let items = "<ItemGroup><Compile Remove=\"Old.cs\" /></ItemGroup>";
+        SERVER.replace("</Project>", &format!("{items}{more}</Project>"))
+    };
+    let close = "    public void Close(int id) { }\n";
+    let service = format!(
+        "using System.Data;
+using System.Data.SqlClient;
+namespace Shop;
+public class OrderService
+{{
+    public void Save(int id)
+    {{
+        new SqlCommand(Names.Save, new SqlConnection(\"\")) {{ CommandType = CommandType.StoredProcedure }};
+    }}
+#if !LEAN
+{close}#endif
+}}
+"
+    );
+    let names =
+        "namespace Shop;\nstatic class Names { public const string Save = \"dbo.SaveOrder\"; }\n";
+    sandbox.write("Server/Server.csproj", project(""));
+    sandbox.write("Server/OrderService.cs", &service);
+    sandbox.write("Server/Names.cs", names);
+    sandbox.write("Server/Old.cs", "class Old { }\n");
+    sandbox.ok(&["scan"]);
+
+    sandbox.edit("Server/Names.cs", "SaveOrder", "CloseOrder");
+    sandbox.write("Server/Old.cs", "class Old { void M() { } }\n");
+    let shown = sandbox.impact(&[]);
+    let save = "modified (relations)  server::Shop.OrderService.Save(System.Int32)";
+    assert!(shown[0].starts_with(save), "{shown:#?}");
+    assert!(shown.iter().any(|l| l.contains("Old.cs  not_compiled")));
+    sandbox.write("Server/Names.cs", names);
+
+    // The method moves to where nobody compiles it, or the project turns it off.
+    let gone = |reason: &str| {
+        let shown = sandbox.impact(&[]);
+        let close = "server::Shop.OrderService.Close(System.Int32)";
+        let line = format!("unconfirmed ({reason})  {close}");
+        assert!(shown.iter().any(|l| l.starts_with(&line)), "{shown:#?}");
+        assert!(
+            !shown.iter().any(|l| l.starts_with("deleted")),
+            "{shown:#?}"
+        );
+    };
+    sandbox.edit("Server/OrderService.cs", close, "");
+    let moved = format!("namespace Shop;\nclass Old\n{{\n{close}}}\n");
+    sandbox.write("Server/Old.cs", moved);
+    gone("incomplete");
+    sandbox.write("Server/OrderService.cs", &service);
+    sandbox.write("Server/Old.cs", "class Old { }\n");
+    let lean = "<PropertyGroup><DefineConstants>LEAN</DefineConstants></PropertyGroup>";
+    sandbox.write("Server/Server.csproj", project(lean));
+    gone("conditional code");
+}
+
 #[test]
 #[ignore = "needs the .NET workers"]
 fn scripts_with_errors_never_look_unchanged() {
