@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/nex-cli", "crates/nex-core", "crates/nex-store"]
+resolver = "2"
