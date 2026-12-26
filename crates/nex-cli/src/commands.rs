@@ -1,6 +1,7 @@
 //! Workspace commands: read arguments, call the settings service, print its report.
 
 use nex_core::error::{Error, Result};
+use nex_core::printable;
 use nex_core::scan::{scan, AnalyzerInfo, GapInfo, ScanReport};
 use nex_core::workspace::{Approval, SourceInfo, Status, Workspace};
 use serde_json::to_string as json;
@@ -76,13 +77,15 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
             if let Some(source) = &removal.source {
                 lines.push(format!(
                     "Removed {} (files kept at {})",
-                    source.alias, source.path
+                    printable(&source.alias),
+                    printable(&source.path)
                 ));
             }
             for binding in &removal.removed_bindings {
                 lines.push(format!(
                     "Removed binding {} -> {}",
-                    binding.source, binding.database
+                    printable(&binding.source),
+                    printable(&binding.database)
                 ));
             }
             report(json(&removal), lines.join("\n"))
@@ -104,7 +107,11 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
             let mut lines: Vec<_> = diagnosis
                 .issues
                 .iter()
-                .map(|i| format!("{}: {}\n  fix: {}", i.source, i.message, i.fix))
+                .map(|i| {
+                    let [source, message, fix] =
+                        [&i.source, &i.message, &i.fix].map(|s| printable(s));
+                    format!("{source}: {message}\n  fix: {fix}")
+                })
                 .collect();
             lines.push(match diagnosis.issues.len() {
                 0 => "No problems found".to_owned(),
@@ -185,7 +192,7 @@ fn confirm(path: &Path, input: &mut dyn BufRead, output: &mut dyn Write) -> io::
     write!(
         output,
         "{} is outside this workspace. Allow nex to use it? [y/N] ",
-        path.display()
+        printable(&path.display().to_string())
     )?;
     output.flush()?;
     let mut answer = String::new();
@@ -204,9 +211,9 @@ fn describe(status: Status, source: &SourceInfo) -> String {
 }
 
 fn line(source: &SourceInfo) -> String {
-    let mut line = format!("{}  {}", source.alias, source.path);
+    let mut line = format!("{}  {}", printable(&source.alias), printable(&source.path));
     if let Some(database) = &source.database {
-        line += &format!("  -> {database}");
+        line += &format!("  -> {}", printable(database));
     }
     if source.external {
         line += "  [external]";
@@ -252,7 +259,11 @@ fn scanned(report: &ScanReport) -> String {
     for gap in listed.iter().take(SHOWN_GAPS) {
         lines.push(format!(
             "  {}  {}:{}  {}: {}",
-            gap.source, gap.file, gap.line, gap.code, gap.detail
+            gap.source,
+            printable(&gap.file),
+            gap.line,
+            gap.code,
+            printable(&gap.detail)
         ));
     }
     if listed.len() > SHOWN_GAPS {

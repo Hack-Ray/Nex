@@ -1,5 +1,5 @@
 use nex_core::resolve::{parse_object, split_alias};
-use nex_core::{config::Config, latest_graph, workspace::Workspace, Graph, Query};
+use nex_core::{config::Config, latest_graph, printable, workspace::Workspace, Graph, Query};
 use std::{env, ffi::OsString, io};
 
 fn usage() -> io::Error {
@@ -87,7 +87,12 @@ pub fn run(command: &str, args: &[OsString]) -> io::Result<()> {
         let edge = step.edge;
         println!(
             "{}\t{}\t{}\t{}\t{}:{}",
-            step.depth, edge.from, edge.kind, edge.to, edge.file, edge.line
+            step.depth,
+            printable(&edge.from),
+            printable(&edge.kind),
+            printable(&edge.to),
+            printable(&edge.file),
+            edge.line
         );
     }
     Ok(())
