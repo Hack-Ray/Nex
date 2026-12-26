@@ -88,3 +88,8 @@ fn reuse(meta: fs::Metadata) -> io::Result<bool> {
     }
     Ok(false)
 }
+
+/// A read-only WAL connection can still need sidecar files.
+pub fn is_readonly(error: &StoreError) -> bool {
+    error.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly)
+}

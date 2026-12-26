@@ -312,24 +312,90 @@ pub fn impact(
         &config,
         &paths,
     );
+    Ok(report(comparison, &snapshot.info, kept, depth, unconfirmed))
+}
+
+/// Compare only stored inputs. The live inventory is used for freshness, never
+/// passed to collect() or any analyzer.
+pub fn published_impact(
+    workspace: &Workspace,
+    registry: &Registry,
+    base: Option<i64>,
+    depth: usize,
+) -> Result<(crate::status::StatusReport, ImpactReport)> {
+    let config = workspace.config()?;
+    let (status, paths) = crate::status::inspect(workspace, registry)?;
+    if status.reasons.contains(&"settings_changed") {
+        return Err(Error::new(
+            "settings_changed",
+            "source settings differ from the snapshot; run nex scan before comparing",
+        ));
+    }
+    let latest = status
+        .snapshot
+        .as_ref()
+        .ok_or_else(|| Error::new("not_scanned", "run nex scan first"))?;
+    let read = |id| {
+        nex_store::snapshot(workspace.root(), Some(id))
+            .map_err(unreadable)?
+            .ok_or_else(|| {
+                Error::new(
+                    "unknown_snapshot",
+                    "snapshot not retained; check nex_status",
+                )
+            })
+    };
+    let now = read(latest.id)?;
+    let old =
+        read(base.unwrap_or_else(|| status.snapshots.iter().rev().nth(1).unwrap_or(latest).id))?;
+    if now.info.id != latest.id || old.info.id > latest.id {
+        return Err(Error::new("snapshot_changed", "snapshot changed; retry"));
+    }
+    let (Some(before), Some(after)) = (&old.version, &now.version) else {
+        return Err(Error::new(
+            "old_snapshot",
+            "comparison needs two versioned snapshots",
+        ));
+    };
+    let comparison = Comparison::new(
+        Side::new(&old.graph, before),
+        Side::new(&now.graph, after),
+        registry,
+        &config,
+        &paths,
+    );
+    let impact = report(
+        comparison,
+        &old.info,
+        status.snapshots.clone(),
+        depth,
+        BTreeSet::new(),
+    );
+    Ok((status, impact))
+}
+
+fn report(
+    comparison: Comparison<'_>,
+    info: &nex_store::SnapshotInfo,
+    kept: Vec<SnapshotEntry>,
+    depth: usize,
+    mut unconfirmed: BTreeSet<Unconfirmed>,
+) -> ImpactReport {
     comparison.notes(&mut unconfirmed);
     let changes = comparison.changes();
     let dependents = comparison.dependents(&changes, depth);
     let sources = comparison.sources();
     let sure = changes.iter().all(|c| c.change != Kind::Unconfirmed);
-    Ok(ImpactReport {
+    ImpactReport {
         complete: sure && unconfirmed.is_empty(),
-        base: (&snapshot.info).into(),
-        other_bases: kept
-            .into_iter()
-            .filter(|s| s.id != snapshot.info.id)
-            .collect(),
+        base: info.into(),
+        other_bases: kept.into_iter().filter(|s| s.id != info.id).collect(),
         sources,
         changes,
         dependents,
         depth: (depth != usize::MAX).then_some(depth),
         unconfirmed: unconfirmed.into_iter().collect(),
-    })
+    }
 }
 
 /// One of the two graphs.

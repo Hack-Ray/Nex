@@ -87,6 +87,9 @@ pub(crate) const CLOSED: &str = "the folder cannot be opened";
 pub(crate) const EMPTY: &str = "the folder is empty but had files; it may not be mounted";
 
 pub(crate) fn unreadable(error: nex_store::StoreError) -> Error {
+    if nex_store::is_readonly(&error) {
+        return Error::new("readonly_index", ".nex/index.db uses SQLite WAL. Ask the workspace owner to allow SQLite to create .nex/index.db-wal and .nex/index.db-shm, or provide a consistent SQLite backup in a writable .nex directory. Do not copy the live database alone.");
+    }
     if nex_store::is_damaged(&error) {
         let message = ".nex/index.db is damaged; `nex scan` repairs or replaces it";
         return Error::new("damaged_index", format!("{message}{REPAIR}"));
@@ -99,6 +102,10 @@ pub(crate) fn unreadable(error: nex_store::StoreError) -> Error {
 }
 
 pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport> {
+    inspect(workspace, registry).map(|(report, _)| report)
+}
+
+pub(crate) fn inspect(workspace: &Workspace, registry: &Registry) -> Result<(StatusReport, Paths)> {
     let config = workspace.config()?;
     let history = nex_store::history(workspace.root()).map_err(unreadable)?;
     let last = nex_store::latest_version(workspace.root()).map_err(unreadable)?;
@@ -183,13 +190,16 @@ pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport
         _ if any(State::Offline) => State::Offline,
         _ => State::Current,
     };
-    Ok(StatusReport {
-        index,
-        snapshot: last.as_ref().map(|(info, _)| info.into()),
-        snapshots: history.iter().map(SnapshotEntry::from).collect(),
-        reasons: reasons.into_iter().collect(),
-        sources,
-    })
+    Ok((
+        StatusReport {
+            index,
+            snapshot: last.as_ref().map(|(info, _)| info.into()),
+            snapshots: history.iter().map(SnapshotEntry::from).collect(),
+            reasons: reasons.into_iter().collect(),
+            sources,
+        },
+        paths,
+    ))
 }
 
 fn changes(base: &Version, registry: &Registry, listed: &Listed, paths: &Paths) -> Vec<FileChange> {
