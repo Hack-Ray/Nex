@@ -542,3 +542,35 @@ fn changes_share_their_callers() {
     assert_eq!(of(".t5"), ["local::dbo.p5", "local::dbo.t4"]);
     assert_eq!(of(".p0"), ["local::dbo.q0"]);
 }
+
+/// A part of a source becomes a source of its own. Its objects get another ID, but exist.
+#[test]
+fn a_new_source_inside_of_another_deletes_nothing() {
+    use nex_core::status::status;
+    let sandbox = Sandbox::shop("nested");
+    sandbox.write("db/more/new.sql", "proc New\n");
+    sandbox.write("db/more/old.sql", "option x\nproc Old\n");
+    sandbox.write("db/users.sql", "proc User\nuses New\nuses Old\n");
+    sandbox.scan();
+    sandbox.add("db/more", "more");
+    sandbox.delete("db/more/old.sql");
+    let report = compare(&sandbox);
+    assert_eq!(
+        changes(&report),
+        [
+            "Deleted db::dbo.old: 1 Old db::dbo.user",
+            "Unconfirmed/moved_source db::dbo.new: 1 Old db::dbo.user",
+        ]
+    );
+    let detail = report.changes[1].detail.as_deref();
+    assert_eq!(detail, Some("more/new.sql belongs to the source more now"));
+    assert_eq!(
+        notes(&report),
+        ["db more/old.sql untraced", "more - new_source"]
+    );
+    let files = |changes: &[nex_core::impact::SourceImpact]| changes[2].files.len();
+    assert_eq!(files(&report.sources), 1);
+    let now = status(&sandbox.open(), &sandbox.registry()).unwrap();
+    let changed: Vec<_> = now.sources[2].changes.iter().map(|c| &*c.file).collect();
+    assert_eq!(changed, ["more/old.sql"]);
+}

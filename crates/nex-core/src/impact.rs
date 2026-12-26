@@ -277,8 +277,12 @@ pub fn impact(
     }
     let mut unconfirmed = BTreeSet::new();
     let reached = workspace.reach(&config);
-    let roots = reached.iter().filter_map(|(_, path)| path.as_ref().ok());
-    let roots: Vec<_> = roots.cloned().collect();
+    let known = reached.iter().filter_map(|(id, path)| {
+        let path = path.as_ref().ok()?;
+        Some((id.clone(), path.clone()))
+    });
+    let known: Vec<_> = known.collect();
+    let roots: Vec<_> = known.iter().map(|(_, path)| path.clone()).collect();
     let mut listed = Vec::new();
     for (id, path) in reached {
         let found = path.ok().map(|root| Listed::new(id.clone(), root, &roots));
@@ -297,7 +301,7 @@ pub fn impact(
             detail: format!("{detail}; its objects are not compared"),
         });
     }
-    let paths = compare::paths(&listed);
+    let paths = Paths::new(&listed, &known);
     let saved = Analyses::open(workspace.root());
     let now = collect(&config, registry, listed, &saved)?;
 
@@ -657,8 +661,9 @@ impl<'a> Comparison<'a> {
             }
         }
         for file in self.old.version.files.iter().filter(|f| both(&f.source)) {
-            let exists = self.paths.get(&file.source);
-            if !exists.is_some_and(|all| all.contains(&file.file)) && !self.is_moved(file) {
+            let exists = self.paths.has(&file.source, &file.file)
+                || self.paths.moved(&file.source, &file.file).is_some();
+            if !exists && !self.is_moved(file) {
                 check(file, None);
             }
         }
@@ -771,11 +776,11 @@ impl<'a> Comparison<'a> {
                 None => {
                     if let Some(around) = self.new.files.closed_around(&d.source, &d.file) {
                         problem = problem.or(Some(("unreadable".into(), around.file.clone())));
-                    } else if self
-                        .paths
-                        .get(&d.source)
-                        .is_some_and(|all| all.contains(&d.file))
-                    {
+                    } else if let Some(other) = self.paths.moved(&d.source, &d.file) {
+                        let detail =
+                            format!("{} belongs to the source {} now", d.file, self.alias(other));
+                        return unsure("moved_source", detail);
+                    } else if self.paths.has(&d.source, &d.file) {
                         // An analyzer that cannot run may declare fewer types.
                         present = true;
                         continue;

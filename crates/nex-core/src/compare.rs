@@ -7,6 +7,7 @@ use crate::{files, fingerprint};
 use nex_store::{FileVersion, Version};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,15 +57,55 @@ pub(crate) fn inventory(registry: &Registry, listed: &Listed) -> Vec<FileVersion
     listed.entries.iter().filter_map(version).collect()
 }
 
-/// The paths of everything that was found in each source, also of types that nobody reads.
-pub(crate) type Paths = HashMap<String, HashSet<String>>;
+/// Everything that was found in each source, also files of types that nobody reads.
+pub(crate) struct Paths {
+    files: HashMap<String, HashSet<String>>,
+    /// Sources inside of another one, by the ID of that one: their folders and IDs.
+    nested: HashMap<String, Vec<(String, String)>>,
+}
 
-pub(crate) fn paths<'a>(listed: impl IntoIterator<Item = &'a Listed>) -> Paths {
-    let files = |l: &Listed| l.entries.iter().map(|e| e.file.clone()).collect();
-    listed
-        .into_iter()
-        .map(|l| (l.id.clone(), files(l)))
-        .collect()
+impl Paths {
+    /// `roots` also has the sources that could not be listed.
+    pub fn new<'a>(
+        listed: impl IntoIterator<Item = &'a Listed>,
+        roots: &[(String, PathBuf)],
+    ) -> Self {
+        let files = |l: &Listed| l.entries.iter().map(|e| e.file.clone()).collect();
+        let files = listed.into_iter().map(|l| (l.id.clone(), files(l)));
+        let mut nested: HashMap<_, Vec<_>> = HashMap::new();
+        for (outer, root) in roots {
+            for (inner, path) in roots.iter().filter(|(_, path)| path != root) {
+                if let Ok(folder) = path.strip_prefix(root) {
+                    let parts = folder.iter().map(|part| part.to_string_lossy());
+                    let folder = parts.fold(String::new(), |all, part| all + &part + "/");
+                    let inside = nested.entry(outer.clone()).or_default();
+                    inside.push((folder, inner.clone()));
+                }
+            }
+        }
+        // The innermost one has the file.
+        let length = |(folder, _): &(String, String)| std::cmp::Reverse(folder.len());
+        nested.values_mut().for_each(|all| all.sort_by_key(length));
+        Self {
+            files: files.collect(),
+            nested,
+        }
+    }
+
+    pub fn has(&self, source: &str, file: &str) -> bool {
+        self.files.get(source).is_some_and(|all| all.contains(file))
+    }
+
+    /// The source inside of this one that has the file now, or may have it.
+    pub fn moved(&self, source: &str, file: &str) -> Option<&str> {
+        let mut nested = self.nested.get(source)?.iter();
+        let (rest, id) =
+            nested.find_map(|(folder, id)| Some((file.strip_prefix(&**folder)?, id)))?;
+        let known = self.files.get(id);
+        known
+            .is_none_or(|all| all.contains(rest))
+            .then_some(id.as_str())
+    }
 }
 
 /// Folders and links that could not be entered, and what is known about each file.
@@ -135,7 +176,7 @@ pub(crate) fn changes(
         found.push(FileChange { file, change });
     };
     for old in base.files.iter().filter(|f| f.source == source) {
-        let exists = || paths.get(source).is_some_and(|all| all.contains(&old.file));
+        let exists = || paths.has(source, &old.file) || paths.moved(source, &old.file).is_some();
         match after.get(source, &old.file) {
             Some(new) if new.hash.is_none() && old.hash.is_none() => {}
             Some(new) if new.hash.is_none() => add(&old.file, FileState::Unreadable),

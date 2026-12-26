@@ -2,7 +2,7 @@
 //! stored.
 
 use crate::analysis::Registry;
-use crate::compare::{self, FileChange};
+use crate::compare::{self, FileChange, Paths};
 use crate::error::{Error, Result};
 use crate::repository::Revision;
 use crate::scan::{analyzers, source_version, Listed};
@@ -10,6 +10,7 @@ use crate::workspace::Workspace;
 use nex_store::{SourceVersion, Version};
 use serde::Serialize;
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -110,11 +111,23 @@ pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport
     }
 
     let reached = workspace.reach(&config);
-    let paths = reached.iter().filter_map(|(_, path)| path.as_ref().ok());
-    let paths: Vec<_> = paths.cloned().collect();
+    let roots = reached.iter().filter_map(|(id, path)| {
+        let path = path.as_ref().ok()?;
+        Some((id.clone(), path.clone()))
+    });
+    let roots: Vec<_> = roots.collect();
+    let folders: Vec<_> = roots.iter().map(|(_, path)| path.clone()).collect();
     let count = reached.len();
+    let list = |(id, path): (String, std::io::Result<PathBuf>)| {
+        let listed = path
+            .ok()
+            .and_then(|root| Listed::new(id.clone(), root, &folders).ok());
+        (id, listed)
+    };
+    let listed: Vec<_> = reached.into_iter().map(list).collect();
+    let paths = Paths::new(listed.iter().filter_map(|(_, l)| l.as_ref()), &roots);
     let mut sources = Vec::new();
-    for (id, path) in reached {
+    for (id, listed) in listed {
         let old = base.and_then(|b| b.sources.iter().find(|s| s.id == id));
         let mut source = SourceStatus {
             alias: config.name(&id).to_owned(),
@@ -124,9 +137,6 @@ pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport
             now: None,
             changes: Vec::new(),
         };
-        let listed = path
-            .ok()
-            .and_then(|root| Listed::new(id, root, &paths).ok());
         if let Some(listed) = listed {
             if base.is_some_and(|base| compare::emptied(base, &listed)) {
                 source.problem = Some(EMPTY);
@@ -144,7 +154,7 @@ pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport
                 source.now = Some(revision);
                 source.state = match (base, old) {
                     (Some(base), Some(_)) => {
-                        source.changes = changes(base, registry, &listed);
+                        source.changes = changes(base, registry, &listed, &paths);
                         match source.changes.is_empty() {
                             true => State::Current,
                             false => State::Outdated,
@@ -178,7 +188,7 @@ pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport
     })
 }
 
-fn changes(base: &Version, registry: &Registry, listed: &Listed) -> Vec<FileChange> {
+fn changes(base: &Version, registry: &Registry, listed: &Listed, paths: &Paths) -> Vec<FileChange> {
     let now = compare::inventory(registry, listed);
-    compare::changes(&listed.id, base, &now, &compare::paths([listed]))
+    compare::changes(&listed.id, base, &now, paths)
 }
