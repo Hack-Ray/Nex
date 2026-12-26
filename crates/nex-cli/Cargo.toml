@@ -1,0 +1,12 @@
+[package]
+name = "nex-cli"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "nex"
+path = "src/main.rs"
+
+[dependencies]
+nex-core = { path = "../nex-core" }
