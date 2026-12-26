@@ -8,6 +8,10 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 
+mod config_file;
+
+pub use config_file::{read_config, update_config};
+
 pub const STATE_DIR: &str = ".nex";
 
 /// Return true only when this call creates the configuration.
