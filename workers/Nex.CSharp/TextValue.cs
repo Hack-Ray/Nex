@@ -88,7 +88,16 @@ internal sealed class TextValue
                     return all;
                 case BinaryExpressionSyntax { RawKind: (int)SyntaxKind.AddExpression } sum
                     when model.GetTypeInfo(sum).Type?.SpecialType == SpecialType.System_String:
-                    return Join([sum.Left, sum.Right], Next);
+                    // `"a" + "b" + ...` nests to the left, once per line of a long statement.
+                    var terms = new Stack<ExpressionSyntax>([sum.Right]);
+                    var left = sum.Left;
+                    while (left is BinaryExpressionSyntax { RawKind: (int)SyntaxKind.AddExpression } more
+                        && model.GetTypeInfo(more).Type?.SpecialType == SpecialType.System_String)
+                    {
+                        terms.Push(more.Right);
+                        left = more.Left;
+                    }
+                    return Join(terms.Prepend(left), Next);
             }
             // A variable of the same method usually holds the SQL itself, line by line.
             if (expression is IdentifierNameSyntax && model.GetSymbolInfo(expression).Symbol is ILocalSymbol local)
@@ -146,16 +155,23 @@ internal sealed class TextValue
         var declaration = reference.GetSyntax();
         switch (symbol)
         {
-            case ILocalSymbol when declaration is VariableDeclaratorSyntax { Initializer.Value: { } value }:
-                var scope = declaration.Ancestors().FirstOrDefault(n => n is MemberDeclarationSyntax and not GlobalStatementSyntax or CompilationUnitSyntax);
-                return scope is null || IsWritten(scope, symbol.Name) ? null : value;
+            case ILocalSymbol when declaration is VariableDeclaratorSyntax variable:
+                var scope = declaration.Ancestors().First(n => n is MemberDeclarationSyntax and not GlobalStatementSyntax or CompilationUnitSyntax);
+                var writes = Writes(scope, symbol.Name).Take(2).ToList();
+                return (variable.Initializer?.Value, writes) switch
+                {
+                    ({ } value, []) => value,
+                    // Without a value at first, the compiler ensures that it was assigned.
+                    (null, [{ Parent: AssignmentExpressionSyntax { RawKind: (int)SyntaxKind.SimpleAssignmentExpression } only }]) => only.Right,
+                    _ => null,
+                };
             case IFieldSymbol { IsReadOnly: true }:
             case IPropertySymbol { SetMethod: null, IsVirtual: false, IsAbstract: false, IsOverride: false, ContainingType.TypeKind: not TypeKind.Interface }:
                 var fixedValue = declaration is PropertyDeclarationSyntax property
                     ? property.ExpressionBody?.Expression ?? property.Initializer?.Value
                         ?? (property.AccessorList?.Accessors is [{ ExpressionBody: { } body }] ? body.Expression : null)
                     : Members.Initializer(declaration);
-                var isWritten = symbol.ContainingType.DeclaringSyntaxReferences.Any(r => IsWritten(r.GetSyntax(), symbol.Name));
+                var isWritten = symbol.ContainingType.DeclaringSyntaxReferences.Any(r => Writes(r.GetSyntax(), symbol.Name).Any());
                 return fixedValue is null || isWritten ? null : fixedValue;
             default:
                 return null;
@@ -163,11 +179,11 @@ internal sealed class TextValue
     }
 
     /// <summary>
-    /// Whether something with that name gets another value. Names are enough: a mix-up only
-    /// makes a value unknown.
+    /// Where something with that name gets a value. Names are enough: a mix-up only makes a
+    /// value unknown.
     /// </summary>
-    private static bool IsWritten(SyntaxNode scope, string name) => scope.DescendantNodes().OfType<IdentifierNameSyntax>()
-        .Any(id => id.Identifier.ValueText == name && IsTarget(id));
+    private static IEnumerable<IdentifierNameSyntax> Writes(SyntaxNode scope, string name) => scope.DescendantNodes()
+        .OfType<IdentifierNameSyntax>().Where(id => id.Identifier.ValueText == name && IsTarget(id));
 
     private static bool IsTarget(ExpressionSyntax expression)
     {

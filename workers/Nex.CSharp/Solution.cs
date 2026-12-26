@@ -272,8 +272,13 @@ internal sealed partial class Solution
         unit.IsIncomplete |= unit.Packages.Count == 0 && !project.HasOtherFrameworks;
     }
 
-    public static string Names(IEnumerable<Unit> units) =>
-        string.Join(" or ", units.Select(u => u.Project!.File.Name).Distinct().Order(StringComparer.Ordinal));
+    /// <summary>For people. This worker only knows the IDs of sources, not their names.</summary>
+    public static string Names(IReadOnlyList<Unit> units)
+    {
+        var sources = units.Select(u => u.Source).Distinct().Count();
+        return string.Join(" or ", units.Select(u => u.Project!.File.Name).Distinct().Order(StringComparer.Ordinal))
+            + (sources > 1 ? $" in {sources} sources" : "");
+    }
 
     /// <summary>A library is a copy of what a project builds, so it changes with the project.</summary>
     private void LinkLibrary(SourceFile library, bool isUsed)

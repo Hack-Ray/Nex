@@ -1,0 +1,756 @@
+//! The real Roslyn worker. Build it, set NEX_CSHARP_WORKER, then add `-- --ignored`; see
+//! README.md. Without that variable these tests fail instead of passing silently.
+
+use nex_analyzers::{csharp, worker::Worker, CSHARP_VARIABLE};
+use nex_core::analysis::{validate, Analysis, SourceAnalyzer, Unit};
+use nex_core::contract;
+
+fn worker() -> Worker {
+    let path = std::env::var_os(CSHARP_VARIABLE)
+        .unwrap_or_else(|| panic!("set {CSHARP_VARIABLE} to the built worker"));
+    csharp(path.into())
+}
+
+/// Paths start with the source.
+fn analyze(files: &[(&str, &str)]) -> Vec<Analysis> {
+    let units: Vec<_> = files
+        .iter()
+        .map(|(path, text)| {
+            let (source, file) = path.split_once('/').unwrap();
+            Unit {
+                source: source.into(),
+                path: Some(format!("/work/{path}").into()),
+                file: file.into(),
+                text: (*text).into(),
+                ..Unit::default()
+            }
+        })
+        .collect();
+    let worker = worker();
+    let results = worker.analyze(&units).unwrap();
+    validate(&worker, &units, &results).unwrap();
+    results
+}
+
+/// `<line> <owner> <what>`, sorted. Definitions only appear as owners.
+fn describe(result: &Analysis) -> Vec<String> {
+    let owner = |from: Option<usize>| {
+        from.map_or("-".into(), |index| {
+            let d = &result.definitions[index];
+            let package = d
+                .package
+                .iter()
+                .map(|p| format!("{p}/"))
+                .collect::<String>();
+            format!("{package}{}", d.name)
+        })
+    };
+    let mut lines: Vec<(u32, String)> = Vec::new();
+    for r in &result.references {
+        let source = r.source.iter().map(|s| format!("{s}:")).collect::<String>();
+        let package = r
+            .package
+            .iter()
+            .map(|p| format!("{p}/"))
+            .collect::<String>();
+        let file = r.file.iter().map(|f| format!(" ({f})")).collect::<String>();
+        let target = format!("{source}{package}{}{file}", r.name);
+        let owner = owner(r.from);
+        lines.push((
+            r.line,
+            match r.incoming {
+                true => format!("{target} {} {owner}", r.kind),
+                false => format!("{owner} {} {target}", r.kind),
+            },
+        ));
+    }
+    for f in &result.findings {
+        lines.push((
+            f.line,
+            format!("{} ? {}: {}", owner(f.from), f.code, f.detail),
+        ));
+    }
+    for f in &result.fragments {
+        let kind = f.database_kind.as_deref().unwrap_or("?");
+        let text = format!("{} {kind} {:?} {:?}", owner(f.from), f.text, f.lines);
+        lines.push((f.lines[0], text));
+    }
+    lines.sort();
+    let print = |(line, text)| format!("{line} {text}");
+    lines.into_iter().map(print).collect()
+}
+
+/// All that must be found in the first file.
+fn expect(files: &[(&str, &str)], expected: &[&str]) {
+    let result = &analyze(files)[0];
+    assert_eq!(describe(result), expected, "{}", files[0].1);
+}
+
+/// The project of the examples. Its packages explain names that are unknown.
+const SHOP: (&str, &str) = (
+    "s/Shop.csproj",
+    "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Some.Package\"/></ItemGroup></Project>",
+);
+
+fn project(items: &str) -> String {
+    format!("<Project Sdk=\"Microsoft.NET.Sdk\">\n<ItemGroup>\n{items}\n</ItemGroup>\n</Project>")
+}
+
+fn hint(path: &str) -> String {
+    format!(
+        "<Reference Include=\"Shared, Version=1.0.0.0\"><HintPath>{path}</HintPath></Reference>"
+    )
+}
+
+/// Code of a method in a class that has a connection `c`.
+fn with_connection(body: &str) -> String {
+    format!("using System.Data; using System.Data.Common; using System.Data.SqlClient;\nclass A {{ SqlConnection c; void M(bool b, string p) {{\n{body}\n}} }}")
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn real_worker_passes_the_contract() {
+    contract::check(
+        &worker(),
+        &contract::Samples {
+            valid: "using System.Data.SqlClient;\nclass Orders\n{\n  void Save(string p)\n  {\n    new SqlCommand(@\"SELECT 1\n      FROM dbo.a\");\n    new SqlCommand(p);\n  }\n}",
+            broken: "class A { string s = \"nex_contract_secret\"; void M( }",
+        },
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn members_have_full_signatures() {
+    let code = "namespace N;
+interface I<T> { void Save(T item); int Count { get; } }
+partial class Repo<T> : I<T>
+{
+  public Repo(int a) { }
+  public void Save(T item) { }
+  public void Save(int[] a, ref string b, System.Collections.Generic.List<T> c) { }
+  void I<T>.Save(T item) { }
+  public int Count => 1;
+  public int Plain { get; set; }
+  public int this[int i] => i;
+  ~Repo() { }
+  public static Repo<T> operator +(Repo<T> a, Repo<T> b) => a;
+  class Inner { static Inner() { } U Map<U>(U x) => x; }
+}
+record Data(int Id);
+enum E { A }";
+    let result = &analyze(&[("s/A.cs", code), SHOP])[0];
+    let found: Vec<_> = result
+        .definitions
+        .iter()
+        .map(|d| {
+            assert_eq!(d.package.as_deref(), Some("Shop"));
+            format!("{} {} {}", d.line, d.kind, d.name)
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "2 method N.I`1.Save(`0)",
+            "2 property N.I`1.Count",
+            "5 constructor N.Repo`1.#ctor(System.Int32)",
+            "6 method N.Repo`1.Save(`0)",
+            "7 method N.Repo`1.Save(System.Int32[],System.String@,System.Collections.Generic.List{`0})",
+            "8 method N.Repo`1.N#I{T}#Save(`0)",
+            "9 property N.Repo`1.Count",
+            "11 property N.Repo`1.Item(System.Int32)",
+            "12 method N.Repo`1.Finalize",
+            "13 method N.Repo`1.op_Addition(N.Repo{`0},N.Repo{`0})",
+            "14 constructor N.Repo`1.Inner.#ctor",
+            "14 constructor N.Repo`1.Inner.#cctor",
+            "14 method N.Repo`1.Inner.Map``1(``0)",
+            "16 constructor N.Data.#ctor(System.Int32)",
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn stored_procedures_with_constant_names() {
+    expect(
+        &[
+            (
+                "s/A.cs",
+                "using System.Data; using System.Data.SqlClient; using Ms = Microsoft.Data.SqlClient;
+class A {
+  SqlConnection c; SqlCommand field; const string Name = \"dbo.Const\";
+  static readonly string Fixed = \"dbo.\" + nameof(Fixed);
+  string Get { get; } = \"dbo.Get\";
+  void M(SqlCommand given) {
+    new SqlCommand(\"dbo.Order\", c) { CommandType = CommandType.StoredProcedure };
+    using (var x = c.CreateCommand()) {
+      x.CommandText =
+        Name;
+      x.CommandType = CommandType.StoredProcedure;
+      x.CommandText = Fixed;
+      x.CommandText = Get;
+      x.CommandText = Other.Name + $\"_{1}\";
+    }
+    field.CommandText = \"[dbo].[a.b]\";
+    given.CommandType = CommandType.StoredProcedure;
+    given.CommandText = \"Db..x;2\";
+    string late; late = \"dbo.Late\";
+    Ms.SqlCommand target = new(late, null) { CommandType = CommandType.StoredProcedure };
+    var adapter = new SqlDataAdapter(\"Load\", c);
+    adapter.SelectCommand.CommandType = CommandType.StoredProcedure;
+    System.Action run = () => new SqlCommand(string.Concat(\"dbo.\", \"Text\"), c);
+  }
+  void Prepare() { field.CommandType = CommandType.StoredProcedure; }
+}",
+            ),
+            ("s/Other.cs", "class Other { public const string Name = \"dbo.Other\"; }"),
+            SHOP,
+        ],
+        &[
+            "7 Shop/A.M(System.Data.SqlClient.SqlCommand) sqlserver \"EXEC [dbo].[Order]\" [7]",
+            "10 Shop/A.M(System.Data.SqlClient.SqlCommand) sqlserver \"EXEC [dbo].[Const]\" [10]",
+            "12 Shop/A.M(System.Data.SqlClient.SqlCommand) sqlserver \"EXEC [dbo].[Fixed]\" [12]",
+            "13 Shop/A.M(System.Data.SqlClient.SqlCommand) sqlserver \"EXEC [dbo].[Get]\" [13]",
+            "14 Shop/A.M(System.Data.SqlClient.SqlCommand) sqlserver \"EXEC [dbo].[Other_1]\" [14]",
+            "16 Shop/A.M(System.Data.SqlClient.SqlCommand) sqlserver \"EXEC [dbo].[a.b]\" [16]",
+            "18 Shop/A.M(System.Data.SqlClient.SqlCommand) sqlserver \"EXEC [Db]..[x];2\" [18]",
+            "19 Shop/A.M(System.Data.SqlClient.SqlCommand) sqlserver \"EXEC [dbo].[Late]\" [19]",
+            "21 Shop/A.M(System.Data.SqlClient.SqlCommand) sqlserver \"EXEC [Load]\" [21]",
+            // A procedure name runs without its type too.
+            "23 Shop/A.M(System.Data.SqlClient.SqlCommand) sqlserver \"dbo.Text\" [23]",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn sql_text_keeps_the_lines_of_the_source() {
+    let body = "var sql = @\"SELECT *
+  FROM dbo.a
+  WHERE x = @x\";
+new SqlCommand(sql, c);
+new SqlCommand(\"SELECT 1\\nFROM dbo.b\" +
+  \" WHERE \" + @\"y = 1
+  AND z = 2\", c);
+new SqlCommand(\"\"\"
+  SELECT 2
+
+  FROM dbo.c
+  \"\"\", c);
+IDbConnection i = new SqlConnection(); using var j = i.CreateCommand(); j.CommandText = $\"SELECT {3}\";
+new SqlCommand(sql) { CommandType = CommandType.Text };";
+    let owner = "Shop/A.M(System.Boolean,System.String) sqlserver";
+    let sql = "\"SELECT *\\n  FROM dbo.a\\n  WHERE x = @x\" [3, 4, 5]";
+    expect(
+        &[("s/A.cs", &with_connection(body)), SHOP],
+        &[
+            &format!("3 {owner} {sql}"),
+            &format!("3 {owner} {sql}"),
+            &format!("7 {owner} \"SELECT 1\\nFROM dbo.b WHERE y = 1\\n  AND z = 2\" [7, 7, 9]"),
+            &format!("11 {owner} \"SELECT 2\\n\\nFROM dbo.c\" [11, 12, 13]"),
+            &format!("15 {owner} \"SELECT 3\" [15]"),
+        ],
+    );
+    // One string per line, as many programs have it.
+    let long: Vec<_> = (0..2000).map(|i| format!("\"SELECT {i} \"")).collect();
+    let code = with_connection(&format!("new SqlCommand({});", long.join(" +\n")));
+    let result = &analyze(&[("s/A.cs", &code), SHOP])[0];
+    assert_eq!(result.fragments[0].lines, [3]);
+    assert!(result.fragments[0].text.ends_with("SELECT 1999 "));
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn sql_that_is_not_certain_is_a_gap() {
+    let not_constant = "dynamic_sql: the text of SqlCommand is not constant";
+    let runs = |name: &str| {
+        format!("unsupported_database_call: {name} runs SQL in code that is not analyzed")
+    };
+    let unknown = "unknown_command: CommandText is set on an object of an unknown type";
+    let cases = [
+        ("new SqlCommand(p, c);", not_constant.to_owned()),
+        ("new SqlCommand(\"dbo.\" + p, c);", not_constant.into()),
+        ("new SqlCommand($\"dbo.{p}\", c);", not_constant.into()),
+        (
+            "var s = \"dbo.a\"; if (b) s = \"dbo.b\"; new SqlCommand(s);",
+            not_constant.into(),
+        ),
+        (
+            "new SqlCommand(b ? \"dbo.a\" : \"dbo.b\", c);",
+            not_constant.into(),
+        ),
+        (
+            "var x = new SqlCommand(); x.CommandText += \"a\";",
+            not_constant.into(),
+        ),
+        (
+            "var x = new SqlCommand { CommandText = Some.Thing() };",
+            not_constant.into(),
+        ),
+        (
+            "new SqlCommand(\"SELECT nex_secret\") { CommandType = CommandType.StoredProcedure };",
+            "unknown_procedure: the text of a stored procedure command is not a name".into(),
+        ),
+        (
+            "new SqlCommand(\"Orders\") { CommandType = CommandType.TableDirect };",
+            "unsupported_database_call: SqlCommand uses CommandType.TableDirect".into(),
+        ),
+        (
+            "new SqlBulkCopy(c) { DestinationTableName = \"dbo.a\" };",
+            "unsupported_database_call: SqlBulkCopy writes to a table".into(),
+        ),
+        ("c.Execute(\"dbo.a\");", runs("Execute")),
+        (
+            "Helper.Run(\"dbo.a\", CommandType.StoredProcedure);",
+            runs("Run"),
+        ),
+        (
+            "DbCommand x = Db.GetStoredProcCommand(\"dbo.a\");",
+            runs("GetStoredProcCommand"),
+        ),
+        (
+            "var x = Some.Thing(); x.CommandText = \"dbo.a\";",
+            unknown.into(),
+        ),
+        (
+            "new OracleCommand(\"BEGIN a; END;\");",
+            "unknown_command: OracleCommand gets a text, but its type is unknown".into(),
+        ),
+    ];
+    // Each in a source of its own.
+    let code: Vec<_> = cases.iter().map(|c| with_connection(c.0)).collect();
+    let paths: Vec<_> = (0..cases.len())
+        .map(|i| (format!("s{i}/A.cs"), format!("s{i}/Shop.csproj")))
+        .collect();
+    let files = paths.iter().zip(&code).flat_map(|((file, project), code)| {
+        [(file.as_str(), code.as_str()), (project.as_str(), SHOP.1)]
+    });
+    let results = analyze(&files.collect::<Vec<_>>());
+    for (i, (body, expected)) in cases.iter().enumerate() {
+        let gap = format!("3 Shop/A.M(System.Boolean,System.String) ? {expected}");
+        assert_eq!(describe(&results[2 * i]), [gap], "{body}");
+    }
+    // The program does not show the database, but its SQL is known.
+    let body =
+        "DbCommand x = null; x.CommandText = \"SELECT 1\"; new Npgsql.NpgsqlCommand(\"dbo.a\");";
+    let owner = "3 Shop/A.M(System.Boolean,System.String) ?";
+    expect(
+        &[("s/A.cs", &with_connection(body)), SHOP],
+        &[
+            &format!("{owner} \"SELECT 1\" [3]"),
+            &format!("{owner} \"dbo.a\" [3]"),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn only_real_commands_run_sql() {
+    expect(
+        &[
+            (
+                "s/A.cs",
+                "using System.Data.SqlClient;
+class A {
+  class SqlCommand { public SqlCommand(string s) { } public string CommandText; }
+  void M() { new SqlCommand(\"dbo.Fake\").CommandText = \"dbo.Fake\"; }
+  // new System.Data.SqlClient.SqlCommand(\"dbo.Comment\");
+  string s = \"new System.Data.SqlClient.SqlCommand(\\\"dbo.Text\\\")\";
+}
+class B { void M() { var name = \"dbo.Unused\"; new SqlCommand(\"\"); } }",
+            ),
+            SHOP,
+        ],
+        &["4 Shop/A.M CALLS s:Shop/A.SqlCommand.#ctor(System.String)"],
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn calls_name_the_exact_overload() {
+    expect(
+        &[
+            (
+                "s/A.cs",
+                "using System.Linq;
+class A {
+  readonly Repo repo = new Repo();
+  void Int() { repo.Save(1); }
+  void Text() { repo?.Save(\"a\"); }
+  void Generic() { repo.Save(new[] { 1 }); 5.Twice(); Extensions.Twice(6); }
+  void Lambda() { new[] { 1 }.ToList().ForEach(x => { void L() { repo.Save(x); } L(); }); }
+  void Group() { new[] { \"\" }.ToList().ForEach(repo.Save); }
+  void Data() { repo.Plain = repo[1] + repo.Sum; }
+  void Operator() { var x = repo + repo; string s = x; using (x) { } }
+  void Named() { var s = nameof(repo.Save) + \"repo.Save(1)\"; /* repo.Save(1) */ }
+}",
+            ),
+            (
+                "s/Repo.cs",
+                "class Repo : System.IDisposable {
+  public void Save(int x) { } public void Save(string x) { } public void Save<T>(T[] x) { }
+  public int Plain { get; set; } public int Sum => 1; public int this[int i] => i;
+  public static Repo operator +(Repo a, Repo b) => a;
+  public static implicit operator string(Repo r) => null;
+  public void Dispose() { }
+}
+static class Extensions { public static void Twice(this int x) { } }",
+            ),
+            SHOP,
+        ],
+        &[
+            "2 Shop/A.#ctor USES s:Shop/A.repo",
+            "3 Shop/A.repo CALLS s:Shop/Repo.#ctor",
+            "4 Shop/A.Int CALLS s:Shop/Repo.Save(System.Int32)",
+            "4 Shop/A.Int USES s:Shop/A.repo",
+            "5 Shop/A.Text CALLS s:Shop/Repo.Save(System.String)",
+            "5 Shop/A.Text USES s:Shop/A.repo",
+            "6 Shop/A.Generic CALLS s:Shop/Extensions.Twice(System.Int32)",
+            "6 Shop/A.Generic CALLS s:Shop/Repo.Save``1(``0[])",
+            "6 Shop/A.Generic USES s:Shop/A.repo",
+            "7 Shop/A.Lambda CALLS s:Shop/Repo.Save(System.Int32)",
+            "7 Shop/A.Lambda USES s:Shop/A.repo",
+            "8 Shop/A.Group USES s:Shop/A.repo",
+            "8 Shop/A.Group USES s:Shop/Repo.Save(System.String)",
+            "9 Shop/A.Data CALLS s:Shop/Repo.Item(System.Int32)",
+            "9 Shop/A.Data CALLS s:Shop/Repo.Sum",
+            "9 Shop/A.Data USES s:Shop/A.repo",
+            "10 Shop/A.Operator CALLS s:Shop/Repo.Dispose",
+            "10 Shop/A.Operator CALLS s:Shop/Repo.op_Addition(Repo,Repo)",
+            "10 Shop/A.Operator CALLS s:Shop/Repo.op_Implicit(Repo)~System.String",
+            "10 Shop/A.Operator USES s:Shop/A.repo",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn interfaces_and_base_classes_may_call_what_implements_them() {
+    expect(
+        &[
+            (
+                "s/A.cs",
+                "class A : Base, IRepo {
+  public void Save(int id) { }
+  protected override void Init() { base.Init(); }
+}
+class B : Base { protected new void Init() { } }",
+            ),
+            (
+                "s/Base.cs",
+                "interface IRepo { void Save(int id); }
+abstract class Base { protected Base() { Init(); } protected virtual void Init() { } }
+class User { public User(IRepo repo) : base() { repo.Save(1); } User() : this(new A()) { } }",
+            ),
+            SHOP,
+        ],
+        &[
+            "1 Shop/A.#ctor CALLS s:Shop/Base.#ctor",
+            "2 s:Shop/IRepo.Save(System.Int32) MAY_CALL Shop/A.Save(System.Int32)",
+            "3 Shop/A.Init CALLS s:Shop/Base.Init",
+            "3 s:Shop/Base.Init MAY_CALL Shop/A.Init",
+            "5 Shop/B.#ctor CALLS s:Shop/Base.#ctor",
+        ],
+    );
+    // An inherited method implements an interface that its own class does not know.
+    let results = analyze(&[
+        ("s/A.cs", "class A : Base, IRepo { }"),
+        (
+            "s/B.cs",
+            "class Base { public void Save() { } }\ninterface IRepo { void Save(); }",
+        ),
+        SHOP,
+    ]);
+    assert_eq!(
+        describe(&results[1]),
+        ["1 s:Shop/IRepo.Save MAY_CALL Shop/Base.Save"]
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn unknown_calls_are_gaps_only_when_the_sources_can_be_meant() {
+    let code = "using Some.Package.Json; using System.Data;
+class A {
+  public A(ILogger<A> log) { }
+  void Known(ILogger log, Order o) { new A(log.Make()); o.Save(o, log); JsonThing.Save(o); log.Info(\"x\"); }
+  void Lost(Order o) { var x = Factory.Get<Order>(); x.Save(o, null); x.Other(); Order.Two(Factory.Make()); }
+  void Late(dynamic x) { x.Save(1); x.Nothing(); }
+}
+class Order { public void Save(Order o, ILogger log) { } public static void Two(int a) { } public static void Two(string a) { } }";
+    expect(
+        &[("s/A.cs", code), SHOP],
+        &[
+            "4 Shop/A.Known(ILogger,Order) CALLS s:Shop/A.#ctor(ILogger{A})",
+            "4 Shop/A.Known(ILogger,Order) CALLS s:Shop/Order.Save(Order,ILogger)",
+            "5 Shop/A.Lost(Order) ? ambiguous: Two has 2 forms; some types are unknown here",
+            "5 Shop/A.Lost(Order) ? unresolved_call: nothing shows what Save means",
+            "6 Shop/A.Late(System.Object) ? unresolved_call: nothing shows what Save means",
+        ],
+    );
+    // Nothing explains these names: no package, or a namespace of another origin.
+    let code =
+        "using Other.Server;\nclass A { void M() { new Service().Run(); Tool.Go(); Tool.Go(); } }";
+    let gap = "2 Shop/A.M ? unresolved_call: nothing shows what Run, Service, Tool.Go mean";
+    let gap = gap.replace("Run", "Service.Run");
+    expect(&[("s/A.cs", code), SHOP], &[&gap]);
+    let code = code.replace("using Other.Server;", "");
+    let plain = ("s/Shop.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"/>");
+    expect(&[("s/A.cs", &code), plain], &[&gap]);
+    expect(&[("s/A.cs", &code), SHOP], &[]);
+    expect(&[("s/A.cs", &code)], &[&gap.replace("Shop/", "")]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn code_without_a_project_is_analyzed_and_left_out_code_is_reported() {
+    // Statements of a script belong to its file.
+    expect(
+        &[
+            (
+                "s/Top.cs",
+                "using System;\nRun(1);\nTool.Go();\nvoid Run(int x) { Tool.Go(); }",
+            ),
+            (
+                "s/Tool.cs",
+                "static class Tool { public static void Go() { } }",
+            ),
+            (
+                "t/Tool.cs",
+                "static class Tool { public static void Go() { } }",
+            ),
+        ],
+        &["3 - CALLS s:Tool.Go", "4 - CALLS s:Tool.Go"],
+    );
+    let conditional = "conditional_code: this code needs other #if symbols; it is not analyzed";
+    let code = "class A { void M() {
+#if NET48
+    Old(1);
+#elif NET8_0_OR_GREATER && CUSTOM
+    New();
+#endif
+#if DEBUG
+    Debug();
+#endif
+} void New() { } }";
+    let project = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFrameworks>net8.0;net48</TargetFrameworks><DefineConstants>$(DefineConstants);CUSTOM</DefineConstants></PropertyGroup><ItemGroup><Compile Remove=\"old/**\"/></ItemGroup></Project>";
+    let files = [
+        ("s/A.cs", code),
+        ("s/Shop.csproj", project),
+        ("s/old/B.cs", "class B { void M() { new A(); } }"),
+    ];
+    let results = analyze(&files);
+    assert_eq!(
+        describe(&results[0]),
+        [
+            &format!("3 - ? {conditional}"),
+            "5 Shop/A.M CALLS s:Shop/A.New",
+            &format!("8 - ? {conditional}"),
+        ]
+    );
+    let left_out = "1 - ? not_compiled: no project compiles this file; it is not analyzed";
+    assert_eq!(describe(&results[2]), [left_out]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn a_broken_file_only_affects_itself() {
+    let files = [
+        (
+            "s/Broken.cs",
+            "class Broken { public void M() { \"nex_secret\n } }",
+        ),
+        (
+            "s/A.cs",
+            "class A { void M() { new Broken().M(); N(); } void N() { } }",
+        ),
+        ("s/Broken.props", "<Project><nex_secret"),
+        (
+            "s/Lines.cs",
+            "class L { /*\u{2028}\u{85}*/ void M() {\u{2028} N(); }\r void N() { } }",
+        ),
+        (
+            "s/Deep.cs",
+            &format!(
+                "class D {{ int x = {}1{}; void M() {{ M(); }} }}",
+                "(".repeat(5000),
+                ")".repeat(5000)
+            ),
+        ),
+        SHOP,
+    ];
+    let results = analyze(&files);
+    assert_eq!(
+        describe(&results[0]),
+        ["1 - ? parse_error: syntax error CS1010; this file is not analyzed"]
+    );
+    assert_eq!(describe(&results[1])[0], "1 Shop/A.M CALLS s:Shop/A.N");
+    assert!(describe(&results[2]).is_empty(), "nothing imports it");
+    assert_eq!(describe(&results[3]), ["1 Shop/L.M CALLS s:Shop/L.N"]);
+    assert_eq!(results[4].definitions.len() + results[4].findings.len(), 2);
+
+    // The order of the files does not matter.
+    let mut reversed: Vec<_> = files.to_vec();
+    reversed.reverse();
+    let mut again = analyze(&reversed);
+    again.reverse();
+    assert_eq!(again, results);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn equal_names_in_different_projects_stay_apart() {
+    let main = "class Program { static void Main() { Run(); } public static void Run() { } }";
+    let named = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName>Tool</AssemblyName></PropertyGroup></Project>";
+    let use_project = project("<ProjectReference Include=\"..\\b\\b.csproj\" />");
+    let use_name = project("<Reference Include=\"tool\" />");
+    let run = "class C { void M() { Program.Run(); } }";
+    let results = analyze(&[
+        ("s/a/A.cs", main),
+        ("s/a/a.csproj", named),
+        ("s/b/B.cs", main),
+        ("s/b/b.csproj", named),
+        ("s/c/C.cs", run),
+        ("s/c/c.csproj", &use_project),
+        ("t/d/D.cs", run),
+        ("t/d/d.csproj", &use_name),
+    ]);
+    let calls = |i: usize| describe(&results[i]);
+    let a = "1 Tool (a/a.csproj)/Program.Main CALLS s:Tool (a/a.csproj)/Program.Run";
+    assert_eq!(calls(0), [a]);
+    assert_eq!(calls(2), [a.replace("a/a", "b/b")]);
+    assert_eq!(calls(4), ["1 c/C.M CALLS s:Tool (b/b.csproj)/Program.Run"]);
+    let several = "may be from a/a.csproj or b/b.csproj";
+    assert_eq!(
+        calls(6),
+        [format!(
+            "1 d/C.M ? ambiguous: Program.Run in Tool {several}"
+        )]
+    );
+    assert_eq!(
+        calls(7),
+        [format!("3 d/d.csproj ? ambiguous: tool {several}")]
+    );
+
+    // Two sources: nex knows their names and reports it.
+    let results = analyze(&[
+        ("c/C.cs", run),
+        ("c/c.csproj", &use_name),
+        ("s/A.cs", main),
+        ("s/a.csproj", named),
+        ("t/A.cs", main),
+        ("t/a.csproj", named),
+    ]);
+    assert_eq!(describe(&results[0]), ["1 c/C.M CALLS Tool/Program.Run"]);
+}
+
+/// Every way in which a project can name a library or another project.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn projects_are_build_candidates_of_what_they_use() {
+    let old = "<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<Project ToolsVersion=\"15.0\" xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\">
+  <ItemGroup>
+    <Reference Include=\"System.Web\" />
+    <Reference Include=\"Shared, Version=1.0.0.0, Culture=neutral\">
+      <HintPath>$(SolutionDir)LIBS\\shared.DLL</HintPath>
+    </Reference>
+    <Reference Include=\"Json\"><HintPath>..\\packages\\Json.13.0.1\\lib\\net45\\Json.dll</HintPath></Reference>
+  </ItemGroup>
+  <Import Project=\"$(MSBuildToolsPath)\\Microsoft.CSharp.targets\" />
+</Project>";
+    let above = "<Project><Import Project=\"$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))\" /></Project>";
+    let props = format!("<Project>\n<PropertyGroup><Libs>$(MSBuildThisFileDirectory)libs\\</Libs></PropertyGroup>\n<ItemGroup Condition=\"$(MSBuildProjectName.StartsWith('T')) or '$(MSBuildProjectName)' == 'props'\">\n{}\n</ItemGroup></Project>", hint("$(Libs)Shared.dll"));
+    let shared = "s:libs/Shared.dll";
+    let cases = [
+        (hint("..\\..\\libs\\Shared.dll"), vec![format!("3 {{}} BUILD_CANDIDATE {shared}")]),
+        (hint("../../LIBS/sub/../shared.dll"), vec![format!("3 {{}} BUILD_CANDIDATE {shared}")]),
+        (hint("$(Libs)Shared.dll"), vec![format!("3 {{}} BUILD_CANDIDATE {shared}")]),
+        (
+            "<Reference Include=\"..\\..\\libs\\v2\\Shared.dll\" />".into(),
+            vec!["3 {} BUILD_CANDIDATE s:libs/v2/Shared.dll".into()],
+        ),
+        (
+            "<Reference Include=\"..\\..\\libs\\v*\\*.dll\" />".into(),
+            vec!["3 {} BUILD_CANDIDATE s:libs/v2/Shared.dll".into()],
+        ),
+        (
+            hint("..\\..\\libs\\$(Configuration)\\Shared.dll"),
+            vec!["3 {} BUILD_CANDIDATE s:libs/Debug/Shared.dll".into()],
+        ),
+        (
+            hint("..\\..\\libs\\Shared.dll").replace("<Reference", "<Reference Condition=\"'$(Configuration)' == 'Debug'\""),
+            vec![format!("3 {{}} BUILD_CANDIDATE {shared}")],
+        ),
+        (
+            hint("..\\..\\libs\\Shared.dll").replace("<Reference", "<Reference Condition=\"'$(UseIt)' == 'true'\""),
+            vec![
+                "3 {} ? conditional_reference: Shared is only used under a condition that nex cannot evaluate".into(),
+                format!("3 {{}} BUILD_CANDIDATE {shared}"),
+            ],
+        ),
+        (
+            hint("..\\..\\libs\\Shared.dll").replace("<Reference", "<Reference Condition=\"'$(Libs)' == ''\""),
+            vec![],
+        ),
+        (
+            hint("$(Unknown)\\Shared.dll"),
+            vec!["3 {} ? unresolved_property: Shared; its path uses $(Unknown)".into()],
+        ),
+        (
+            hint("C:\\Users\\nex_secret\\Shared.dll"),
+            vec!["3 {} ? not_found: Shared; the library is not in any source".into()],
+        ),
+        (
+            "<ProjectReference Include=\"..\\Old\\Old.csproj;..\\Vb\\Vb.vbproj\" />".into(),
+            vec![
+                "3 {} ? not_found: Vb; the project is not in any source".into(),
+                "3 {} BUILD_CANDIDATE s:src/Old/Old.csproj".into(),
+            ],
+        ),
+        (
+            "<PackageReference Include=\"old\" /><PackageReference Include=\"Json\" />".into(),
+            vec!["3 {} BUILD_CANDIDATE s:src/Old/Old.csproj".into()],
+        ),
+    ];
+    let paths: Vec<_> = (0..cases.len())
+        .map(|i| format!("s/src/P{i}/P{i}.csproj"))
+        .collect();
+    let projects: Vec<_> = cases.iter().map(|(items, _)| project(items)).collect();
+    let mut files: Vec<_> = paths
+        .iter()
+        .map(String::as_str)
+        .zip(projects.iter().map(String::as_str))
+        .collect();
+    files.extend([
+        ("s/src/Old/Old.csproj", old),
+        (
+            "s/src/props/props.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"/>",
+        ),
+        ("s/Directory.Build.props", &props),
+        ("s/src/Directory.Build.props", above),
+        (
+            "s/All.sln",
+            "Project(\"{A}\") = \"Old\", \"src\\Old\\Old.csproj\", \"{B}\"\nEndProject",
+        ),
+        ("s/libs/Shared.dll", ""),
+        ("s/libs/v2/Shared.dll", ""),
+        ("s/libs/Debug/Shared.dll", ""),
+    ]);
+    let results = analyze(&files);
+    for (i, (items, expected)) in cases.iter().enumerate() {
+        // The other condition of the props file cannot be evaluated: it uses a function.
+        let found: Vec<_> = describe(&results[i])
+            .into_iter()
+            .filter(|l| !l.contains("(Directory.Build.props)") && !l.starts_with("1 "))
+            .collect();
+        let name = format!("src/P{i}/P{i}.csproj");
+        let expected: Vec<_> = expected.iter().map(|e| e.replace("{}", &name)).collect();
+        assert_eq!(found, expected, "{items}");
+    }
+    assert_eq!(
+        describe(&results[cases.len()]),
+        [format!("6 src/Old/Old.csproj BUILD_CANDIDATE {shared}")]
+    );
+}

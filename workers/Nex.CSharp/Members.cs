@@ -100,9 +100,14 @@ internal sealed class Members(Solution solution)
             if (value is null || value is LiteralExpressionSyntax)
                 continue;
             var model = solution.Model(reference.SyntaxTree);
+            if (model.GetConstantValue(value).HasValue)
+                continue;
             foreach (var node in value.DescendantNodesAndSelf().OfType<ExpressionSyntax>())
             {
                 if (node is not (InvocationExpressionSyntax or BaseObjectCreationExpressionSyntax or SimpleNameSyntax))
+                    continue;
+                // `nameof(...)` is a call only by its looks.
+                if (node is not SimpleNameSyntax && model.GetConstantValue(node).HasValue)
                     continue;
                 var info = model.GetSymbolInfo(node);
                 if (info.Symbol is null ? node is not SimpleNameSyntax

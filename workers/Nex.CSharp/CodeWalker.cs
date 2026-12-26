@@ -193,8 +193,7 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
     {
         // Packages explain most unknown names. Only what the sources also define can be meant.
         if (_isIncomplete
-            || ((_solution.MethodNames.Contains(name) || _solution.TypeNames.Contains(name))
-                && (type is null || _solution.TypeNames.Contains(type))))
+            || ((type == name || _solution.MethodNames.Contains(name)) && (type is null || _solution.TypeNames.Contains(type))))
             _unresolved.Add((_owner, type is null || type == name ? name : $"{type}.{name}", line));
     }
 
@@ -354,7 +353,7 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
         if (_handled.Contains(node))
             return;
         var info = _model.GetSymbolInfo(node);
-        var symbol = info.Symbol ?? (info.CandidateSymbols is [IMethodSymbol only] ? only : null);
+        var symbol = info.Symbol ?? (info.CandidateSymbols is [IMethodSymbol or IPropertySymbol] ? info.CandidateSymbols[0] : null);
         switch (symbol)
         {
             case IMethodSymbol or IFieldSymbol:
@@ -389,7 +388,8 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
 
     private void Operator(ExpressionSyntax node)
     {
-        if (_model.GetSymbolInfo(node).Symbol is (IMethodSymbol or IPropertySymbol) and var symbol)
+        var info = _model.GetSymbolInfo(node);
+        if ((info.Symbol ?? (info.CandidateSymbols is [var only] ? only : null)) is (IMethodSymbol or IPropertySymbol) and var symbol)
             Refer(symbol, Line(node));
         DefaultVisit(node);
     }
