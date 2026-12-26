@@ -1107,7 +1107,13 @@ fn friends_of_a_project_see_what_is_internal() {
         "[assembly: System.Runtime.CompilerServices.InternalsVisibleTo(\"User\")]\n".to_owned();
     let cases = [
         (String::new(), "", "Object"),
-        (attribute + library, "", "Int32"),
+        (attribute.clone() + library, "", "Int32"),
+        // Nothing here is signed.
+        (
+            attribute.replace("User", &format!("User, PublicKey={}", "00".repeat(160))) + library,
+            "",
+            "Int32",
+        ),
         (String::new(), "<InternalsVisibleTo Include=\"Other;User\" />", "Int32"),
         (String::new(), "<InternalsVisibleTo Include=\"Us$(End)\" Key=\"0024\" />", "Int32"),
         (
@@ -1137,5 +1143,180 @@ fn friends_of_a_project_see_what_is_internal() {
             "s/Lib/Lib.csproj",
             "3 - ? unresolved_property: the name of a friend assembly uses $(Unknown)".to_owned()
         )]
+    );
+}
+
+/// Classes of an application that uses Entity Framework, without the package.
+const CONTEXT: &str = "using System.Linq; using Microsoft.EntityFrameworkCore; using Dapper;
+class Order { }
+class Shop : DbContext { public DbSet<Order> Orders { get; set; } }
+";
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn sql_that_packages_run_is_a_gap() {
+    let cases = [
+        ("db.Database.ExecuteSqlRaw(\"EXEC dbo.a\");", "ExecuteSqlRaw"),
+        ("db.Database.ExecuteSqlInterpolated($\"EXEC dbo.a {p}\");", "ExecuteSqlInterpolated"),
+        ("db.Database.ExecuteSql($\"EXEC dbo.a\");", "ExecuteSql"),
+        ("await db.Database.ExecuteSqlRawAsync(\"EXEC dbo.a\");", "ExecuteSqlRawAsync"),
+        ("await db.Database.ExecuteSqlInterpolatedAsync($\"EXEC dbo.a\");", "ExecuteSqlInterpolatedAsync"),
+        ("await db.Database.ExecuteSqlAsync($\"EXEC dbo.a\");", "ExecuteSqlAsync"),
+        ("db.Orders.FromSqlRaw(\"EXEC dbo.a\").ToList();", "FromSqlRaw"),
+        ("db.Orders.FromSqlInterpolated($\"EXEC dbo.a\").ToList();", "FromSqlInterpolated"),
+        ("db.Orders.FromSql($\"EXEC dbo.a\").ToList();", "FromSql"),
+        ("db.Set<Order>().FromSql($\"EXEC dbo.a\").ToList();", "FromSql"),
+        ("IQueryable<Order> q = db.Orders; q.FromSql(\"EXEC dbo.a\");", "FromSql"),
+        ("db.Database.SqlQuery<int>($\"EXEC dbo.a\");", "SqlQuery"),
+        ("db.Database.SqlQueryRaw<int>(\"EXEC dbo.a\");", "SqlQueryRaw"),
+        ("db.Database.SqlQuery(typeof(Order), \"EXEC dbo.a\");", "SqlQuery"),
+        ("db.Orders.SqlQuery(\"EXEC dbo.a\").ToList();", "SqlQuery"),
+        ("db.Database.ExecuteSqlCommand(\"EXEC dbo.a\");", "ExecuteSqlCommand"),
+        ("await db.Database.ExecuteSqlCommandAsync(Names.Get());", "ExecuteSqlCommandAsync"),
+        ("RelationalDatabaseFacadeExtensions.ExecuteSqlRaw(db.Database, \"EXEC dbo.a\");", "ExecuteSqlRaw"),
+        // `?.` changes nothing.
+        ("db?.Database.ExecuteSqlRaw(\"EXEC dbo.a\");", "ExecuteSqlRaw"),
+        ("db?.Database?.ExecuteSqlRaw(\"EXEC dbo.a\");", "ExecuteSqlRaw"),
+        ("c?.Execute(\"EXEC dbo.a\");", "Execute"),
+        ("this.c?.Query<Order>(\"EXEC dbo.a\");", "Query"),
+        // Dapper
+        ("SqlMapper.Execute(c, \"EXEC dbo.a\");", "Execute"),
+        ("c.Execute(new CommandDefinition(\"dbo.a\", commandType: CommandType.StoredProcedure));", "CommandDefinition"),
+        ("CommandDefinition d = new(\"dbo.a\"); c.Query<Order>(d);", "CommandDefinition"),
+        ("c.Execute(new CommandDefinition(parameters: null, commandText: p));", "CommandDefinition"),
+        // Helpers of a package, without any type of a database.
+        ("SqlHelper.ExecuteNonQuery(\"connection\", \"dbo.a\", 1);", "ExecuteNonQuery"),
+        ("SqlHelper.ExecuteDataset(Settings.Text, Names.Save, 1);", "ExecuteDataset"),
+        ("var x = DatabaseFactory.CreateDatabase(); x.ExecuteScalar(\"dbo.a\", 1);", "ExecuteScalar"),
+    ];
+    let own = [
+        // Names that are used for other things, and commands with no text.
+        "SqlParser.FromSql(\"SELECT 1\"); SqlParser x = null; x.FromSql(\"SELECT 1\"); x.SqlQuery(p);",
+        "var x = Some.Thing(); x.ExecuteNonQuery(); x.ExecuteReader(CommandBehavior.CloseConnection); x.FromSqlRaw();",
+        "var x = Some.Thing(); x.ExecuteReaderAsync(Some.Token);",
+        "Order o = null; o.FromSql(\"a\"); \"a\".ExecuteSql(\"b\"); var x = nameof(db.Database.ExecuteSqlRaw);",
+        "db.Orders.Where(o => o != null).ToList(); db.SaveChanges(); db.Database.Migrate(\"a\");",
+        "new CommandDefinition();",
+    ];
+    let code = |body: &str| {
+        format!("{CONTEXT}class A {{ System.Data.SqlClient.SqlConnection c; Shop db;\nasync System.Threading.Tasks.Task M(string p) {{\n{body}\n}} }}")
+            .replace("using Dapper;", "using Dapper; using System.Data;")
+    };
+    let packages = SHOP.1.replace("Some.Package", "Dapper");
+    let bodies = cases.iter().map(|c| c.0).chain(own);
+    let files: Vec<_> = bodies
+        .enumerate()
+        .map(|(i, body)| {
+            (
+                format!("s{i}/A.cs"),
+                format!("s{i}/Shop.csproj"),
+                code(body),
+            )
+        })
+        .collect();
+    let files: Vec<_> = files
+        .iter()
+        .flat_map(|(file, project, code)| [(&**file, &**code), (&**project, &*packages)])
+        .collect();
+    let results = analyze(&files);
+    for (i, (body, name)) in cases.iter().enumerate() {
+        let gap = format!("6 Shop/A.M(System.String) ? unsupported_database_call: {name} runs SQL in code that is not analyzed");
+        assert_eq!(describe(&results[2 * i]), [gap], "{body}");
+    }
+    for (i, body) in own.iter().enumerate() {
+        let found = describe(&results[2 * (cases.len() + i)]);
+        assert_eq!(found, [""; 0], "{body}");
+    }
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn own_methods_with_names_of_packages_are_calls() {
+    let own = "using System.Data;
+static class SqlHelper { public static void ExecuteNonQuery(string c, CommandType t, string s) { } public static void ExecuteNonQuery(string c, string s) { } }
+class Repo { public void ExecuteSqlRaw(string s) { } public void SqlQuery(string s) { } }
+class CommandDefinition { public CommandDefinition(string s) { } }
+static class More { public static void Execute(this IDbConnection c, string s) { } public static void FromSqlRaw(this System.Linq.IQueryable<int> q, string s) { } }";
+    let code = "class A { System.Data.SqlClient.SqlConnection c; System.Linq.IQueryable<int> q; Unknown.Thing db; void M(Repo r) {
+SqlHelper.ExecuteNonQuery(\"c\", System.Data.CommandType.StoredProcedure, \"dbo.a\");
+SqlHelper.ExecuteNonQuery(\"c\", \"dbo.a\");
+r.ExecuteSqlRaw(\"a\"); r?.SqlQuery(\"a\");
+new CommandDefinition(\"a\");
+c.Execute(\"a\"); c?.Execute(\"a\");
+q.FromSqlRaw(\"a\");
+SqlHelper.ExecuteNonQuery(db.Text, System.Data.CommandType.Text, db.Text, 4);
+db.Database.ExecuteSqlRaw(\"a\");
+db.Orders.SqlQuery(\"a\");
+Other.SqlQuery(\"a\");
+OtherContext.SqlQuery(\"a\");
+} }";
+    let gap = |text: &str| format!("Shop/A.M(Repo) ? {text}");
+    let runs = |name: &str| {
+        gap(&format!(
+            "unsupported_database_call: {name} runs SQL in code that is not analyzed"
+        ))
+    };
+    let calls = |name: &str| format!("Shop/A.M(Repo) CALLS s:Shop/{name}");
+    expect(
+        &[("s/A.cs", code), ("s/Own.cs", own), SHOP],
+        &[
+            &format!("2 {}", calls("SqlHelper.ExecuteNonQuery(System.String,System.Data.CommandType,System.String)")),
+            &format!("3 {}", calls("SqlHelper.ExecuteNonQuery(System.String,System.String)")),
+            &format!("4 {}", calls("Repo.ExecuteSqlRaw(System.String)")),
+            &format!("4 {}", calls("Repo.SqlQuery(System.String)")),
+            &format!("5 {}", calls("CommandDefinition.#ctor(System.String)")),
+            &format!("6 {}", calls("More.Execute(System.Data.IDbConnection,System.String)")),
+            &format!("7 {}", calls("More.FromSqlRaw(System.Linq.IQueryable{System.Int32},System.String)")),
+            &format!("8 {}", gap("ambiguous: ExecuteNonQuery has 2 forms; some types are unknown here")),
+            // The first cannot be an own method, the second can.
+            &format!("9 {}", runs("ExecuteSqlRaw")),
+            &format!("10 {}", gap("unresolved_call: nothing shows what SqlQuery means")),
+            &format!("12 {}", runs("SqlQuery")),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn a_method_of_an_unknown_base_class_can_be_meant() {
+    // The argument is unknown. Only without a base class nothing else can fit.
+    let code = "class A { void M(Known k, Lost l) { k.Save(Some.Make()); l.Save(Some.Make()); } }";
+    let own = "class Known { public void Save(int id) { } }
+class Lost : Middle { public void Save(int id) { } }
+class Middle : Some.Base { }";
+    expect(
+        &[("s/A.cs", code), ("s/Own.cs", own), SHOP],
+        &[
+            "1 Shop/A.M(Known,Lost) ? unresolved_call: nothing shows what Save means",
+            "1 Shop/A.M(Known,Lost) CALLS s:Shop/Known.Save(System.Int32)",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn conditions_and_await_call_what_they_need() {
+    let own = "using System.Runtime.CompilerServices;
+class Flag { public static implicit operator bool(Flag f) => true; }
+class Job { public Waiter GetAwaiter() => null; }
+class Waiter : INotifyCompletion { public bool IsCompleted => true; public void GetResult() { } public void OnCompleted(System.Action a) { } }";
+    let code = "class A { Flag f;
+void If() { if (f) { } }
+int Choose() => f ? 1 : 2;
+void Loop() { while (!f && f) { } }
+async void Wait() { await new Job(); }
+}";
+    let flag = "Shop/Flag.op_Implicit(Flag)~System.Boolean";
+    expect(
+        &[("s/A.cs", code), ("s/Own.cs", own), SHOP],
+        &[
+            &format!("2 Shop/A.If CALLS s:{flag}"),
+            &format!("3 Shop/A.Choose CALLS s:{flag}"),
+            &format!("4 Shop/A.Loop CALLS s:{flag}"),
+            "5 Shop/A.Wait CALLS s:Shop/Job.#ctor",
+            "5 Shop/A.Wait CALLS s:Shop/Job.GetAwaiter",
+            "5 Shop/A.Wait CALLS s:Shop/Waiter.GetResult",
+            "5 Shop/A.Wait CALLS s:Shop/Waiter.IsCompleted",
+        ],
     );
 }

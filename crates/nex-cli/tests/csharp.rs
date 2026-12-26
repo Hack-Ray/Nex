@@ -93,6 +93,21 @@ impl Sandbox {
     }
 }
 
+/// The public key of Microsoft.Data.SqlClient.
+#[rustfmt::skip]
+const PROVIDER_KEY: [u8; 160] = [
+    0x00, 0x24, 0x00, 0x00, 0x04, 0x80, 0x00, 0x00, 0x94, 0x00, 0x00, 0x00, 0x06, 0x02, 0x00, 0x00,
+    0x00, 0x24, 0x00, 0x00, 0x52, 0x53, 0x41, 0x31, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+    0xc1, 0x4c, 0x6d, 0x7e, 0xe3, 0x98, 0xf4, 0x91, 0x0f, 0x84, 0x9a, 0x95, 0x11, 0xec, 0x66, 0xbb,
+    0xb6, 0x21, 0xe7, 0xff, 0xf7, 0xe0, 0x80, 0x28, 0x60, 0xe2, 0x83, 0xaa, 0xa4, 0xf3, 0xb7, 0xfa,
+    0xd0, 0x6a, 0x3a, 0xfa, 0x95, 0x62, 0x8d, 0x89, 0x07, 0x17, 0x6d, 0x3c, 0x61, 0xe3, 0xf4, 0xdf,
+    0x84, 0x5c, 0xdd, 0x82, 0x1b, 0x37, 0x51, 0xa9, 0x91, 0x7f, 0xc7, 0xa5, 0xec, 0x2f, 0x19, 0x1c,
+    0x88, 0x7a, 0xaf, 0x72, 0x73, 0x2b, 0x5f, 0xd8, 0x5f, 0x6d, 0x82, 0xde, 0x84, 0x61, 0xbc, 0xba,
+    0x93, 0xec, 0xce, 0x72, 0x47, 0x37, 0xd4, 0x86, 0x83, 0xa6, 0x20, 0x89, 0x59, 0x7d, 0xe4, 0xea,
+    0x24, 0xf2, 0x63, 0xfb, 0x9a, 0x70, 0xb0, 0x4d, 0xd3, 0xf4, 0xb9, 0xa0, 0x03, 0xce, 0x88, 0x3d,
+    0xac, 0x51, 0xde, 0x59, 0xa6, 0xdb, 0x2b, 0xaf, 0x42, 0x9a, 0x42, 0xbc, 0xd7, 0x21, 0x12, 0xee,
+];
+
 const TABLES: &str = "CREATE TABLE dbo.Orders (Id int, Total money)
 ";
 
@@ -174,10 +189,14 @@ fn shop() -> Sandbox {
 
 /// Build a library for a test. nex itself never does that.
 fn build(folder: &Path, name: &str, code: &str, output: &Path) {
+    build_with(folder, name, code, output, "");
+}
+
+fn build_with(folder: &Path, name: &str, code: &str, output: &Path, more: &str) {
     fs::create_dir_all(folder).unwrap();
     fs::write(folder.join("Code.cs"), code).unwrap();
     let project = folder.join(format!("{name}.csproj"));
-    let text = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>";
+    let text = format!("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>{more}</Project>");
     fs::write(&project, text).unwrap();
     let out = Command::new("dotnet")
         // No server may stay behind: it could keep the output open.
@@ -274,6 +293,118 @@ public class OrderService { public void Save(Order order) { } public void Save(i
             "local Web/Checkout.cs:9 unresolved_call: nothing shows what OrderService.Save, OrderService mean",
             "local Web/Old.cs:1 unresolved_call: nothing shows what OrderService.Old, OrderService mean",
             "local Web/Web.csproj:4 not_found: Shop.Server; the library is not in any source",
+        ]
+    );
+}
+
+/// A helper that runs SQL is a method like any other. Whether its library is there or not
+/// changes nothing, because its code is known.
+#[test]
+#[ignore = "needs the .NET workers"]
+fn helpers_in_a_shared_library_lead_to_their_callers() {
+    let sandbox = shop();
+    let helper = "using System.Data;
+using System.Data.Common;
+using Client = Microsoft.Data.SqlClient;
+namespace Common;
+public static class SqlHelper
+{
+    public static int ExecuteNonQuery(string connection, CommandType type, string text) => 0;
+    public static int ExecuteNonQuery(Client.SqlConnection connection, CommandType type, string text) => 0;
+    public static int ExecuteNonQuery(Client.SqlTransaction transaction, CommandType type, string text) => 0;
+    public static int Run(this DbConnection connection, string text) => 0;
+    public static DbCommand Create(string text) => null;
+}
+";
+    sandbox.write("Server/Common/SqlHelper.cs", helper);
+    sandbox.write("Server/Common/Common.Data.csproj", &client(""));
+    let library = "<Reference Include=\"Common.Data\"><HintPath>..\\libs\\Common.Data.dll</HintPath></Reference>";
+    sandbox.write("Client/Data/Data.csproj", &client(library));
+    let server = "<ProjectReference Include=\"..\\..\\Server\\src\\Server.csproj\" />";
+    sandbox.write("Client/Web/Web.csproj", &client(server));
+    let code = "using System.Data;
+using Common;
+class U
+{
+    Microsoft.Data.SqlClient.SqlConnection c;
+    void A() { SqlHelper.ExecuteNonQuery(\"\", CommandType.StoredProcedure, \"dbo.SaveOrder\"); }
+    void B() { SqlHelper.ExecuteNonQuery(c, CommandType.StoredProcedure, \"dbo.SaveOrder\"); }
+    void C() { c.Run(\"dbo.SaveOrder\"); c?.Run(\"dbo.SaveOrder\"); }
+    void D() { IDbCommand command = SqlHelper.Create(\"dbo.SaveOrder\"); }
+}
+";
+    sandbox.write("Client/Data/U.cs", code);
+    let callers = [
+        ("A", 6, "ExecuteNonQuery(System.String,System.Data.CommandType,System.String)"),
+        ("B", 7, "ExecuteNonQuery(Microsoft.Data.SqlClient.SqlConnection,System.Data.CommandType,System.String)"),
+        ("C", 8, "Run(System.Data.Common.DbConnection,System.String)"),
+        ("D", 9, "Create(System.String)"),
+    ];
+    let check = |state: &str| {
+        assert_eq!(sandbox.scan(), [""; 0], "{state}");
+        for (caller, line, method) in callers {
+            let target = format!("Common.SqlHelper.{method}");
+            assert_eq!(
+                sandbox.refs(&[&target]),
+                [format!(
+                    "1 Data/U.{caller} CALLS Common.Data/{target} Data/U.cs:{line}"
+                )],
+                "{state}"
+            );
+        }
+    };
+    check("without the library");
+
+    // The same code as a library. Its provider is signed, as the real one is. Only the
+    // public key of that is needed here.
+    let folder = sandbox.0.join("build/provider");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("key.snk"), PROVIDER_KEY).unwrap();
+    let provider = "namespace Microsoft.Data.SqlClient; public abstract class SqlConnection : System.Data.Common.DbConnection { } public class SqlTransaction { }";
+    let signed = "<PropertyGroup><SignAssembly>true</SignAssembly><PublicSign>true</PublicSign><AssemblyOriginatorKeyFile>key.snk</AssemblyOriginatorKeyFile><AssemblyVersion>5.0.0.0</AssemblyVersion></PropertyGroup>";
+    let output = sandbox.0.join("build/bin");
+    build_with(
+        &folder,
+        "Microsoft.Data.SqlClient",
+        provider,
+        &output,
+        signed,
+    );
+    let reference = format!(
+        "<ItemGroup><Reference Include=\"{}\" /></ItemGroup>",
+        output.join("Microsoft.Data.SqlClient.dll").display()
+    );
+    let old = "public static int Old(string connection, CommandType type) => 0;\n}\n";
+    let code = format!("{}{old}", helper.strip_suffix("}\n").unwrap());
+    let folder = sandbox.0.join("build/common");
+    build_with(&folder, "Common.Data", &code, &output, &reference);
+    let libs = sandbox.0.join("Client/libs");
+    fs::create_dir_all(&libs).unwrap();
+    fs::copy(output.join("Common.Data.dll"), libs.join("Common.Data.dll")).unwrap();
+    check("with the library");
+
+    // Only the library has this one.
+    let more = "class V { void M() { Common.SqlHelper.Old(\"\", System.Data.CommandType.Text); } }";
+    sandbox.write("Client/Data/V.cs", more);
+    let old = "Common.SqlHelper.Old(System.String,System.Data.CommandType) in Common.Data";
+    assert_eq!(
+        sandbox.scan(),
+        [format!("local Data/V.cs:1 not_found: {old}")]
+    );
+
+    // Without its code nothing tells what a helper runs.
+    fs::remove_dir_all(sandbox.0.join("Server/Common")).unwrap();
+    let runs = |place: &str, name: &str| {
+        format!("local Data/{place} unsupported_database_call: {name} runs SQL in code that is not analyzed")
+    };
+    assert_eq!(
+        sandbox.scan(),
+        [
+            runs("U.cs:6", "ExecuteNonQuery"),
+            runs("U.cs:7", "ExecuteNonQuery"),
+            runs("U.cs:8", "Run"),
+            runs("U.cs:9", "Create"),
+            runs("V.cs:1", "Old"),
         ]
     );
 }

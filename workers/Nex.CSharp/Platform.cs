@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Runtime.InteropServices;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -83,6 +84,24 @@ internal static class Platform
         return found.Count > 0 ? found : throw new InvalidOperationException("the .NET runtime files were not found");
     }
 
+    /// <summary>
+    /// The keys that sign the providers. A library names them together with the provider that
+    /// it was built with, and would not find a declaration without one.
+    /// </summary>
+    private static ImmutableArray<byte> PublicKey(string name) => name switch
+    {
+        "System.Data.SqlClient" => KeyOf(typeof(System.Data.Common.DbConnection)),
+        "System.Data.OleDb" or "System.Data.Odbc" => KeyOf(typeof(System.Text.Json.JsonSerializer)),
+        "Microsoft.Data.SqlClient" => [.. Convert.FromHexString(
+            "0024000004800000940000000602000000240000525341310004000001000100C14C6D7EE398F4910F849A9511EC66BB"
+            + "B621E7FFF7E0802860E283AAA4F3B7FAD06A3AFA95628D8907176D3C61E3F4DF845CDD821B3751A9917FC7A5EC2F191C"
+            + "887AAF72732B5FD85F6D82DE8461BCBA93ECCE724737D48683A62089597DE4EA24F263FB9A70B04DD3F4B9A003CE883D"
+            + "AC51DE59A6DB2BAF429A42BCD72112EE")],
+        _ => [],
+    };
+
+    private static ImmutableArray<byte> KeyOf(Type type) => [.. type.Assembly.GetName().GetPublicKey() ?? []];
+
     private static CSharpCompilation Declare(string name, string prefix)
     {
         // The abstract members are not implemented. That is an error in a program, but these
@@ -90,6 +109,7 @@ internal static class Platform
         var code = $$"""
             using System.Data;
             using System.Data.Common;
+            [assembly: System.Reflection.AssemblyVersion("99.0.0.0")]
             class {{Mark}} { }
             namespace {{name}}
             {
@@ -174,7 +194,7 @@ internal static class Platform
             }
             """;
         var tree = CSharpSyntaxTree.ParseText(Prefixed().Replace(code, prefix));
-        var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary);
+        var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, cryptoPublicKey: PublicKey(name));
         return CSharpCompilation.Create(name, [tree], Framework, options);
     }
 

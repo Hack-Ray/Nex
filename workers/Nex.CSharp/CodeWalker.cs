@@ -189,12 +189,14 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
         });
     }
 
-    private void Unresolved(string name, string? type, int line)
+    private bool Unresolved(string name, string? type, int line)
     {
         // Packages explain most unknown names. Only what the sources also define can be meant.
-        if (_isIncomplete
-            || ((type == name || _solution.MethodNames.Contains(name)) && (type is null || _solution.TypeNames.Contains(type))))
+        var isGap = _isIncomplete
+            || ((type == name || _solution.MethodNames.Contains(name)) && (type is null || _solution.TypeNames.Contains(type)));
+        if (isGap)
             _unresolved.Add((_owner, type is null || type == name ? name : $"{type}.{name}", line));
+        return isGap;
     }
 
     public override void Visit(SyntaxNode? node)
@@ -202,7 +204,9 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
         switch (node)
         {
             case ExpressionSyntax { Parent: ArgumentSyntax or EqualsValueClauseSyntax or ReturnStatementSyntax
-                or ArrowExpressionClauseSyntax or AssignmentExpressionSyntax } expression:
+                or ArrowExpressionClauseSyntax or AssignmentExpressionSyntax or IfStatementSyntax or WhileStatementSyntax
+                or DoStatementSyntax or ForStatementSyntax or ConditionalExpressionSyntax or PrefixUnaryExpressionSyntax
+                or BinaryExpressionSyntax { RawKind: (int)SyntaxKind.LogicalAndExpression or (int)SyntaxKind.LogicalOrExpression } } expression:
                 if (_model.GetConversion(expression) is { IsUserDefined: true, MethodSymbol: { } conversion })
                     Refer(conversion, Line(node));
                 break;
@@ -210,6 +214,11 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
                 var info = _model.GetQueryClauseInfo(clause);
                 Refer(info.CastInfo.Symbol, Line(node));
                 Refer(info.OperationInfo.Symbol, Line(node));
+                break;
+            case AwaitExpressionSyntax wait:
+                var awaited = _model.GetAwaitExpressionInfo(wait);
+                foreach (var part in new ISymbol?[] { awaited.GetAwaiterMethod, awaited.IsCompletedProperty, awaited.GetResultMethod })
+                    Refer(part, Line(node));
                 break;
             case SelectOrGroupClauseSyntax or OrderingSyntax:
                 Refer(_model.GetSymbolInfo(node).Symbol, Line(node));
@@ -244,7 +253,7 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
 
     private void Called(InvocationExpressionSyntax node, IMethodSymbol? method, SymbolInfo info, string? name, int line)
     {
-        if (_commands.IsUnknownCall(node, method, _owner, line))
+        if (_commands.IsUnknownCall(node, method, info, _owner, line))
             return;
         if (method is not null)
         {
@@ -255,9 +264,9 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
         {
             _result.Report(_owner, "ambiguous", $"{name} has {info.CandidateSymbols.Length} forms; some types are unknown here", line);
         }
-        else if (name is not null)
+        else if (name is not null && !Unresolved(name, UnknownReceiver(node.Expression), line))
         {
-            Unresolved(name, UnknownReceiver(node.Expression), line);
+            _commands.IsUnknownCall(node, method, info, _owner, line, isLast: true);
         }
     }
 

@@ -473,11 +473,12 @@ internal sealed partial class Solution
         active.Remove(unit);
 
         var trees = unit.Files.Select(f => unit.Trees[f]).ToList();
-        if (unit.Project is { } project && project.GlobalUsings.Count + project.Friends.Count > 0)
+        var named = Friends(trees).Concat(unit.Project?.Friends ?? []).Select(f => f.Split(',')[0]).ToList();
+        if (unit.Project is { } project && project.GlobalUsings.Count + named.Count > 0)
         {
             // The SDK writes both into files of its own.
             var usings = project.GlobalUsings.Select(u => $"global using {u};\n");
-            var friends = project.Friends.Select(f =>
+            var friends = named.Select(f =>
                 $"[assembly: System.Runtime.CompilerServices.InternalsVisibleTo({SymbolDisplay.FormatLiteral(f, quote: true)})]\n");
             trees.Add(CSharpSyntaxTree.ParseText(string.Concat(usings.Concat(friends)), Options(unit)));
         }
@@ -491,6 +492,19 @@ internal sealed partial class Solution
         }
         _byCompilation[unit.Compilation!] = unit;
     }
+
+    /// <summary>
+    /// What `InternalsVisibleTo("Tests, PublicKey=...")` names. No compilation here is signed,
+    /// so the names count without their keys.
+    /// </summary>
+    private static IEnumerable<string> Friends(IEnumerable<SyntaxTree> trees) =>
+        from tree in trees
+        from list in tree.GetCompilationUnitRoot().AttributeLists
+        from attribute in list.Attributes
+        where attribute.Name.ToString().Split('.')[^1] is "InternalsVisibleTo" or "InternalsVisibleToAttribute"
+        let text = attribute.ArgumentList?.DescendantTokens().FirstOrDefault(t => t.IsKind(SyntaxKind.StringLiteralToken)).ValueText
+        where text is not null && text.Contains(',')
+        select text;
 
     /// <summary>Null when the file cannot be opened, for example because a build replaces it.</summary>
     private MetadataReference? Library(SourceFile file)
