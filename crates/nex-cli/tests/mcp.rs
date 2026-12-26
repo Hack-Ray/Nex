@@ -164,9 +164,11 @@ fn live_edits_only_mark_the_published_comparison_stale() {
         true
     );
     assert!(!p.0.join(".nex/index.db").exists());
+    fs::write(p.0.join("Extra.sql"), "CREATE TABLE U (id int)").unwrap();
     p.cli(&["scan"]);
     let status = || serde_json::from_str::<Value>(&p.cli(&["status", "--json"])).unwrap();
     let base = status()["snapshot"]["id"].clone();
+    fs::remove_file(p.0.join("Extra.sql")).unwrap();
     fs::write(p.0.join("Example.sql"), "CREATE TABLE T (id int)").unwrap();
     p.cli(&["scan"]);
     let queries = [

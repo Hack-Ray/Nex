@@ -357,6 +357,7 @@ pub fn published_impact(
             "comparison needs two versioned snapshots",
         ));
     };
+    let paths = paths.at_version(after);
     let comparison = Comparison::new(
         Side::new(&old.graph, before),
         Side::new(&now.graph, after),
