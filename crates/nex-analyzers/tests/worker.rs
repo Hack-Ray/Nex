@@ -195,7 +195,7 @@ fn large_batches() {
         .map(|i| Unit {
             file: format!("{i}.sql"),
             text: "reads some_table\r\n".repeat(400) + "table é\u{2028}\t\"'\\",
-            parameters: String::new(),
+            ..Unit::default()
         })
         .collect();
     let results = worker("chatty", LONG).analyze(&units).unwrap();

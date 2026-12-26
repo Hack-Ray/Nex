@@ -48,6 +48,14 @@ impl Object {
         }
     }
 
+    /// Code that other programs import by the name of its package.
+    pub fn packaged(source: &str, language: &str, kind: &str, package: &str, name: &str) -> Self {
+        Self {
+            schema: package.into(),
+            ..Self::code(source, language, kind, name)
+        }
+    }
+
     pub fn database(
         source: &str,
         rules: &dyn DatabaseRules,

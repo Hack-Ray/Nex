@@ -17,7 +17,7 @@ fn analyze(texts: &[&str]) -> Vec<Analysis> {
         .map(|text| Unit {
             file: "sample.sql".into(),
             text: (*text).into(),
-            parameters: String::new(),
+            ..Unit::default()
         })
         .collect();
     let worker = worker();
@@ -357,6 +357,7 @@ fn parameters_of_other_drivers_are_reported() {
         file: "Shop.cs".into(),
         text: "UPDATE dbo.a SET x = @x".into(),
         parameters: parameters.into(),
+        ..Unit::default()
     };
     let results = worker().analyze(&[unit("@name"), unit("%s")]).unwrap();
     assert_eq!(describe(&results[0]), ["1 - WRITES dbo.a"]);

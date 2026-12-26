@@ -85,6 +85,7 @@ impl FakeSql {
                         name,
                         line,
                         partial,
+                        ..Definition::default()
                     });
                 }
                 [edge, name, rest @ ..] if edge.bytes().all(|b| b.is_ascii_uppercase()) => {
@@ -98,6 +99,7 @@ impl FakeSql {
                         schemas: schema.into_iter().collect(),
                         name,
                         line,
+                        ..Reference::default()
                     });
                 }
                 _ => result.findings.push(Finding {
@@ -113,7 +115,9 @@ impl FakeSql {
 }
 
 /// A language with `fn <name>`, `call <name>` and `sql <database or -> <statement>`,
-/// where `|` starts another line of SQL on the same source line.
+/// where `|` starts another line of SQL on the same source line. Functions after
+/// `package <name>` belong to it. `call <package>/<name>` leaves the source open, `own` does
+/// not, and `serves` makes the named function the caller.
 struct FakeCode;
 
 impl SourceAnalyzer for FakeCode {
@@ -137,32 +141,40 @@ fn code_unit(unit: &Unit) -> Analysis {
         ..Analysis::default()
     };
     let mut from = None;
+    let mut package = None;
     for (line, text) in (1..).zip(unit.text.lines()) {
         let words: Vec<_> = text.splitn(3, ' ').collect();
         match words.as_slice() {
             [""] => {}
+            ["package", name] => package = Some((*name).to_owned()),
             ["fn", name] => {
                 from = Some(result.definitions.len());
                 result.definitions.push(Definition {
-                    from: None,
                     kind: "function".into(),
-                    database: None,
-                    schema: None,
+                    package: package.clone(),
                     name: (*name).into(),
                     line,
-                    partial: false,
+                    ..Definition::default()
                 });
             }
-            ["call", name] => result.references.push(Reference {
-                uncertain: false,
-                from,
-                kind: "CALLS".into(),
-                targets: vec!["function".into()],
-                database: None,
-                schemas: vec![],
-                name: (*name).into(),
-                line,
-            }),
+            [verb @ ("call" | "own" | "serves"), name] => {
+                let (package, _, name) = parts(name);
+                result.references.push(Reference {
+                    from,
+                    kind: if *verb == "serves" {
+                        "MAY_CALL".into()
+                    } else {
+                        "CALLS".into()
+                    },
+                    targets: vec!["function".into()],
+                    package,
+                    source: (*verb == "own").then(|| unit.source.clone()),
+                    incoming: *verb == "serves",
+                    name,
+                    line,
+                    ..Reference::default()
+                });
+            }
             ["sql", kind, text] => result.fragments.push(Fragment {
                 from,
                 text: text.replace('|', "\n"),
@@ -179,6 +191,38 @@ fn code_unit(unit: &Unit) -> Analysis {
         }
     }
     result
+}
+
+/// The same language, but its files explain each other. `.fbin` files are not text.
+struct FakeProjects(Behaviour);
+
+impl SourceAnalyzer for FakeProjects {
+    fn language(&self) -> &str {
+        "fakecode"
+    }
+    fn extensions(&self) -> &[&str] {
+        &[".fcode", ".fbin"]
+    }
+    fn binaries(&self) -> &[&str] {
+        &[".fbin"]
+    }
+    fn needs_all_files(&self) -> bool {
+        true
+    }
+    fn database(&self) -> Option<&dyn DatabaseRules> {
+        None
+    }
+    fn analyze(&self, units: &[Unit]) -> Result<Vec<Analysis>> {
+        self.0(units)
+    }
+}
+
+fn projects(behaviour: Behaviour) -> Registry {
+    let mut registry = Registry::default();
+    registry
+        .register(Box::new(FakeProjects(behaviour)))
+        .unwrap();
+    registry
 }
 
 /// Returns whatever the test wants.
@@ -824,6 +868,115 @@ fn given_failed_or_inconsistent_analyzer_then_publish_nothing() {
         registry.register(Box::new(Scripted(behaviour))).unwrap();
         let error = scan(&sandbox.open(), &registry).unwrap_err();
         assert_eq!(error.code, code, "{error}");
+        assert_eq!(sandbox.graph(), before);
+    }
+}
+
+#[test]
+fn given_code_in_another_source_then_only_its_package_connects_them() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "server/s.fcode",
+        "package Shop\nfn save\npackage Tools\nfn save",
+    );
+    sandbox.write(
+        "app/a.fcode",
+        "fn submit\ncall Shop/save\ncall save\ncall Shop/gone\ncall Other/x\ncall Other/y\nfn b\ncall Other/x",
+    );
+    sandbox.add("server", "server");
+    let report = sandbox.scan(&registry());
+    assert_eq!(
+        gaps(&report),
+        [
+            "local a.fcode:3 not_found: save",
+            "local a.fcode:4 not_found: gone in Shop",
+            "local a.fcode:5 unknown_package: Other; no source defines it",
+            "local a.fcode:8 unknown_package: Other; no source defines it",
+        ]
+    );
+    let graph = sandbox.graph();
+    assert_eq!(edges(&graph), ["submit CALLS save a.fcode:2"]);
+    assert!(graph.edges[0].to.ends_with(":Shop:save"));
+
+    // Two sources with that package: also not certain when only one has the name.
+    sandbox.write("copy/s.fcode", "package Shop\nfn other");
+    sandbox.add("copy", "copy");
+    let report = sandbox.scan(&registry());
+    let expected = "local a.fcode:2 ambiguous: save in Shop may be from copy or server";
+    assert_eq!(gaps(&report)[0], expected);
+    assert!(sandbox.graph().edges.is_empty());
+}
+
+#[test]
+fn given_analyzer_that_needs_all_files_then_it_gets_every_source_at_once() {
+    let sandbox = Sandbox::new();
+    sandbox.write("server/s.fcode", "package Shop\nfn save\nserves face");
+    sandbox.write(
+        "app/a.fcode",
+        "package Shop\nfn save\nfn submit\nown Shop/save\nfn face\ncall face",
+    );
+    sandbox.write("app/b.fbin", b"\xFF\x00");
+    sandbox.add("server", "server");
+    let report = sandbox.scan(&projects(|units| {
+        assert_eq!(units.len(), 3);
+        for unit in units {
+            let path = unit.path.as_ref().unwrap();
+            assert!(path.is_absolute() && path.ends_with(&unit.file));
+            assert!(!unit.source.is_empty());
+            assert_eq!(unit.text.is_empty(), unit.file == "b.fbin");
+        }
+        Ok(units.iter().map(code_unit).collect())
+    }));
+    assert_eq!(report.sources[0].files, 1);
+    // `own` names the source, so the other one with this package does not matter.
+    assert_eq!(edges(&sandbox.graph()), ["submit CALLS save a.fcode:4"]);
+
+    sandbox.write("app/a.fcode", "fn submit\ncall face\nfn face");
+    sandbox.write("app/i.fcode", "fn save\nserves face");
+    sandbox.scan(&registry());
+    let graph = sandbox.graph();
+    assert_eq!(
+        edges(&graph),
+        [
+            "face MAY_CALL save i.fcode:2",
+            "submit CALLS face a.fcode:2"
+        ]
+    );
+}
+
+#[test]
+fn given_evidence_in_another_file_then_check_and_show_it() {
+    let sandbox = Sandbox::new();
+    sandbox.write("app/a.fcode", "fn a\ncall a");
+    sandbox.write("app/z.fcode", "\n\n\n\n");
+    let report = sandbox.scan(&projects(|units| {
+        changed(units, |a| {
+            a.references[0].file = Some("z.fcode".into());
+            a.references[0].line = 5;
+        })
+    }));
+    assert!(report.gaps.is_empty());
+    assert_eq!(edges(&sandbox.graph()), ["a CALLS a z.fcode:5"]);
+    let before = sandbox.graph();
+    let wrong: [Behaviour; 4] = [
+        |u| changed(u, |a| a.references[0].file = Some("gone.fcode".into())),
+        |u| {
+            changed(u, |a| {
+                a.references[0].file = Some("z.fcode".into());
+                a.references[0].line = 6;
+            })
+        },
+        |u| {
+            changed(u, |a| {
+                a.references[0].file = Some("z.fcode".into());
+                a.references[0].line = 0;
+            })
+        },
+        |u| changed(u, |a| a.references[0].source = Some("nowhere".into())),
+    ];
+    for behaviour in wrong {
+        let error = scan(&sandbox.open(), &projects(behaviour)).unwrap_err();
+        assert_eq!(error.code, "invalid_analysis");
         assert_eq!(sandbox.graph(), before);
     }
 }

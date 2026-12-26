@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs};
 
 const WORKER: &str = "NEX_SQL_WORKER";
+const CSHARP_WORKER: &str = "NEX_CSHARP_WORKER";
 
 struct Sandbox(PathBuf);
 
@@ -35,7 +36,8 @@ impl Sandbox {
 
     fn run(&self, args: &[&str], worker: Option<&str>) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_nex"));
-        command.env_remove(WORKER).envs(worker.map(|w| (WORKER, w)));
+        command.env_remove(CSHARP_WORKER).env_remove(WORKER);
+        command.envs(worker.map(|w| (WORKER, w)));
         command
             .current_dir(self.0.join("Client"))
             .args(args)
