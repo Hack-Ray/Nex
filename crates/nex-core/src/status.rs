@@ -55,6 +55,8 @@ impl From<&nex_store::SnapshotInfo> for SnapshotEntry {
 #[derive(Debug, Serialize)]
 pub struct SourceStatus {
     pub alias: String,
+    /// Which SQL its `.sql` files have.
+    pub database_kind: String,
     pub state: State,
     /// Why the source is offline.
     pub problem: Option<&'static str>,
@@ -135,6 +137,7 @@ pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport
         let old = base.and_then(|b| b.sources.iter().find(|s| s.id == id));
         let mut source = SourceStatus {
             alias: config.name(&id).to_owned(),
+            database_kind: config.database_kind(&id).to_owned(),
             state: State::Offline,
             problem: Some(CLOSED),
             scanned: old.map(ScannedRevision::from),
@@ -158,7 +161,8 @@ pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport
                 source.now = Some(revision);
                 source.state = match (base, old) {
                     (Some(base), Some(_)) => {
-                        source.changes = changes(base, registry, &listed, &paths);
+                        source.changes =
+                            changes(base, registry, &listed, &paths, config.database_kind(&id));
                         match source.changes.is_empty() {
                             true => State::Current,
                             false => State::Outdated,
@@ -192,7 +196,13 @@ pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport
     })
 }
 
-fn changes(base: &Version, registry: &Registry, listed: &Listed, paths: &Paths) -> Vec<FileChange> {
-    let now = compare::inventory(registry, listed);
+fn changes(
+    base: &Version,
+    registry: &Registry,
+    listed: &Listed,
+    paths: &Paths,
+    kind: &str,
+) -> Vec<FileChange> {
+    let now = compare::inventory(registry, listed, kind);
     compare::changes(&listed.id, base, &now, paths)
 }

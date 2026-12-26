@@ -121,6 +121,45 @@ pub struct Definition {
     /// stands for the whole file.
     #[serde(default)]
     pub content: Option<String>,
+    /// For databases where functions with other parameters can share a name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overload: Option<Overload>,
+}
+
+/// The parameters that a function takes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Overload {
+    /// Types that tell functions with the same name apart, each always written the same way.
+    pub types: Vec<String>,
+    /// Every parameter that a call can give, in order. Empty for one without a name.
+    pub names: Vec<String>,
+    /// How many of them have no default.
+    pub required: u32,
+    /// The last one takes any number of values.
+    pub variadic: bool,
+}
+
+impl Overload {
+    /// Whether the call can mean this one, by the number and names of its arguments. Types
+    /// of arguments are not known.
+    pub fn accepts(&self, call: &Arguments) -> bool {
+        let count = call.count as usize;
+        let most = self.names.len();
+        let fits = count <= most || (self.variadic && !call.variadic);
+        fits && count >= self.required as usize && call.names.iter().all(|n| self.names.contains(n))
+    }
+}
+
+/// What a call passes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Arguments {
+    pub count: u32,
+    /// Of those that are passed by name.
+    pub names: Vec<String>,
+    /// The last one is a list for a parameter that takes any number of values.
+    pub variadic: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +193,9 @@ pub struct Reference {
     #[serde(default)]
     pub file: Option<String>,
     pub line: u32,
+    /// For a call. `None` when any function with this name can be meant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Arguments>,
 }
 
 /// Something that could not be analyzed or confirmed.
@@ -369,8 +411,9 @@ impl Registry {
         Ok(())
     }
 
-    /// The entries that claim a file. More than one means that its database is unknown.
-    pub(crate) fn for_file(&self, name: &str) -> Vec<usize> {
+    /// The entries that claim a file. Of several ones that for the database `kind` of the
+    /// source gets it. Without it, the database of the file is unknown.
+    pub(crate) fn for_file(&self, name: &str, kind: &str) -> Vec<usize> {
         let name = name.to_lowercase();
         let length = |entry: &Entry| {
             let endings = entry.extensions.iter();
@@ -380,9 +423,13 @@ impl Registry {
                 .max()
         };
         let longest = self.entries.iter().filter_map(length).max();
-        (0..self.entries.len())
-            .filter(|&i| longest.is_some() && length(&self.entries[i]) == longest)
-            .collect()
+        let claims = |&i: &usize| longest.is_some() && length(&self.entries[i]) == longest;
+        let all: Vec<_> = (0..self.entries.len()).filter(claims).collect();
+        let is_kind = |i: &&usize| self.entries[**i].database_kind == kind;
+        match all.iter().find(is_kind) {
+            Some(&one) if all.len() > 1 => vec![one],
+            _ => all,
+        }
     }
 
     pub(crate) fn for_database(&self, kind: &str) -> Option<usize> {

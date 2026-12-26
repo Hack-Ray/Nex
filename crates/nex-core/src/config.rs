@@ -8,11 +8,36 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
 /// Alias and ID of the project that contains `.nex`. It is always a source and is not stored.
 pub const LOCAL: &str = "local";
 const VERSION: i64 = 1;
+/// The database kind of a source that does not tell another one.
+pub const DEFAULT_KIND: &str = "sqlserver";
+/// Kinds that a source can have, and other names for them on the command line.
+const KINDS: [(&str, &[&str]); 2] = [
+    (DEFAULT_KIND, &["mssql"]),
+    (crate::POSTGRESQL, &["postgres"]),
+];
+
+/// The kind that a person means.
+pub fn database_kind(name: &str) -> Result<&'static str> {
+    let same = |known: &str| known.eq_ignore_ascii_case(name);
+    let mut kinds = KINDS.iter();
+    let found = kinds.find(|(kind, others)| same(kind) || others.iter().any(|o| same(o)));
+    found.map(|(kind, _)| *kind).ok_or_else(|| {
+        let known = KINDS.map(|(kind, _)| kind).join(" or ");
+        Error::new(
+            "unknown_database_kind",
+            format!("{name:?} is no kind of database that nex knows; use {known}"),
+        )
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     version: i64,
+    /// Of [`LOCAL`], unless it is [`DEFAULT_KIND`]. An older nex refuses the file then,
+    /// which is better than reading the scripts as those of another database.
+    #[serde(default)]
+    pub(crate) database_kind: Option<String>,
     #[serde(default)]
     pub(crate) sources: Vec<Source>,
     #[serde(default)]
@@ -26,6 +51,9 @@ pub(crate) struct Source {
     pub alias: String,
     /// Relative to the workspace when inside it, otherwise absolute.
     pub path: String,
+    /// Which SQL its `.sql` files have, unless it is [`DEFAULT_KIND`].
+    #[serde(default)]
+    pub database_kind: Option<String>,
 }
 
 /// Both sides are source IDs, so aliases and paths can change freely.
@@ -59,6 +87,12 @@ impl Config {
     /// Dangling IDs are accepted here so that `doctor` can explain them. Aliases in bindings
     /// are not: lookups compare IDs, so they would silently hide dependencies.
     fn validate(&self) -> Result<()> {
+        let own = self.sources.iter().map(|s| &s.database_kind);
+        for kind in own.chain([&self.database_kind]).flatten() {
+            if !KINDS.iter().any(|(known, _)| known == kind) {
+                return Err(invalid(format!("database_kind {kind:?} is not known")));
+            }
+        }
         let mut ids = HashSet::new();
         let mut aliases = HashSet::from([LOCAL.to_owned()]);
         for source in &self.sources {
@@ -116,6 +150,15 @@ impl Config {
                 .iter()
                 .map(|b| [("source", b.source.as_str()), ("database", &b.database)]),
         )?;
+        set_kind(document.as_table_mut(), &self.database_kind);
+        let list = document
+            .get_mut("sources")
+            .and_then(Item::as_array_of_tables_mut);
+        if let Some(list) = list {
+            for (table, source) in list.iter_mut().zip(&self.sources) {
+                set_kind(table, &source.database_kind);
+            }
+        }
         let text = document.to_string();
         // Never publish text that this version would read differently.
         if Self::parse(&text)? != *self {
@@ -153,11 +196,32 @@ impl Config {
             .map_or(id, |s| &s.alias)
     }
 
+    /// Which SQL the `.sql` files of a source have.
+    pub fn database_kind(&self, id: &str) -> &str {
+        let kind = match id {
+            LOCAL => self.database_kind.as_ref(),
+            _ => {
+                let source = self.sources.iter().find(|s| s.id == id);
+                source.and_then(|s| s.database_kind.as_ref())
+            }
+        };
+        kind.map_or(DEFAULT_KIND, String::as_str)
+    }
+
     pub(crate) fn database_of(&self, id: &str) -> Option<&str> {
         self.bindings
             .iter()
             .find(|b| b.source == id)
             .map(|b| b.database.as_str())
+    }
+}
+
+fn set_kind(table: &mut Table, kind: &Option<String>) {
+    const KEY: &str = "database_kind";
+    match kind {
+        None => drop(table.remove(KEY)),
+        Some(kind) if table.get(KEY).and_then(Item::as_str) == Some(kind) => {}
+        Some(kind) => table[KEY] = Item::Value(kind.as_str().into()),
     }
 }
 

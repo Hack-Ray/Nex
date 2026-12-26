@@ -11,6 +11,23 @@ pub trait DatabaseRules {
     }
 }
 
+/// Snapshots do not keep rules, but names in PostgreSQL need more of them than others:
+/// quotes decide about case, and functions differ by their parameters.
+pub const POSTGRESQL: &str = "postgresql";
+
+/// The name that PostgreSQL stores: ASCII letters in lower case unless it is quoted, and
+/// never more than 63 bytes.
+pub fn fold_postgresql(name: &str, quoted: bool) -> String {
+    let mut end = name.len().min(63);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    match quoted {
+        true => name[..end].to_owned(),
+        false => name[..end].to_ascii_lowercase(),
+    }
+}
+
 /// Snapshots keep names but not the rules, so lookups can only fold by Unicode. That is
 /// safe for a name when the rules treat all its letters in the same way. Turkish
 /// collations, for example, disagree about the letter i and are then compared exactly.
@@ -93,8 +110,25 @@ impl Object {
             self.schema.to_lowercase() == schema.to_lowercase()
                 && self.name.to_lowercase() == name.to_lowercase()
         } else {
-            self.schema == schema && self.name == name
+            self.schema == schema && (self.name == name || self.base_name() == name)
         }
+    }
+
+    /// Without the parameters that tell PostgreSQL functions with the same name apart.
+    pub fn base_name(&self) -> &str {
+        let kinds = ["function", "procedure", "aggregate"];
+        let is_routine = self.database_kind == POSTGRESQL && kinds.contains(&&*self.kind);
+        let end = self.name.rfind('(').filter(|_| self.name.ends_with(')'));
+        match end {
+            Some(end) if is_routine => &self.name[..end],
+            _ => &self.name,
+        }
+    }
+
+    /// Give the function these parameters.
+    pub fn with_parameters(mut self, types: &[String]) -> Self {
+        self.name = format!("{}({})", self.name, types.join(","));
+        self
     }
 
     /// Escaping each component prevents names containing separators from aliasing.

@@ -1,4 +1,4 @@
-use nex_core::resolve::{parse_object, split_alias};
+use nex_core::resolve::{split_alias, WrittenName};
 use nex_core::{
     config::Config, latest_graph, printable, workspace::Workspace, Graph, Object, Query,
 };
@@ -39,7 +39,7 @@ fn resolve(graph: &Graph, config: &Config, value: &str) -> io::Result<String> {
         Ok((alias, name)) => (alias.map(|a| config.id_of(a).unwrap_or(a)), name),
         Err(_) => (None, value),
     };
-    let database = parse_object(name);
+    let database = WrittenName::parse(name);
     let here = |o: &&Object| source.is_none_or(|source| o.source == source);
     let exact = graph.objects.iter().filter(|o| {
         let here = here(o);
@@ -47,9 +47,7 @@ fn resolve(graph: &Graph, config: &Config, value: &str) -> io::Result<String> {
             // Names in code may contain `::` themselves.
             return o.name == value || (here && o.name == name);
         }
-        let named =
-            |(schema, name): &(Option<String>, String)| o.matches_name(schema.as_deref(), name);
-        here && database.as_ref().is_some_and(named)
+        here && database.as_ref().is_some_and(|name| name.matches(o))
     });
     let mut matches: Vec<_> = exact.collect();
     if matches.is_empty() {

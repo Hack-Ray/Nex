@@ -1,7 +1,7 @@
 //! The single service through which commands read and change workspace settings.
 
 pub use crate::config::LOCAL;
-use crate::config::{check_alias, Binding, Config, Source};
+use crate::config::{check_alias, database_kind, Binding, Config, Source, DEFAULT_KIND};
 use crate::error::{Error, Result};
 use serde::Serialize;
 use std::hash::{BuildHasher, Hasher};
@@ -25,6 +25,7 @@ pub enum Status {
     Added,
     Relocated,
     Bound,
+    Changed,
     Unchanged,
 }
 
@@ -36,6 +37,8 @@ pub struct SourceInfo {
     pub external: bool,
     pub available: bool,
     pub database: Option<String>,
+    /// Which SQL its `.sql` files have.
+    pub database_kind: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -137,11 +140,30 @@ impl Workspace {
     }
 
     pub fn add(&self, path: &Path, alias: &str, approve: Approver) -> Result<SourceChange> {
+        self.add_database(path, alias, None, approve)
+    }
+
+    /// Like [`Self::add`], with the kind of the database that its `.sql` files are for.
+    pub fn add_database(
+        &self,
+        path: &Path,
+        alias: &str,
+        kind: Option<&str>,
+        approve: Approver,
+    ) -> Result<SourceChange> {
+        let kind = kind.map(database_kind).transpose()?;
         check_alias(alias).map_err(|e| Error::new("invalid_alias", e))?;
         let path = source_folder(path)?;
         let (config, (status, id)) = self.change(Some((&path, approve)), |config| {
             if let Some(id) = self.id_at(config, &path, None) {
                 if config.id_of(alias) == Some(&id) {
+                    let known = config.database_kind(&id);
+                    if let Some(kind) = kind.filter(|kind| *kind != known) {
+                        return Err(Error::new(
+                            "other_database_kind",
+                            format!("{alias} is a source for {known}; use `nex database {alias} {kind}` to change that"),
+                        ));
+                    }
                     return Ok((Status::Unchanged, id));
                 }
                 return Err(duplicate(&path, config.name(&id)));
@@ -159,6 +181,7 @@ impl Workspace {
                 id: id.clone(),
                 alias: alias.to_owned(),
                 path: self.stored(&path)?,
+                database_kind: stored_kind(kind.unwrap_or(DEFAULT_KIND)),
             });
             Ok((Status::Added, id))
         })?;
@@ -187,6 +210,26 @@ impl Workspace {
                 }
             }
             Ok((status, id))
+        })?;
+        Ok(SourceChange {
+            status,
+            source: self.info(&config, &id),
+        })
+    }
+
+    /// Tell which SQL the `.sql` files of a source have.
+    pub fn set_database_kind(&self, key: &str, kind: &str) -> Result<SourceChange> {
+        let kind = database_kind(kind)?;
+        let (config, (status, id)) = self.change(None, |config| {
+            let id = config.require(key)?;
+            if config.database_kind(&id) == kind {
+                return Ok((Status::Unchanged, id));
+            }
+            match config.sources.iter_mut().find(|s| s.id == id) {
+                Some(source) => source.database_kind = stored_kind(kind),
+                None => config.database_kind = stored_kind(kind),
+            }
+            Ok((Status::Changed, id))
         })?;
         Ok(SourceChange {
             status,
@@ -390,6 +433,7 @@ impl Workspace {
             database: config
                 .database_of(id)
                 .map(|database| config.name(database).to_owned()),
+            database_kind: config.database_kind(id).to_owned(),
         }
     }
 
@@ -534,4 +578,9 @@ fn explain(error: io::Error) -> Error {
         }
         _ => error.into(),
     }
+}
+
+/// The usual kind is left out, so older versions of nex can still read the settings.
+fn stored_kind(kind: &str) -> Option<String> {
+    (kind != DEFAULT_KIND).then(|| kind.to_owned())
 }
