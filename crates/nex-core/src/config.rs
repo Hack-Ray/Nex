@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 use serde::Deserialize;
 use std::collections::HashSet;
-use toml_edit::{value, ArrayOfTables, DocumentMut, Item, Table};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
 
 /// Alias and ID of the project that contains `.nex`. It is always a source and is not stored.
 pub const LOCAL: &str = "local";
@@ -56,13 +56,13 @@ impl Config {
         Ok(config)
     }
 
-    /// Dangling references are accepted here so that `doctor` can explain them.
+    /// Dangling IDs are accepted here so that `doctor` can explain them. Aliases in bindings
+    /// are not: lookups compare IDs, so they would silently hide dependencies.
     fn validate(&self) -> Result<()> {
         let mut ids = HashSet::new();
         let mut aliases = HashSet::from([LOCAL.to_owned()]);
         for source in &self.sources {
-            let id = source.id.strip_prefix("src:").unwrap_or("");
-            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            if !is_id(&source.id) {
                 return Err(invalid(format!("source ID {:?} is not valid", source.id)));
             }
             if !ids.insert(&source.id) {
@@ -78,6 +78,13 @@ impl Config {
         }
         let mut bound = HashSet::new();
         for binding in &self.bindings {
+            for id in [&binding.source, &binding.database] {
+                if id != LOCAL && !is_id(id) {
+                    return Err(invalid(format!(
+                        "a binding refers to {id:?} instead of a source ID; remove that [[bindings]] entry, then run `nex bind <source> <database>`"
+                    )));
+                }
+            }
             if !bound.insert(&binding.source) {
                 return Err(invalid(format!(
                     "{} is bound more than once",
@@ -181,7 +188,11 @@ fn sync<'a, const N: usize>(
         let table = list.get_mut(index).expect("the row was just ensured");
         for (key, text) in row {
             if table.get(key).and_then(Item::as_str) != Some(*text) {
-                table[*key] = value(*text);
+                let mut new = Value::from(*text);
+                if let Some(old) = table.get(key).and_then(Item::as_value) {
+                    *new.decor_mut() = old.decor().clone();
+                }
+                table[*key] = Item::Value(new);
             }
         }
     }
@@ -197,6 +208,11 @@ fn tables(items: impl IntoIterator<Item = Table>) -> Item {
         list.push(item);
     }
     Item::ArrayOfTables(list)
+}
+
+fn is_id(text: &str) -> bool {
+    text.strip_prefix("src:")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 pub(crate) fn check_alias(alias: &str) -> std::result::Result<(), String> {

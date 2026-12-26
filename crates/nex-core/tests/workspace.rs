@@ -408,6 +408,55 @@ fn given_unusable_config_then_every_command_fails_without_overwrite() {
 }
 
 #[test]
+fn given_binding_uses_an_alias_then_stop_instead_of_missing_dependencies() {
+    let sandbox = Sandbox::new();
+    let server = sandbox.add("server", "server");
+    let db = sandbox.add("database", "db");
+    let original = sandbox.text();
+    for (source, database, wrong) in [
+        (server.as_str(), "db", "\"db\""),
+        ("server", db.as_str(), "\"server\""),
+        ("--json", db.as_str(), "\"--json\""),
+    ] {
+        let text =
+            format!("{original}[[bindings]]\nsource = \"{source}\"\ndatabase = \"{database}\"\n");
+        fs::write(sandbox.config(), &text).unwrap();
+        let workspace = sandbox.open();
+        for error in [
+            workspace.doctor().unwrap_err(),
+            workspace.sources().unwrap_err(),
+            workspace.bind("server", "db").unwrap_err(),
+        ] {
+            assert_eq!(error.code, "invalid_config");
+            assert!(error.message.contains(wrong), "{}", error.message);
+            assert!(error.message.contains("nex bind"), "{}", error.message);
+        }
+        assert_eq!(sandbox.text(), text);
+    }
+}
+
+#[test]
+fn given_comment_beside_a_value_when_it_changes_then_keep_the_comment() {
+    let sandbox = Sandbox::new();
+    sandbox.add("server", "server");
+    let text = sandbox.text();
+    let line = text.lines().find(|l| l.starts_with("path = ")).unwrap();
+    fs::write(
+        sandbox.config(),
+        text.replace(line, &format!("{line} # owner: team A")),
+    )
+    .unwrap();
+    fs::rename(sandbox.path("server"), sandbox.path("moved")).unwrap();
+    sandbox
+        .open()
+        .relocate("server", &sandbox.path("moved"), &mut granted)
+        .unwrap();
+    let text = sandbox.text();
+    let line = text.lines().find(|l| l.starts_with("path = ")).unwrap();
+    assert!(line.contains("moved") && line.ends_with(" # owner: team A"));
+}
+
+#[test]
 fn given_no_workspace_then_ask_for_init_without_creating_it() {
     let sandbox = Sandbox::new();
     fs::create_dir(sandbox.path("server/.git")).unwrap();
