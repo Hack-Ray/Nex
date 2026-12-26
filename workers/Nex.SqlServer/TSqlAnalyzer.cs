@@ -54,7 +54,13 @@ internal static partial class TSqlAnalyzer
                 walker.Report("parse_error", $"syntax error {error.Number}; the entire file is not analyzed", error.Line);
             return;
         }
-        var script = (TSqlScript)parser.Parse(tokens, out var errors);
+        var script = parser.Parse(tokens, out var errors) as TSqlScript;
+        if (script is null)
+        {
+            foreach (var error in errors)
+                walker.Report("parse_error", $"syntax error {error.Number}; the entire file is not analyzed", error.Line);
+            return;
+        }
         if (errors.Count == 0)
         {
             script.Accept(walker);
@@ -65,31 +71,49 @@ internal static partial class TSqlAnalyzer
         // Use its tokens (not lines of text) to find GO and USE even in omitted batches.
         var pending = new Queue<ParseError>(errors.OrderBy(e => e.Offset));
         var batch = 0;
-        var hasUse = false;
+        var useOffsets = new List<int>();
         foreach (var token in tokens)
         {
-            hasUse |= token.TokenType == TSqlTokenType.Use;
+            if (token.TokenType == TSqlTokenType.Use)
+                useOffsets.Add(token.Offset);
             if (token.TokenType is not (TSqlTokenType.Go or TSqlTokenType.EndOfFile))
                 continue;
 
             // An error reported at GO belongs to the batch it terminates.
             var end = token.TokenType == TSqlTokenType.Go ? token.Offset : int.MaxValue;
-            var failed = false;
+            var firstBatch = batch;
+            while (batch < script.Batches.Count && script.Batches[batch].StartOffset < end)
+                batch++;
+
+            var parsedUses = new HashSet<int>();
+            var hasStatements = false;
+            for (var index = firstBatch; index < batch; index++)
+            {
+                foreach (var statement in script.Batches[index].Statements)
+                {
+                    hasStatements = true;
+                    if (statement is UseStatement)
+                        parsedUses.Add(statement.StartOffset);
+                }
+            }
+
+            var failed = pending.TryPeek(out var nextError) && nextError.Offset <= end;
+            var unknownDatabase = failed && useOffsets.Any(offset => !parsedUses.Contains(offset));
+            var skipped = unknownDatabase || !hasStatements;
             while (pending.TryPeek(out var error) && error.Offset <= end)
             {
                 pending.Dequeue();
-                walker.Report("parse_error", $"syntax error {error.Number}; this batch is not analyzed", error.Line);
-                failed = true;
+                var scope = skipped ? "this batch is not analyzed" : "only parsed statements are analyzed";
+                walker.Report("parse_error", $"syntax error {error.Number}; {scope}", error.Line);
             }
-            if (failed && hasUse)
+            if (unknownDatabase)
                 walker.ForgetDatabase();
-            while (batch < script.Batches.Count && script.Batches[batch].StartOffset < end)
+            if (!skipped)
             {
-                if (!failed)
-                    script.Batches[batch].Accept(walker);
-                batch++;
+                for (var index = firstBatch; index < batch; index++)
+                    script.Batches[index].Accept(walker);
             }
-            hasUse = false;
+            useOffsets.Clear();
         }
     }
 
