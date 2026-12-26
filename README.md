@@ -42,6 +42,39 @@ nex refs db::dbo.Orders --depth 3
 | `nex impact` | 比對基準與工作樹，從舊快照追查已刪除物件 |
 | `nex mcp --stdio --workspace .` | 讓本機 Agent 唯讀查詢已發布的快照 |
 
+### 安裝與解除安裝
+
+第一個正式版發布後才能使用以下指令。支援 Windows x64 和 Linux x64，不需要系統管理員權限。重跑安裝指令即可更新。
+
+Windows（PowerShell）
+
+```powershell
+# 安裝或更新
+irm https://github.com/Hack-Ray/Nex/releases/latest/download/install.ps1 | iex
+# 解除安裝
+irm https://github.com/Hack-Ray/Nex/releases/latest/download/uninstall.ps1 | iex
+```
+
+Linux
+
+```sh
+# 安裝或更新
+curl -fsSL https://github.com/Hack-Ray/Nex/releases/latest/download/install.sh | sh
+# 解除安裝
+curl -fsSL https://github.com/Hack-Ray/Nex/releases/latest/download/uninstall.sh | sh
+```
+
+- 安裝位置是 Windows 的 `%LOCALAPPDATA%\Nex\bin`（自動加入使用者 PATH），以及 Linux 的 `~/.local/bin`。
+- 安裝前會核對 SHA-256，不符就停止，既有版本不受影響。
+- 解除安裝會移除程式與 PATH 設定。各專案的 `.nex/` 和 XScanner 都會保留。
+- 指定版本時先設定 `NEX_VERSION`，例如 `v0.1.0`。離線安裝時將 `NEX_DIST` 指向放有壓縮檔與 `SHA256SUMS` 的資料夾，再執行下載好的安裝腳本。
+
+### 發布新版
+
+1. 更新 `crates/nex-cli/Cargo.toml` 的版本並合併到 `master`。
+2. 推送同版本的 tag，例如 `v0.1.0`。GitHub Actions 會建置、測試安裝流程，並建立草稿 Release。
+3. 在 GitHub 檢查草稿後按下發布，安裝指令才會取得新版。
+
 ### 實作方向
 
 - **Rust 核心** 管理 CLI、來源、排程、跨來源解析、圖查詢、SQLite 快照與 MCP。每個工作區使用獨立的 `.nex/`，保留既有 XScanner 資料。
