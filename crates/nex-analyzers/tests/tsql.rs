@@ -504,3 +504,60 @@ fn functions_named_like_xml_methods_are_not_dropped() {
         ),
     ]);
 }
+
+/// Names of the definitions whose hash differs, and `*` for the rest of the file.
+fn changed(before: &str, after: &str) -> Vec<String> {
+    let results = analyze(&[before, after]);
+    let [before, after] = results.as_slice() else {
+        panic!("two results")
+    };
+    let mut names = Vec::new();
+    assert_eq!(before.definitions.len(), after.definitions.len());
+    for (a, b) in before.definitions.iter().zip(&after.definitions) {
+        assert!(a.content.is_some() && a.name == b.name);
+        if a.content != b.content {
+            names.push(a.name.clone());
+        }
+    }
+    assert!(before.surroundings.is_some());
+    if before.surroundings != after.surroundings {
+        names.push("*".into());
+    }
+    names
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn hashes_tell_which_object_of_a_script_changed() {
+    let script = "SET ANSI_NULLS ON
+GO
+CREATE TABLE dbo.T (Id int, Name nvarchar(10))
+GO
+CREATE PROCEDURE dbo.P @a int AS
+BEGIN
+  -- why
+  SELECT Id FROM dbo.T WHERE Name = N'x  y'
+END
+GO
+ALTER TABLE dbo.T ADD Total money
+";
+    let none: [&str; 0] = [];
+    let to = |from: &str, to: &str| {
+        assert!(script.contains(from), "{from}");
+        changed(script, &script.replace(from, to))
+    };
+    assert_eq!(to("-- why", "/* because */"), none);
+    assert_eq!(to("  SELECT Id FROM", "SELECT\r\n\tId\r\nFROM"), none);
+    assert_eq!(to("\n", "\r\n"), none);
+    assert_eq!(to("GO\nALTER", "GO\n\nGO 2\n;ALTER"), none);
+    assert_eq!(to("SELECT Id", "SELECT Name"), ["P"]);
+    assert_eq!(to("@a int", "@a bigint"), ["P"]);
+    // White space in a text is part of it.
+    assert_eq!(to("x  y", "x y"), ["P"]);
+    assert_eq!(to("nvarchar(10)", "nvarchar(20)"), ["T"]);
+    assert_eq!(to("Total money", "Total int"), ["T"]);
+    assert_eq!(to("ANSI_NULLS ON", "ANSI_NULLS OFF"), ["*"]);
+    // What the parser cannot read is still text that changed.
+    let broken = format!("{script}GO\nCREATE PROCEDURE oops oops 1");
+    assert_eq!(changed(&broken, &broken.replace(" 1", " 2")), ["*"]);
+}

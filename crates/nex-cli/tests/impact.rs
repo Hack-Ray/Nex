@@ -1,0 +1,536 @@
+//! `nex status`, `nex impact` and repeated scans. The tests with the real .NET workers run
+//! with `-- --ignored` after building them; see README.md.
+
+use nex_core::{latest_graph, Graph};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::process::{self, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{env, fs};
+
+const WORKERS: [&str; 2] = ["NEX_SQL_WORKER", "NEX_CSHARP_WORKER"];
+
+struct Sandbox {
+    folder: PathBuf,
+    /// Use the real workers.
+    workers: bool,
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+const ORDERS: &str = "CREATE TABLE dbo.Orders (Id int, Total money)\n";
+
+const SAVE_ORDER: &str = "CREATE PROCEDURE dbo.SaveOrder @id int AS
+UPDATE dbo.Orders SET Total = 0 WHERE Id = @id
+";
+
+const CLOSE_ORDER: &str = "CREATE PROCEDURE dbo.CloseOrder @id int AS
+DELETE FROM dbo.Orders WHERE Id = @id
+";
+
+const SERVER: &str = "<Project Sdk=\"Microsoft.NET.Sdk\">
+  <PropertyGroup><TargetFramework>net8.0</TargetFramework><AssemblyName>Shop.Server</AssemblyName></PropertyGroup>
+  <ItemGroup><Reference Include=\"Shared\"><HintPath>libs/Shared.dll</HintPath></Reference></ItemGroup>
+</Project>
+";
+
+const ORDER_SERVICE: &str = "using System.Data;
+using System.Data.SqlClient;
+namespace Shop;
+public class OrderService
+{
+    private const string SaveName = \"dbo.SaveOrder\";
+    public void Save(int id) => Run(SaveName);
+    public void Close(int id)
+    {
+        using var command = new SqlCommand(\"dbo.CloseOrder\", new SqlConnection(\"\"));
+        command.CommandType = CommandType.StoredProcedure;
+        command.ExecuteNonQuery();
+    }
+    private void Run(string name) { }
+}
+";
+
+const CLIENT: &str = "<Project Sdk=\"Microsoft.NET.Sdk\">
+  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>
+  <ItemGroup><ProjectReference Include=\"../../Server/Server.csproj\" /></ItemGroup>
+</Project>
+";
+
+const CHECKOUT: &str = "namespace Web;
+public class Checkout
+{
+    public void Submit(int id) => new Shop.OrderService().Save(id);
+    public void Cancel(int id) => new Shop.OrderService().Close(id);
+}
+";
+
+impl Sandbox {
+    /// `Client` with the sources `server` and `db`, each in its own repository.
+    fn new(workers: bool) -> Self {
+        for worker in WORKERS.iter().filter(|_| workers) {
+            assert!(
+                env::var_os(worker).is_some(),
+                "set {worker} to the built worker"
+            );
+        }
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let folder = env::temp_dir().join(format!("nex-impact-{}-{id}", process::id()));
+        let sandbox = Self { folder, workers };
+        sandbox.write("Database/tables.sql", ORDERS);
+        sandbox.write("Database/procs/SaveOrder.sql", SAVE_ORDER);
+        sandbox.write("Database/procs/CloseOrder.sql", CLOSE_ORDER);
+        sandbox.write("Server/Server.csproj", SERVER);
+        sandbox.write("Server/OrderService.cs", ORDER_SERVICE);
+        sandbox.write("Server/libs/Shared.dll", b"no library");
+        sandbox.write("Client/Web/Web.csproj", CLIENT);
+        sandbox.write("Client/Web/Checkout.cs", CHECKOUT);
+        for name in ["Database", "Server", "Client"] {
+            sandbox.git(name, &["init", "--quiet"]);
+            sandbox.commit(name);
+        }
+        sandbox.ok(&["init"]);
+        for (path, alias) in [("../Server", "server"), ("../Database", "db")] {
+            sandbox.ok(&["add", path, "--as", alias, "--allow-external"]);
+        }
+        sandbox.ok(&["bind", "server", "db"]);
+        sandbox
+    }
+
+    fn write(&self, path: &str, content: impl AsRef<[u8]>) {
+        let path = self.folder.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn edit(&self, path: &str, from: &str, to: &str) {
+        let text = fs::read_to_string(self.folder.join(path)).unwrap();
+        assert!(text.contains(from), "{from} is not in {path}");
+        self.write(path, text.replace(from, to));
+    }
+
+    fn delete(&self, path: &str) {
+        fs::remove_file(self.folder.join(path)).unwrap();
+    }
+
+    fn rename(&self, from: &str, to: &str) {
+        fs::rename(self.folder.join(from), self.folder.join(to)).unwrap();
+    }
+
+    fn git(&self, name: &str, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=demo",
+                "-c",
+                "user.email=demo@example.invalid",
+            ])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(self.folder.join(name))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn commit(&self, name: &str) -> String {
+        self.git(name, &["add", "--all"]);
+        self.git(name, &["commit", "--quiet", "--message", "test"]);
+        self.git(name, &["rev-parse", "HEAD"])
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nex"));
+        if !self.workers {
+            WORKERS.iter().for_each(|worker| {
+                command.env_remove(worker);
+            });
+        }
+        command
+            .current_dir(self.folder.join("Client"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {error}");
+        assert_eq!(error, "");
+        let text = String::from_utf8(out.stdout).unwrap();
+        if ["scan", "status", "impact"].contains(&args[0]) {
+            let folder = self.folder.file_name().unwrap().to_str().unwrap();
+            assert!(!text.contains(folder), "an absolute path is shown: {text}");
+        }
+        text
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        serde_json::from_str(&self.ok(&[args, &["--json"]].concat())).unwrap()
+    }
+
+    fn graph(&self) -> Graph {
+        latest_graph(&self.folder.join("Client")).unwrap()
+    }
+
+    /// Lines of `nex impact` about objects and what is not confirmed.
+    fn impact(&self, args: &[&str]) -> Vec<String> {
+        let text = self.ok(&[&["impact"], args].concat());
+        let starts = [
+            "deleted  ",
+            "modified",
+            "added  ",
+            "unconfirmed",
+            "Unconfirmed:",
+        ];
+        let lines = text.lines();
+        let lines = lines.skip_while(|l| !starts.iter().any(|start| l.starts_with(start)));
+        lines.map(str::to_owned).collect()
+    }
+}
+
+#[test]
+fn status_shows_commits_uncommitted_files_and_the_state_of_the_index() {
+    let sandbox = Sandbox::new(false);
+    let commit = sandbox.git("Database", &["rev-parse", "HEAD"]);
+    let short = &commit[..12];
+    let text = sandbox.ok(&["status"]);
+    assert!(
+        text.starts_with("Not scanned yet; run `nex scan`\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("db  not scanned  commit {short}\n"))
+            || text.ends_with(&format!("db  not scanned  commit {short}\n")),
+        "{text}"
+    );
+
+    sandbox.ok(&["scan"]);
+    let report = sandbox.json(&["status"]);
+    assert_eq!(report["index"], "current");
+    assert_eq!(report["sources"][2]["scanned"]["commit"], commit);
+    assert_eq!(report["sources"][2]["scanned"]["uncommitted"], 0);
+    // `.nex` itself is no change of the project.
+    assert_eq!(
+        report["sources"][0]["now"]["uncommitted"],
+        serde_json::json!([])
+    );
+
+    sandbox.edit("Database/procs/SaveOrder.sql", "0", "1");
+    sandbox.write(
+        "Database/procs/New.sql",
+        "CREATE PROCEDURE dbo.New AS SELECT 1",
+    );
+    sandbox.write("Database/notes.txt", "text");
+    let report = sandbox.json(&["status"]);
+    assert_eq!(report["index"], "outdated");
+    let db = &report["sources"][2];
+    assert_eq!(db["state"], "outdated");
+    assert_eq!(
+        db["now"]["uncommitted"],
+        serde_json::json!(["notes.txt", "procs/New.sql", "procs/SaveOrder.sql"])
+    );
+    assert_eq!(
+        db["changes"],
+        serde_json::json!([
+            {"file": "procs/New.sql", "change": "added"},
+            {"file": "procs/SaveOrder.sql", "change": "modified"},
+        ])
+    );
+    // A commit does not make the index newer, and a scan of it does not need one.
+    let second = sandbox.commit("Database");
+    let text = sandbox.ok(&["status"]);
+    let line = format!(
+        "db  outdated  commit {}  (scanned at commit {short})",
+        &second[..12]
+    );
+    assert!(text.contains(&line), "{text}");
+    sandbox.ok(&["scan"]);
+
+    sandbox.rename("Database", "Away");
+    let text = sandbox.ok(&["status"]);
+    let line = format!(
+        "db  offline: the folder cannot be opened  (scanned at commit {})",
+        &second[..12]
+    );
+    assert!(text.contains(&line), "{text}");
+    assert!(!sandbox.run(&["scan"]).status.success());
+}
+
+#[test]
+fn a_source_without_git_works_like_any_other() {
+    let sandbox = Sandbox::new(false);
+    fs::remove_dir_all(sandbox.folder.join("Database/.git")).unwrap();
+    sandbox.ok(&["scan"]);
+    let text = sandbox.ok(&["status"]);
+    assert!(text.contains("db  current  not in Git"), "{text}");
+    sandbox.edit("Database/tables.sql", "money", "int");
+    let text = sandbox.ok(&["status"]);
+    assert!(
+        text.contains("db  outdated  not in Git\n  modified  tables.sql"),
+        "{text}"
+    );
+}
+
+#[test]
+fn wrong_options_and_missing_snapshots_are_errors() {
+    let sandbox = Sandbox::new(false);
+    let code = |args: &[&str]| {
+        let out = sandbox.run(&[args, &["--json"]].concat());
+        assert!(!out.status.success(), "{args:?}");
+        let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+        error["error"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(code(&["impact"]), "not_scanned");
+    sandbox.ok(&["scan"]);
+    assert_eq!(code(&["impact", "--base", "9"]), "unknown_snapshot");
+    for args in [
+        &["impact", "--base"][..],
+        &["impact", "--base", "x"],
+        &["impact", "--base", "1", "--base", "1"],
+        &["impact", "--depth", "-1"],
+        &["impact", "--full"],
+        &["impact", "extra"],
+        &["scan", "--base", "1"],
+        &["status", "--full"],
+        &["status", "extra"],
+    ] {
+        assert_eq!(code(args), "usage", "{args:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs the .NET workers"]
+fn deleted_new_and_changed_procedures_lead_to_their_callers() {
+    let sandbox = Sandbox::new(true);
+    let first = sandbox.json(&["scan"]);
+    assert_eq!(first["gaps"].as_array().unwrap().len(), 1, "{first}");
+    let text = sandbox.ok(&["impact"]);
+    assert!(text.ends_with("No object changed\n"), "{text}");
+
+    sandbox.delete("Database/procs/CloseOrder.sql");
+    sandbox.edit("Database/tables.sql", "money", "decimal(19, 4)");
+    sandbox.write(
+        "Database/procs/Archive.sql",
+        "CREATE PROCEDURE dbo.Archive AS EXEC dbo.SaveOrder 1",
+    );
+    // Only the comment is new.
+    sandbox.edit(
+        "Database/procs/SaveOrder.sql",
+        "UPDATE",
+        "-- all\r\n  UPDATE",
+    );
+    let expected = [
+        "deleted  db::dbo.closeorder  procs/CloseOrder.sql:1",
+        "  1  old  server::Shop.OrderService.Close(System.Int32)  EXECUTES db::dbo.closeorder  OrderService.cs:10",
+        "  2  old  local::Web.Checkout.Cancel(System.Int32)  CALLS server::Shop.OrderService.Close(System.Int32)  Web/Checkout.cs:5",
+        "modified  db::dbo.orders  tables.sql:1",
+        "  1  old  db::dbo.closeorder  WRITES db::dbo.orders  procs/CloseOrder.sql:2",
+        "  1  both  db::dbo.saveorder  WRITES db::dbo.orders  procs/SaveOrder.sql:3",
+        "  2  new  db::dbo.archive  EXECUTES db::dbo.saveorder  procs/Archive.sql:1",
+        "  2  old  server::Shop.OrderService.Close(System.Int32)  EXECUTES db::dbo.closeorder  OrderService.cs:10",
+        "  3  old  local::Web.Checkout.Cancel(System.Int32)  CALLS server::Shop.OrderService.Close(System.Int32)  Web/Checkout.cs:5",
+        "added  db::dbo.archive  procs/Archive.sql:1",
+    ];
+    assert_eq!(sandbox.impact(&[]), expected);
+    // Comparing does not move the base, and a scan leaves the earlier one.
+    assert_eq!(sandbox.impact(&[]), expected);
+    sandbox.ok(&["scan"]);
+    assert!(sandbox.ok(&["impact"]).contains("nex impact --base 1"));
+    assert_eq!(sandbox.impact(&["--base", "1"]), expected);
+
+    // The server is offline: nothing of it is deleted, and its calls stay visible.
+    sandbox.rename("Server", "Away");
+    let shown = sandbox.impact(&["--base", "1"]);
+    let offline = "  server  offline: the folder cannot be opened; its objects are not compared";
+    let expected = [&expected[..], &["Unconfirmed:", offline]].concat();
+    assert_eq!(shown, expected);
+}
+
+#[test]
+#[ignore = "needs the .NET workers"]
+fn changed_signatures_and_constants_in_code_are_found() {
+    let sandbox = Sandbox::new(true);
+    sandbox.ok(&["scan"]);
+    // Another overload is another method.
+    sandbox.edit("Server/OrderService.cs", "Close(int id)", "Close(long id)");
+    let method = |parameter: &str| format!("server::Shop.OrderService.Close(System.{parameter})");
+    let cancel = "local::Web.Checkout.Cancel(System.Int32)  CALLS";
+    assert_eq!(
+        sandbox.impact(&[]),
+        [
+            format!("deleted  {}  OrderService.cs:8", method("Int32")),
+            format!("  1  old  {cancel} {}  Web/Checkout.cs:5", method("Int32")),
+            format!("added  {}  OrderService.cs:8", method("Int64")),
+            format!("  1  new  {cancel} {}  Web/Checkout.cs:5", method("Int64")),
+        ]
+    );
+    sandbox.write("Server/OrderService.cs", ORDER_SERVICE);
+
+    // A constant is no object. Whoever may use it counts as changed.
+    sandbox.edit("Server/OrderService.cs", "dbo.SaveOrder", "dbo.Other");
+    let report = sandbox.json(&["impact"]);
+    let changes = report["changes"].as_array().unwrap();
+    let names: Vec<_> = changes
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"server::Shop.OrderService.Save(System.Int32)"),
+        "{names:?}"
+    );
+    assert!(changes
+        .iter()
+        .all(|c| c["change"] == "modified" && c["reason"] == "surroundings"));
+    assert_eq!(report["unconfirmed"][0]["code"], "untraced");
+    sandbox.write("Server/OrderService.cs", ORDER_SERVICE);
+
+    // A syntax error hides methods, but does not delete them.
+    sandbox.edit(
+        "Server/OrderService.cs",
+        "public class",
+        "public class class",
+    );
+    let report = sandbox.json(&["impact"]);
+    let changes = report["changes"].as_array().unwrap();
+    assert!(!changes.is_empty());
+    let unsure = |c: &Value| c["change"] == "unconfirmed" && c["reason"] == "parse_error";
+    assert!(changes.iter().all(unsure), "{report}");
+    sandbox.write("Server/OrderService.cs", ORDER_SERVICE);
+
+    // The library leads to the projects that use it.
+    sandbox.write("Server/libs/Shared.dll", b"another one");
+    assert_eq!(
+        sandbox.impact(&[]),
+        [
+            "modified  server::libs/Shared.dll  libs/Shared.dll:1",
+            "  1  both  server::Server.csproj  BUILD_CANDIDATE server::libs/Shared.dll  Server.csproj:3",
+            "  2  both  local::Web/Web.csproj  BUILD_CANDIDATE server::Server.csproj  Web/Web.csproj:3",
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET workers"]
+fn repeated_scans_find_the_same_as_full_scans() {
+    let sandbox = Sandbox::new(true);
+    let usage = |report: &Value| {
+        let analyzers = report["analyzers"].as_array().unwrap();
+        let analyzed = |a: &Value| a["analyzed"].as_u64().unwrap();
+        [analyzed(&analyzers[0]), analyzed(&analyzers[1])]
+    };
+    let check = |name: &str| {
+        let report = sandbox.json(&["scan"]);
+        let quick = sandbox.graph();
+        let complete = sandbox.json(&["scan", "--full"]);
+        assert!(quick == sandbox.graph(), "{name}");
+        for key in ["gaps", "sources", "skipped", "objects", "edges"] {
+            assert_eq!(report[key], complete[key], "{name}");
+        }
+        // The same input and result, down to the hashes.
+        let kept = sandbox.json(&["status"])["snapshots"]
+            .as_array()
+            .unwrap()
+            .len();
+        (usage(&report), kept)
+    };
+    assert_eq!(check("first").1, 1);
+    // No worker, so no Compilation either.
+    assert_eq!(check("nothing"), ([0, 0], 1));
+
+    let library = |name: &str| {
+        let worker = PathBuf::from(env::var_os("NEX_CSHARP_WORKER").unwrap());
+        fs::read(worker.with_file_name(name)).unwrap()
+    };
+    let steps: [(&str, &dyn Fn(), [u64; 2]); 12] = [
+        (
+            "changed SQL",
+            &|| sandbox.edit("Database/procs/SaveOrder.sql", "0", "1"),
+            [1, 0],
+        ),
+        (
+            "new SQL",
+            &|| sandbox.write("Database/new.sql", "EXEC dbo.SaveOrder 1"),
+            [1, 0],
+        ),
+        (
+            "renamed SQL",
+            &|| sandbox.rename("Database/new.sql", "Database/other.sql"),
+            [1, 0],
+        ),
+        (
+            "deleted SQL",
+            &|| sandbox.delete("Database/procs/CloseOrder.sql"),
+            [0, 0],
+        ),
+        (
+            "binding",
+            &|| drop(sandbox.ok(&["bind", "server", "local"])),
+            [0, 0],
+        ),
+        (
+            "binding back",
+            &|| drop(sandbox.ok(&["bind", "server", "db"])),
+            [0, 0],
+        ),
+        (
+            "changed C#",
+            &|| sandbox.edit("Client/Web/Checkout.cs", "Save(id)", "Save(1)"),
+            [0, 5],
+        ),
+        (
+            "new C#",
+            &|| {
+                sandbox.write(
+                    "Server/New.cs",
+                    "class New { void M() => new Shop.OrderService().Save(1); }",
+                )
+            },
+            [0, 6],
+        ),
+        (
+            "project",
+            &|| sandbox.edit("Server/Server.csproj", "Shop.Server", "Shop.Other"),
+            [0, 6],
+        ),
+        (
+            "properties",
+            &|| {
+                sandbox.write("Server/Directory.Build.props", "<Project><PropertyGroup><DefineConstants>X</DefineConstants></PropertyGroup></Project>")
+            },
+            [0, 7],
+        ),
+        (
+            "library",
+            &|| {
+                sandbox.write(
+                    "Server/libs/Shared.dll",
+                    library("System.Collections.Immutable.dll"),
+                )
+            },
+            [0, 7],
+        ),
+        (
+            "another library",
+            &|| {
+                sandbox.write(
+                    "Server/libs/Shared.dll",
+                    library("System.Reflection.Metadata.dll"),
+                )
+            },
+            [0, 7],
+        ),
+    ];
+    for (count, (name, change, expected)) in (2..).zip(steps) {
+        change();
+        assert_eq!(check(name), (expected, count.min(10)), "{name}");
+    }
+}

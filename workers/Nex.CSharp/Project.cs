@@ -137,8 +137,8 @@ internal sealed partial class ProjectReader
             {
                 if (node is XElement child)
                     Add(child);
-                else if (node is XText text)
-                    hash.Add(text.Value.Trim());
+                else if (node is XText { Value: var text } && !string.IsNullOrWhiteSpace(text))
+                    hash.Add(text.Trim());
             }
             hash.Add("");
         }
