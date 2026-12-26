@@ -363,6 +363,28 @@ class B { void M() { var name = \"dbo.Unused\"; new SqlCommand(\"\"); } }",
         ],
         &["4 Shop/A.M CALLS s:Shop/A.SqlCommand.#ctor(System.String)"],
     );
+    // A project of the same name takes the place of the package.
+    expect(
+        &[
+            (
+                "s/App/A.cs",
+                "class A { void M() { new System.Data.SqlClient.SqlCommand(\"dbo.Fake\"); } }",
+            ),
+            (
+                "s/App/Shop.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"../Own/Own.csproj\" /></ItemGroup></Project>",
+            ),
+            (
+                "s/Own/Own.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><AssemblyName>System.Data.SqlClient</AssemblyName></PropertyGroup></Project>",
+            ),
+            (
+                "s/Own/Own.cs",
+                "namespace System.Data.SqlClient; public class SqlCommand { public SqlCommand(string s) { } }",
+            ),
+        ],
+        &["1 Shop/A.M CALLS s:System.Data.SqlClient/System.Data.SqlClient.SqlCommand.#ctor(System.String)"],
+    );
 }
 
 #[test]

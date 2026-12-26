@@ -45,8 +45,10 @@ internal static class Platform
     private static readonly HashSet<string> FrameworkNames =
         [.. Framework.Select(r => Paths.WithoutExtension(r.Display!)), "System.Data"];
 
+    public static bool IsFramework(string assembly) => FrameworkNames.Contains(assembly);
+
     /// <summary>Assemblies whose real files are never needed.</summary>
-    public static bool Has(string assembly) => FrameworkNames.Contains(assembly) || Declared.ContainsKey(assembly);
+    public static bool Has(string assembly) => IsFramework(assembly) || Declared.ContainsKey(assembly);
 
     /// <summary>A type that only the declarations below have.</summary>
     private const string Mark = "NexDeclaredProvider";

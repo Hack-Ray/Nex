@@ -48,7 +48,7 @@ internal sealed class Members(Solution solution)
     public static string? Name(ISymbol symbol) => symbol.GetDocumentationCommentId() is { Length: > 2 } id ? id[2..] : null;
 
     public static bool IsPlatform(IAssemblySymbol? assembly) =>
-        assembly is null || Platform.IsProvider(assembly) || (assembly is not ISourceAssemblySymbol && Platform.Has(assembly.Name));
+        assembly is null || Platform.IsProvider(assembly) || (assembly is not ISourceAssemblySymbol && Platform.IsFramework(assembly.Name));
 
     /// <summary>
     /// Whether a declaration is worth an object: it has code that can call something, or it
