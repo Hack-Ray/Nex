@@ -13,8 +13,12 @@
 //!
 //! An object that is not found is only deleted when nothing speaks against it. When its
 //! source or file cannot be read or analyzed, it is unconfirmed instead.
+//!
+//! Files of a language can explain each other. When one of them is broken or missing, others
+//! can seem to use other objects than before. These are unconfirmed as well. Code that is
+//! only left out, for example by `#if`, has no such effect.
 
-use crate::analysis::Registry;
+use crate::analysis::{Registry, LEFT_OUT};
 use crate::compare::{self, FileChange, FileState, Files, Paths, Types};
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -35,6 +39,8 @@ pub struct ImpactReport {
     pub changes: Vec<Change>,
     /// What could not be compared. Objects in it are not listed as deleted.
     pub unconfirmed: Vec<Unconfirmed>,
+    /// Everything could be compared. Otherwise a change can be missing in `changes`.
+    pub complete: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -210,7 +216,9 @@ pub fn impact(
     comparison.notes(&mut unconfirmed);
     let changes = comparison.changes(depth);
     let sources = comparison.sources();
+    let sure = changes.iter().all(|c| c.change != Kind::Unconfirmed);
     Ok(ImpactReport {
+        complete: sure && unconfirmed.is_empty(),
         base: (&snapshot.info).into(),
         other_bases: kept
             .into_iter()
@@ -287,14 +295,27 @@ struct Comparison<'a> {
     paths: &'a Paths,
     /// File types of the snapshot.
     types: Types<'a>,
-    /// Languages whose results can differ although nothing in the files did, and why.
+    /// Languages whose results can differ although nothing in the files did, and why. The
+    /// reasons in [`EXPLAINED`] concern single objects, the others all of them.
     unstable: BTreeMap<String, &'static str>,
     /// Files, by source and language, that are new or changed and not completely analyzed.
     /// Whatever is missing may be there.
     suspects: BTreeMap<(String, String), &'a str>,
+    /// What each file defines now: source, file, kind and name, but not the package.
+    present: HashSet<[&'a str; 4]>,
     /// Objects that are the same although their ID differs: from old to new, and back.
     renamed: [HashMap<String, String>; 2],
 }
+
+/// Why files that explain each other cannot do so now, and how to say it.
+const EXPLAINED: [(&str, &str); 3] = [
+    (
+        "incomplete",
+        "another file that may explain it is not completely analyzed",
+    ),
+    ("missing_source", "a source that may explain it is missing"),
+    ("new_source", "a source that may explain it is new"),
+];
 
 type Finding = (Kind, Option<String>, Option<String>);
 
@@ -308,13 +329,7 @@ impl<'a> Comparison<'a> {
     ) -> Self {
         let mut suspects = BTreeMap::new();
         for file in &new.version.files {
-            let before = old.files.get(&file.source, &file.file);
-            // Without its analyzer an unchanged file still has what it had.
-            let same = |b: &nex_store::FileVersion| {
-                let unavailable = file.problem.as_deref() == Some("no_analyzer");
-                b.hash == file.hash && (b.problem == file.problem || unavailable)
-            };
-            if file.problem.is_some() && !before.is_some_and(same) {
+            if Self::is_suspect(&old, file) {
                 let key = (file.source.clone(), file.language.clone());
                 suspects.entry(key).or_insert(&*file.file);
             }
@@ -331,14 +346,20 @@ impl<'a> Comparison<'a> {
             } else if identity(&old) != identity(&new) {
                 Some("analyzer_changed")
             } else if entry.analyzer.as_deref().is_ok_and(shared) {
-                Self::disturbed(&old, &new, language, &suspects)
+                Self::disturbed(&old, &new, language)
             } else {
                 None
             };
             unstable.extend(reason.map(|reason| (language.clone(), reason)));
         }
         let renamed = renamed(&old, &new);
+        let definitions = new.version.definitions.iter();
+        let present = definitions.filter_map(|d| {
+            let object = *new.objects.get(&d.object)?;
+            Some([&*d.source, &*d.file, &*object.kind, &*object.name])
+        });
         Self {
+            present: present.collect(),
             types: Types::new(old.version),
             old,
             new,
@@ -350,13 +371,19 @@ impl<'a> Comparison<'a> {
         }
     }
 
+    /// The file is not completely analyzed, and was not already like that.
+    fn is_suspect(old: &Side, file: &nex_store::FileVersion) -> bool {
+        let before = old.files.get(&file.source, &file.file);
+        // Without its analyzer an unchanged file still has what it had.
+        let same = |b: &nex_store::FileVersion| {
+            let unavailable = file.problem.as_deref() == Some("no_analyzer");
+            b.hash == file.hash && (b.problem == file.problem || unavailable)
+        };
+        file.problem.is_some() && !before.is_some_and(same)
+    }
+
     /// Files that explain each other also change the results for files that did not change.
-    fn disturbed(
-        old: &Side,
-        new: &Side,
-        language: &str,
-        suspects: &BTreeMap<(String, String), &str>,
-    ) -> Option<&'static str> {
+    fn disturbed(old: &Side, new: &Side, language: &str) -> Option<&'static str> {
         let sources = |side: &Side| -> BTreeSet<String> {
             let files = side.version.files.iter();
             let files = files.filter(|f| f.language == language);
@@ -374,9 +401,15 @@ impl<'a> Comparison<'a> {
             let before = old.files.get(&f.source, &f.file);
             f.hash.is_none() && f.language == language && before.is_some_and(|b| b.hash.is_some())
         };
-        let any = suspects.keys().any(|(_, l)| l == language || l.is_empty())
-            || new.version.files.iter().any(closed);
-        any.then_some("incomplete")
+        let broken = |f: &nex_store::FileVersion| {
+            let left_out = f.problem.as_deref().is_some_and(|p| LEFT_OUT.contains(&p));
+            let is_related = f.language == language || f.language.is_empty();
+            is_related && !left_out && Self::is_suspect(old, f)
+        };
+        let mut files = new.version.files.iter();
+        files
+            .any(|f| closed(f) || broken(f))
+            .then_some("incomplete")
     }
 
     fn sources(&self) -> Vec<SourceImpact> {
@@ -448,9 +481,13 @@ impl<'a> Comparison<'a> {
         for (language, reason) in &self.unstable {
             let detail = match *reason {
                 "no_analyzer" => "its analyzer cannot run here; only changed files are compared",
-                "not_analyzed_before" => "the snapshot was made without its analyzer",
-                "analyzer_changed" => "another version of its analyzer made the snapshot",
-                // The source or file itself is listed.
+                "not_analyzed_before" => {
+                    "the snapshot was made without its analyzer; only changed files are compared"
+                }
+                "analyzer_changed" => {
+                    "another version of its analyzer made the snapshot; objects with the same text that use others than before are not listed"
+                }
+                // The source or file itself is listed, and so are the objects.
                 _ => continue,
             };
             // Only of interest when there are such files.
@@ -466,6 +503,9 @@ impl<'a> Comparison<'a> {
                 let problem = known.and_then(|f| f.problem.as_deref());
                 let detail = match problem {
                     Some("no_analyzer") => continue,
+                    Some("conditional_code") => {
+                        "code that is turned off by #if is not analyzed; objects may be missing"
+                    }
                     Some(_) => "the file is not completely analyzed; objects may be missing",
                     None if file.change == FileState::Unreadable => "the file cannot be read",
                     None => continue,
@@ -572,9 +612,8 @@ impl<'a> Comparison<'a> {
                 }
             }
         }
-        for id in self.rewired() {
+        for (id, finding) in self.rewired() {
             let now = self.renamed[0].get(id).map_or(id, String::as_str);
-            let finding = (Kind::Modified, Some("relations".into()), None);
             add(Some(id), Some(now), finding);
         }
         let mut found: Vec<_> = found.into_values().collect();
@@ -586,6 +625,12 @@ impl<'a> Comparison<'a> {
     fn is_compared(&self, object: &Object) -> bool {
         let has = |side: &Side| side.version.sources.iter().any(|s| s.id == object.source);
         object.kind != "file" && has(&self.old) && has(&self.new)
+    }
+
+    /// Something else can be the reason for what differs. `None` when nothing is.
+    fn explained(&self, language: &str) -> Option<(&'static str, &'static str)> {
+        let reason = self.unstable.get(language)?;
+        EXPLAINED.into_iter().find(|(code, _)| code == reason)
     }
 
     fn language(&self, d: &DefinedAt, side: &Side) -> String {
@@ -615,8 +660,13 @@ impl<'a> Comparison<'a> {
                         now.hash.is_some() && now.hash == before.and_then(|b| b.hash.clone());
                     all_same &= same;
                     if let Some(code) = &now.problem {
+                        let object = self.old.objects[id];
+                        let key = [&*d.source, &*d.file, &*object.kind, &*object.name];
+                        // Code that is still there, in another package, was not left out.
+                        let is_there =
+                            LEFT_OUT.contains(&code.as_str()) && self.present.contains(&key);
                         // The same text is the same object, whether it is analyzed or not.
-                        if !(same && code == "no_analyzer") {
+                        if !is_there && !(same && code == "no_analyzer") {
                             problem = problem.or(Some((code.clone(), d.file.clone())));
                         }
                     }
@@ -642,6 +692,9 @@ impl<'a> Comparison<'a> {
         }
         let unstable = languages.iter().find_map(|l| self.unstable.get(l));
         if all_same {
+            if let Some((code, detail)) = languages.iter().find_map(|l| self.explained(l)) {
+                return unsure(code, format!("its file did not change, but {detail}"));
+            }
             if unstable.is_some() {
                 return None;
             }
@@ -724,35 +777,34 @@ impl<'a> Comparison<'a> {
                 continue;
             };
             let same = before.hash.is_some() && before.hash == now.and_then(|n| n.hash.clone());
-            let unstable = self.unstable.contains_key(&self.language(d, &self.new));
+            let language = self.language(d, &self.new);
             match before.problem.as_deref() {
                 // Other files decide whether these are used.
-                Some("not_compiled" | "conditional_code") => {}
+                Some(code) if LEFT_OUT.contains(&code) => {}
                 Some(_) if same => return None,
                 Some(code) => {
                     let detail = format!("the snapshot has no complete analysis of {}", d.file);
                     return Some((Kind::Unconfirmed, Some(code.to_owned()), Some(detail)));
                 }
-                None if same && unstable => return None,
                 None => {}
+            }
+            if let Some((code, detail)) = self.explained(&language).filter(|_| same) {
+                let detail = format!("its file did not change, but {detail}");
+                return Some((Kind::Unconfirmed, Some(code.into()), Some(detail)));
+            }
+            if same && self.unstable.contains_key(&language) {
+                return None;
             }
         }
         added
     }
 
-    /// Objects that use others than before, although both ends exist in both graphs.
-    fn rewired(&self) -> BTreeSet<&'a str> {
-        fn known<'s>(side: &Side<'s>) -> HashMap<&'s str, bool> {
-            // An object is only comparable when all its files are completely analyzed.
-            let mut all = HashMap::new();
-            for d in &side.version.definitions {
-                let file = side.files.get(&d.source, &d.file);
-                let complete = file.is_some_and(|f| f.problem.is_none());
-                *all.entry(&*d.object).or_insert(true) &= complete;
-            }
-            all
-        }
-        let (before, after) = (known(&self.old), known(&self.new));
+    /// Objects that use others than before, although both ends exist in both graphs. With the
+    /// same text, a gap elsewhere in the file does not matter: what was found is certain.
+    fn rewired(&self) -> BTreeMap<&'a str, Finding> {
+        let defined = |side: &Side<'a>, id: &str| -> Option<&'a str> {
+            side.definitions.get_key_value(id).map(|(id, _)| *id)
+        };
         type Relation<'r> = (&'r str, &'r str, &'r str);
         let now = |id: &'a str| -> &str { self.renamed[0].get(id).map_or(id, String::as_str) };
         let mut old: HashMap<Relation, &'a str> = HashMap::new();
@@ -768,25 +820,29 @@ impl<'a> Comparison<'a> {
             .collect();
         let back = |id: &str| -> Option<&'a str> {
             let id = self.renamed[1].get(id).map_or(id, String::as_str);
-            before.get_key_value(id).map(|(id, _)| *id)
+            defined(&self.old, id)
         };
-        let mut found = BTreeSet::new();
+        let mut found = BTreeMap::new();
         let gone = old.keys().filter(|r| !new.contains(*r));
         let come = new.iter().filter(|r| !old.contains_key(*r));
         for (from, _, to) in gone.chain(come).copied() {
-            let (Some(old_from), Some(old_to)) = (back(from), back(to)) else {
+            let (Some(old_from), Some(_)) = (back(from), back(to)) else {
                 continue;
             };
-            let complete = before[old_from] && before[old_to];
-            if !complete || after.get(from) != Some(&true) || after.get(to) != Some(&true) {
+            if defined(&self.new, from).is_none() || defined(&self.new, to).is_none() {
                 continue;
             }
-            let mut definitions = self.old.of(old_from).iter();
-            let unstable =
-                |d: &&DefinedAt| self.unstable.contains_key(&self.language(d, &self.old));
-            if !definitions.any(unstable) {
-                found.insert(old_from);
-            }
+            let languages = self.old.of(old_from).iter();
+            let languages: BTreeSet<_> = languages.map(|d| self.language(d, &self.old)).collect();
+            let finding = match languages.iter().find_map(|l| self.explained(l)) {
+                Some((code, detail)) => {
+                    let detail = format!("it uses other objects than before, but {detail}");
+                    (Kind::Unconfirmed, Some(code.to_owned()), Some(detail))
+                }
+                None if languages.iter().any(|l| self.unstable.contains_key(l)) => continue,
+                None => (Kind::Modified, Some("relations".to_owned()), None),
+            };
+            found.insert(old_from, finding);
         }
         found
     }

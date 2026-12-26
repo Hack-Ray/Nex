@@ -38,8 +38,10 @@ struct Sql {
     log: Log,
 }
 
-/// `fn <name>` starts a function, `call [package/]<name>` and `sql <name>` are in it. A
-/// `.project` file has the name of the package of its source. `.bin` files are not text.
+/// `fn <name>` starts a function, `call [package/]<name>` and `sql <name>` are in it.
+/// `let <name> <value>` is a constant for all files of the source, used as `sql $<name>`.
+/// What is between `off` and `on` is not analyzed. A `.project` file has the name of the
+/// package of its source. `.bin` files are not text.
 struct Code {
     identity: Option<String>,
     log: Log,
@@ -202,11 +204,31 @@ fn code(unit: &Unit, all: &[Unit]) -> Analysis {
         result.findings.push(error);
         return result;
     }
-    let (contents, outside) = hashes(&unit.text, &["fn"]);
+    let mut off = false;
+    let mut mark = |line: &str| {
+        off = line.trim() == "off" || (off && line.trim() != "on");
+        if off {
+            format!("off {line}")
+        } else {
+            line.to_owned()
+        }
+    };
+    let lines: Vec<_> = unit.text.lines().map(&mut mark).collect();
+    let (contents, outside) = hashes(&lines.join("\n"), &["fn"]);
     result.surroundings = Some(outside);
+    let constant = |name: &str| {
+        let files = all.iter().filter(|u| u.source == unit.source);
+        let mut lines = files.flat_map(|u| u.text.lines());
+        let value = lines.find_map(|l| l.trim().strip_prefix("let ")?.split_once(' '));
+        value.filter(|(n, _)| *n == name).map(|(_, value)| value)
+    };
     let mut from = None;
-    for (line, text) in (1..).zip(unit.text.lines().map(str::trim)) {
+    for (line, text) in (1..).zip(lines.iter().map(|line| line.trim())) {
         match text.split_once(' ') {
+            Some(("off", "off")) => {
+                let gap = finding("conditional_code", "synthetic".into(), line);
+                result.findings.push(gap);
+            }
             Some(("fn", name)) => {
                 from = Some(result.definitions.len());
                 result.definitions.push(Definition {
@@ -235,7 +257,10 @@ fn code(unit: &Unit, all: &[Unit]) -> Analysis {
             }
             Some(("sql", name)) => result.fragments.push(Fragment {
                 from,
-                text: format!("uses {name}"),
+                text: match name.strip_prefix('$') {
+                    Some(name) => format!("uses {}", constant(name).unwrap_or("Unknown")),
+                    None => format!("uses {name}"),
+                },
                 database_kind: Some("demo".into()),
                 parameters: String::new(),
                 lines: vec![line],

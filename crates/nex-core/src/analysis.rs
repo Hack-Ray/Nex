@@ -23,6 +23,10 @@ pub const INCOMPLETE: [&str; 4] = [
     "not_compiled",
 ];
 
+/// Those of [`INCOMPLETE`] after which only the code that was left out is not known. What was
+/// found, in this file and in all others, is as certain as without them.
+pub const LEFT_OUT: [&str; 2] = ["conditional_code", "not_compiled"];
+
 /// Longest detail of a finding, in characters. The core cuts longer ones.
 pub const MAX_DETAIL: usize = 300;
 

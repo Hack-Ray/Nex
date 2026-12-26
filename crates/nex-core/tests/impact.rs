@@ -43,6 +43,7 @@ fn deleted_new_and_changed_procedures_use_the_right_graph() {
     let report = compare(&sandbox);
     assert_eq!(changes(&report), NOTHING);
     assert_eq!(notes(&report), NOTHING);
+    assert!(report.complete);
 
     // Close is gone, but its caller still runs it. New has a caller only now. Save lost one
     // caller, got another one and kept the third.
@@ -361,4 +362,123 @@ fn a_deleted_file_with_an_error_elsewhere_in_code_stays_uncertain() {
         ]
     );
     assert!(report.changes.iter().all(|c| c.change == Kind::Unconfirmed));
+}
+
+/// Code that is turned off says nothing about the rest of its file, or about other files.
+#[test]
+fn code_that_is_turned_off_does_not_hide_changes_elsewhere() {
+    let expected = "Modified/relations server::Save: 1 Both local::Submit";
+    let code = "fn Save\nsql $Name\nend\nfn Close\nsql Close\nend\n";
+    for off in ["", "off\nfn Debug\nend\non\n"] {
+        let sandbox = Sandbox::shop("off");
+        sandbox.write("server/orders.code", format!("{off}{code}"));
+        sandbox.write("server/names.code", "let Name Save\n");
+        sandbox.write("server/log.code", format!("{off}fn Log\nend\n"));
+        sandbox.write("db2/save.sql", "proc Save\nend\nproc Close\n");
+        sandbox.add("db2", "db2");
+        sandbox.scan();
+        assert!(compare(&sandbox).complete);
+
+        sandbox.write("server/names.code", "let Name Close\n");
+        let report = compare(&sandbox);
+        assert_eq!(changes(&report), [expected], "{off}");
+        assert_eq!(notes(&report), ["server names.code untraced"]);
+        assert!(!report.complete);
+
+        // Another file with such code changes at the same time.
+        let log = format!("{off}fn Log\ncall Save\nend\n");
+        sandbox.write("server/log.code", log);
+        let report = compare(&sandbox);
+        let expected = [
+            "Modified/content server::Log: ",
+            "Modified/relations server::Save: 1 Both local::Submit, 1 New server::Log",
+        ];
+        assert_eq!(changes(&report), expected, "{off}");
+
+        sandbox.write("server/names.code", "let Name Save\n");
+        sandbox.open().bind("server", "db2").unwrap();
+        let expected = [
+            "Modified/relations server::Close: 1 Both local::Cancel",
+            "Modified/content server::Log: ",
+            "Modified/relations server::Save: 1 Both local::Submit, 1 New server::Log",
+        ];
+        assert_eq!(changes(&compare(&sandbox)), expected, "{off}");
+        sandbox.open().bind("server", "db").unwrap();
+
+        // The same functions in another package.
+        sandbox.write("server/shop.project", "Store");
+        let shown = changes(&compare(&sandbox));
+        let has = |start: &str| shown.iter().any(|line| line.starts_with(start));
+        assert!(has("Deleted/identity server::Close: 1 Old local::Cancel"));
+        assert!(has("Added server::Close: "), "{shown:?}");
+    }
+}
+
+#[test]
+fn a_function_that_is_turned_off_is_not_certainly_deleted() {
+    let sandbox = Sandbox::shop("turned-off");
+    sandbox.scan();
+    let save = "fn Save\nsql Save\nend\n";
+    let close = "fn Close\nsql Close\nend\n";
+    let same = format!("{save}off\n{close}on\n");
+    sandbox.write("server/orders.code", &same);
+    let report = compare(&sandbox);
+    let gone = "Unconfirmed/{} server::Close: 1 Old local::Cancel";
+    let of = |report: &ImpactReport, reason: &str| {
+        let line = gone.replace("{}", reason);
+        assert!(changes(report).contains(&line), "{:?}", changes(report));
+        let deleted = report.changes.iter().any(|c| c.change == Kind::Deleted);
+        assert!(!deleted && !report.complete);
+    };
+    of(&report, "conditional_code");
+    assert_eq!(notes(&report)[0], "server orders.code conditional_code");
+    // Or into another file.
+    sandbox.write("server/orders.code", save);
+    sandbox.write("server/more.code", format!("off\n{close}on\n"));
+    of(&compare(&sandbox), "incomplete");
+
+    // It is back, and this is certain.
+    sandbox.delete("server/more.code");
+    sandbox.write("server/orders.code", &same);
+    sandbox.scan();
+    sandbox.write("server/orders.code", format!("{save}{close}"));
+    assert!(
+        changes(&compare(&sandbox)).contains(&"Added server::Close: 1 New local::Cancel".into())
+    );
+}
+
+/// Then anything can be the reason for what differs. It must not go unnoticed either way.
+#[test]
+fn differences_that_a_broken_file_can_explain_are_unconfirmed() {
+    let sandbox = Sandbox::shop("explained");
+    let code = "fn Save\nsql $Name\nend\nfn Close\nsql Close\nend\n";
+    sandbox.write("server/orders.code", code);
+    sandbox.write("server/names.code", "let Name Save\n");
+    sandbox.scan();
+    sandbox.write("app/log.code", "???");
+    sandbox.write("server/names.code", "let Name Close\n");
+    let report = compare(&sandbox);
+    let save = "Unconfirmed/incomplete server::Save: 1 Both local::Submit";
+    assert_eq!(changes(&report), [save]);
+    let broken = "local log.code parse_error";
+    assert_eq!(notes(&report), [broken, "server names.code untraced"]);
+
+    sandbox.write("server/names.code", "let Name Save\n");
+    sandbox.write("server/shop.project", "Store");
+    let report = compare(&sandbox);
+    let expected = [
+        "Unconfirmed/incomplete server::Close: 1 Old local::Cancel",
+        "Unconfirmed/incomplete server::Close: ",
+        "Unconfirmed/incomplete server::Save: 1 Old local::Submit",
+        "Unconfirmed/incomplete server::Save: ",
+    ];
+    let mut shown = changes(&report);
+    shown.sort_by_key(|line| (line.contains("Save"), !line.contains("Old")));
+    assert_eq!(shown, expected);
+    // Alone it changes nothing, but nobody can be sure of that.
+    sandbox.write("server/shop.project", "Shop");
+    let report = compare(&sandbox);
+    assert_eq!(changes(&report), NOTHING);
+    assert_eq!(notes(&report), [broken]);
+    assert!(!report.complete);
 }

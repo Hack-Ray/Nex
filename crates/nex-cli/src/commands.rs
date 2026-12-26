@@ -452,7 +452,10 @@ fn impact_text(report: &ImpactReport) -> String {
     let changes = report.changes.iter().map(change_text);
     lines.extend(shorten(changes, SHOWN_CHANGES, ""));
     if report.changes.is_empty() {
-        lines.push("No object changed".into());
+        lines.push(match report.complete {
+            true => "No object changed".into(),
+            false => "No changed object was found, but not everything could be compared".into(),
+        });
         // Most likely the changes were already scanned.
         if let ([.., earlier], false) = (report.other_bases.as_slice(), any) {
             lines.push(format!(

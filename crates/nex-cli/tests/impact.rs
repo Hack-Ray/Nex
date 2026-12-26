@@ -598,3 +598,115 @@ fn repeated_scans_find_the_same_as_full_scans() {
         assert_eq!(check(name), (expected, count.min(10)), "{name}");
     }
 }
+
+/// `#if` leaves some code out, but what is known about the rest is certain.
+#[test]
+#[ignore = "needs the .NET workers"]
+fn code_behind_if_directives_does_not_hide_changes() {
+    let sandbox = Sandbox::new(true);
+    let debug = "#if DEBUG\n    void Trace() { Save(0); }\n#endif\n";
+    let service = |debug: &str| {
+        format!(
+            "using System.Data;
+using System.Data.SqlClient;
+namespace Shop;
+public class OrderService
+{{
+{debug}    public void Save(int id)
+    {{
+        using var command = new SqlCommand(Names.Save, new SqlConnection(\"\"));
+        command.CommandType = CommandType.StoredProcedure;
+        command.ExecuteNonQuery();
+    }}
+    public void Close(int id) {{ }}
+}}
+"
+        )
+    };
+    let names =
+        "namespace Shop;\nstatic class Names { public const string Save = \"dbo.SaveOrder\"; }\n";
+    let log = |body: &str| {
+        format!("namespace Shop;\nclass Log\n{{\n{debug}    void Write() {{ {body} }}\n}}\n")
+    };
+    sandbox.write("Server/OrderService.cs", service(debug));
+    sandbox.write("Server/Names.cs", names);
+    sandbox.write("Server/Log.cs", log(""));
+    let copy = "CREATE PROCEDURE dbo.SaveOrder AS SELECT 1";
+    sandbox.write("Other/save.sql", copy);
+    sandbox.ok(&["add", "../Other", "--as", "other", "--allow-external"]);
+    sandbox.ok(&["scan"]);
+    let save = "server::Shop.OrderService.Save(System.Int32)";
+    let modified = format!("modified (relations)  {save}  OrderService.cs:9");
+    let submit = format!(
+        "  1  both  local::Web.Checkout.Submit(System.Int32)  CALLS {save}  Web/Checkout.cs:4"
+    );
+    let has = |lines: &[String], expected: &[&str]| {
+        for line in expected {
+            assert!(lines.iter().any(|l| l == line), "{line}\n{lines:#?}");
+        }
+    };
+
+    // Another constant, alone and together with a change in a file that has `#if` too.
+    sandbox.edit("Server/Names.cs", "SaveOrder", "CloseOrder");
+    let untraced = sandbox.impact(&[]);
+    assert_eq!(untraced[..2], [modified.clone(), submit.clone()]);
+    assert!(untraced[3].starts_with("  server  Names.cs  untraced"));
+    assert_eq!(untraced.len(), 4);
+    sandbox.write("Server/Log.cs", log("int i = 0;"));
+    let shown = sandbox.impact(&[]);
+    has(&shown, &[&modified, &submit]);
+    assert!(shown.iter().any(|l| l.contains("Log.cs  conditional_code")));
+
+    // Another binding.
+    sandbox.write("Server/Names.cs", names);
+    sandbox.ok(&["bind", "server", "other"]);
+    has(&sandbox.impact(&[]), &[&modified, &submit]);
+    sandbox.ok(&["bind", "server", "db"]);
+
+    // Another assembly.
+    sandbox.edit("Server/Server.csproj", "Shop.Server", "Shop.Other");
+    let report = sandbox.json(&["impact"]);
+    let changes = report["changes"].as_array().unwrap();
+    let of = |change: &str| {
+        let one = |c: &&Value| c["name"] == save && c["change"] == change;
+        changes.iter().filter(one).count()
+    };
+    assert_eq!((of("deleted"), of("added")), (1, 1), "{report}");
+    sandbox.write("Server/Server.csproj", SERVER);
+    sandbox.write("Server/Log.cs", log(""));
+    let report = sandbox.json(&["impact"]);
+    assert_eq!(report["changes"], serde_json::json!([]));
+    assert_eq!(report["complete"], true);
+
+    // Turned off is not deleted.
+    let off = service(debug)
+        .replace("    public void Close(int id) { }\n", "")
+        .replace("#endif", "    public void Close(int id) { }\n#endif");
+    sandbox.write("Server/OrderService.cs", off);
+    let shown = sandbox.impact(&[]);
+    let close = "unconfirmed (conditional code)  server::Shop.OrderService.Close(System.Int32)";
+    assert!(shown.iter().any(|l| l.starts_with(close)), "{shown:#?}");
+    assert!(
+        !shown.iter().any(|l| l.starts_with("deleted")),
+        "{shown:#?}"
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET workers"]
+fn scripts_with_errors_never_look_unchanged() {
+    let sandbox = Sandbox::new(true);
+    let script =
+        "CREATE TABLE dbo.Extra (Id int)\nGO\nUSE $(Arch)\nGO\nCREATE TABLE dbo.Lost (Id int)\n";
+    for script in [script, "CREATE TABLE dbo.Lost (Id int)\nGO\nSELECT 'open"] {
+        sandbox.write("Database/extra.sql", script);
+        sandbox.ok(&["scan"]);
+        assert_eq!(sandbox.json(&["impact"])["complete"], true);
+        sandbox.edit("Database/extra.sql", "Lost (Id int)", "Lost (Id bigint)");
+        let text = sandbox.ok(&["impact"]);
+        assert!(!text.contains("No object changed"), "{text}");
+        assert!(text.contains("db  extra.sql  parse_error"), "{text}");
+        assert!(!text.contains("deleted"), "{text}");
+        assert_eq!(sandbox.json(&["impact"])["complete"], false);
+    }
+}
