@@ -1,3 +1,7 @@
+mod graph;
+
+pub use graph::{Edge, Gap, Graph};
+
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;

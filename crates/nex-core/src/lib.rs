@@ -1,3 +1,8 @@
+mod graph;
+
+pub use graph::{Query, Step};
+pub use nex_store::{Edge, Gap, Graph};
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
