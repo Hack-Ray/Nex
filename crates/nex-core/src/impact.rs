@@ -1,0 +1,920 @@
+//! What a change can affect: compare a snapshot with the sources as they are now.
+//!
+//! The sources are analyzed like in a scan, but nothing is stored, so the snapshot stays the
+//! base. Callers of a deleted object come from the graph of the snapshot, those of a new one
+//! from the graph of now, and those of a changed one from both.
+//!
+//! An object is changed when
+//! - its own text differs, apart from comments and white space (`content`),
+//! - the text outside of all objects of its file differs, for example a constant or a
+//!   `using`. Nobody knows which objects that concerns, so it counts for all (`surroundings`),
+//! - it has the same text but uses other objects, for example after a new binding
+//!   (`relations`).
+//!
+//! An object that is not found is only deleted when nothing speaks against it. When its
+//! source or file cannot be read or analyzed, it is unconfirmed instead.
+
+use crate::analysis::Registry;
+use crate::compare::{self, FileChange, FileState, Files, Paths};
+use crate::config::Config;
+use crate::error::{Error, Result};
+use crate::scan::{collect, describe, Listed, UNAVAILABLE};
+use crate::status::{unreadable, ScannedRevision, SnapshotEntry, CLOSED, EMPTY};
+use crate::workspace::Workspace;
+use crate::{Edge, Graph, Object, Query};
+use nex_store::{Analyses, DefinedAt, Version};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+#[derive(Debug, Serialize)]
+pub struct ImpactReport {
+    pub base: SnapshotEntry,
+    /// Other snapshots to start from, oldest first.
+    pub other_bases: Vec<SnapshotEntry>,
+    pub sources: Vec<SourceImpact>,
+    pub changes: Vec<Change>,
+    /// What could not be compared. Objects in it are not listed as deleted.
+    pub unconfirmed: Vec<Unconfirmed>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SourceImpact {
+    pub alias: String,
+    pub compared: bool,
+    pub base: Option<ScannedRevision>,
+    pub now: Option<ScannedRevision>,
+    pub files: Vec<FileChange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Deleted,
+    Modified,
+    Added,
+    /// It is not found, or cannot be compared, but may still be the same.
+    Unconfirmed,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Change {
+    /// Object ID, the one of now if the object exists.
+    pub object: String,
+    /// `alias::name`, which queries accept.
+    pub name: String,
+    pub kind: String,
+    pub change: Kind,
+    /// Stable code: `content`, `surroundings` or `relations` for a modified object, else why
+    /// it is not confirmed.
+    pub reason: Option<String>,
+    /// For people.
+    pub detail: Option<String>,
+    /// Where the object was and is defined.
+    pub old: Vec<Place>,
+    pub new: Vec<Place>,
+    /// Everything that uses the object, directly or through others.
+    pub dependents: Vec<Dependent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Place {
+    pub file: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Old,
+    New,
+    Both,
+}
+
+/// One relation on the way to the changed object.
+#[derive(Debug, Serialize)]
+pub struct Dependent {
+    /// Object ID.
+    pub object: String,
+    pub name: String,
+    pub relation: String,
+    /// Object ID and name of what it uses.
+    pub uses: String,
+    pub uses_name: String,
+    /// The graph that has the relation.
+    pub graph: Origin,
+    pub old: Option<Evidence>,
+    pub new: Option<Evidence>,
+}
+
+impl Dependent {
+    pub fn distance(&self) -> usize {
+        let sides = [&self.old, &self.new];
+        let distances = sides.into_iter().flatten().map(|e| e.distance);
+        distances.min().unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Evidence {
+    pub distance: usize,
+    pub places: Vec<Place>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Unconfirmed {
+    /// Alias. `None` when it concerns a language in all sources.
+    pub source: Option<String>,
+    pub file: Option<String>,
+    pub code: String,
+    pub detail: String,
+}
+
+/// Compare with the last snapshot or the one that `base` names. `depth` limits the distance
+/// of dependents.
+pub fn impact(
+    workspace: &Workspace,
+    registry: &Registry,
+    base: Option<i64>,
+    depth: usize,
+) -> Result<ImpactReport> {
+    let config = workspace.config()?;
+    let history = nex_store::history(workspace.root()).map_err(unreadable)?;
+    let kept: Vec<_> = history.iter().map(SnapshotEntry::from).collect();
+    let Some(snapshot) = nex_store::snapshot(workspace.root(), base).map_err(unreadable)? else {
+        let ids: Vec<_> = kept.iter().map(|s| s.id.to_string()).collect();
+        return Err(match (base, ids.as_slice()) {
+            (Some(base), [_, ..]) => Error::new(
+                "unknown_snapshot",
+                format!("snapshot {base} is not kept; use one of {}", ids.join(", ")),
+            ),
+            _ => Error::new(
+                "not_scanned",
+                "there is no snapshot yet; run `nex scan` first",
+            ),
+        });
+    };
+    let Some(version) = &snapshot.version else {
+        return Err(Error::new(
+            "old_snapshot",
+            format!(
+                "snapshot {} is from an older nex and does not tell what it was made from; run `nex scan` and compare later changes with the new one",
+                snapshot.info.id
+            ),
+        ));
+    };
+
+    // Problems other than a missing folder make the settings themselves unclear.
+    if let Some(issue) = workspace
+        .doctor()?
+        .issues
+        .into_iter()
+        .find(|issue| issue.code != "missing_path")
+    {
+        let (source, message, fix) = (issue.source, issue.message, issue.fix);
+        let message = format!("{source}: {message}; nothing was compared\n  fix: {fix}");
+        return Err(Error::new(issue.code, message));
+    }
+    let mut unconfirmed = BTreeSet::new();
+    let reached = workspace.reach(&config);
+    let roots = reached.iter().filter_map(|(_, path)| path.as_ref().ok());
+    let roots: Vec<_> = roots.cloned().collect();
+    let mut listed = Vec::new();
+    for (id, path) in reached {
+        let found = path.ok().map(|root| Listed::new(id.clone(), root, &roots));
+        let (code, detail) = match found.and_then(std::result::Result::ok) {
+            Some(source) if !compare::emptied(version, &source) => {
+                listed.push(source);
+                continue;
+            }
+            Some(_) => ("empty_source", EMPTY),
+            None => ("offline", CLOSED),
+        };
+        unconfirmed.insert(Unconfirmed {
+            source: Some(config.name(&id).to_owned()),
+            file: None,
+            code: code.into(),
+            detail: format!("{detail}; its objects are not compared"),
+        });
+    }
+    let paths = compare::paths(&listed);
+    let saved = Analyses::open(workspace.root());
+    let now = collect(&config, registry, listed, &saved)?;
+
+    let comparison = Comparison::new(
+        Side::new(&snapshot.graph, version),
+        Side::new(&now.graph, &now.version),
+        registry,
+        &config,
+        &paths,
+    );
+    comparison.notes(&mut unconfirmed);
+    let changes = comparison.changes(depth);
+    let sources = comparison.sources();
+    Ok(ImpactReport {
+        base: (&snapshot.info).into(),
+        other_bases: kept
+            .into_iter()
+            .filter(|s| s.id != snapshot.info.id)
+            .collect(),
+        sources,
+        changes,
+        unconfirmed: unconfirmed.into_iter().collect(),
+    })
+}
+
+/// One of the two graphs.
+struct Side<'a> {
+    version: &'a Version,
+    objects: BTreeMap<String, &'a Object>,
+    definitions: HashMap<&'a str, Vec<&'a DefinedAt>>,
+    files: Files<'a>,
+    query: Query<'a>,
+    graph: &'a Graph,
+}
+
+impl<'a> Side<'a> {
+    fn new(graph: &'a Graph, version: &'a Version) -> Self {
+        let mut definitions: HashMap<_, Vec<_>> = HashMap::new();
+        for d in &version.definitions {
+            definitions.entry(&*d.object).or_default().push(d);
+        }
+        Self {
+            version,
+            objects: graph.objects.iter().map(|o| (o.id(), o)).collect(),
+            definitions,
+            files: Files::new(&version.files),
+            query: Query::new(graph),
+            graph,
+        }
+    }
+
+    fn of(&self, id: &str) -> &[&'a DefinedAt] {
+        self.definitions.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    fn places(&self, id: &str) -> Vec<Place> {
+        let place = |d: &&DefinedAt| Place {
+            file: d.file.clone(),
+            line: d.line,
+        };
+        let mut places: Vec<_> = self.of(id).iter().map(place).collect();
+        places.sort();
+        places
+    }
+
+    /// The hash of a definition, or of its file. `None` when that file could not be read.
+    fn content(&self, d: &DefinedAt) -> Option<String> {
+        let file = || self.files.get(&d.source, &d.file)?.hash.as_ref();
+        d.content.as_ref().or_else(file).cloned()
+    }
+
+    /// Of the files that define the object. What only alters it does not count.
+    fn surroundings(&self, id: &str) -> Vec<Option<&'a String>> {
+        let files = self.of(id).iter().filter(|d| !d.partial);
+        let files = files.filter_map(|d| self.files.get(&d.source, &d.file));
+        let mut all: Vec<_> = files
+            .map(|f| f.surroundings.as_ref().or(f.hash.as_ref()))
+            .collect();
+        all.sort();
+        all
+    }
+}
+
+struct Comparison<'a> {
+    old: Side<'a>,
+    new: Side<'a>,
+    config: &'a Config,
+    paths: &'a Paths,
+    /// Languages whose results can differ although nothing in the files did, and why.
+    unstable: BTreeMap<String, &'static str>,
+    /// Files, by source and language, that are new or changed and not completely analyzed.
+    /// Whatever is missing may be there.
+    suspects: BTreeMap<(String, String), &'a str>,
+    /// Objects that are the same although their ID differs: from old to new, and back.
+    renamed: [HashMap<String, String>; 2],
+}
+
+type Finding = (Kind, Option<String>, Option<String>);
+
+impl<'a> Comparison<'a> {
+    fn new(
+        old: Side<'a>,
+        new: Side<'a>,
+        registry: &Registry,
+        config: &'a Config,
+        paths: &'a Paths,
+    ) -> Self {
+        let mut suspects = BTreeMap::new();
+        for file in &new.version.files {
+            let before = old.files.get(&file.source, &file.file);
+            // Without its analyzer an unchanged file still has what it had.
+            let same = |b: &nex_store::FileVersion| {
+                let unavailable = file.problem.as_deref() == Some("no_analyzer");
+                b.hash == file.hash && (b.problem == file.problem || unavailable)
+            };
+            if file.problem.is_some() && !before.is_some_and(same) {
+                let key = (file.source.clone(), file.language.clone());
+                suspects.entry(key).or_insert(&*file.file);
+            }
+        }
+        let mut unstable = BTreeMap::new();
+        for entry in &registry.entries {
+            let language = &entry.language;
+            let identity = |side: &Side| side.version.analyzers.get(language).cloned();
+            let shared = |a: &dyn crate::analysis::SourceAnalyzer| a.needs_all_files();
+            let reason = if entry.analyzer.is_err() {
+                Some("no_analyzer")
+            } else if identity(&old).is_none_or(|old| old == UNAVAILABLE) {
+                Some("not_analyzed_before")
+            } else if identity(&old) != identity(&new) {
+                Some("analyzer_changed")
+            } else if entry.analyzer.as_deref().is_ok_and(shared) {
+                Self::disturbed(&old, &new, language, &suspects)
+            } else {
+                None
+            };
+            unstable.extend(reason.map(|reason| (language.clone(), reason)));
+        }
+        let renamed = renamed(&old, &new);
+        Self {
+            old,
+            new,
+            config,
+            paths,
+            unstable,
+            suspects,
+            renamed,
+        }
+    }
+
+    /// Files that explain each other also change the results for files that did not change.
+    fn disturbed(
+        old: &Side,
+        new: &Side,
+        language: &str,
+        suspects: &BTreeMap<(String, String), &str>,
+    ) -> Option<&'static str> {
+        let sources = |side: &Side| -> BTreeSet<String> {
+            let files = side.version.files.iter();
+            let files = files.filter(|f| f.language == language);
+            files.map(|f| f.source.clone()).collect()
+        };
+        let known = |side: &Side, id: &String| side.version.sources.iter().any(|s| s.id == *id);
+        // An online source whose last file was deleted did not go away.
+        if sources(old).iter().any(|id| !known(new, id)) {
+            return Some("missing_source");
+        }
+        if sources(new).iter().any(|id| !known(old, id)) {
+            return Some("new_source");
+        }
+        let closed = |f: &nex_store::FileVersion| {
+            let before = old.files.get(&f.source, &f.file);
+            f.hash.is_none() && f.language == language && before.is_some_and(|b| b.hash.is_some())
+        };
+        let any = suspects.keys().any(|(_, l)| l == language || l.is_empty())
+            || new.version.files.iter().any(closed);
+        any.then_some("incomplete")
+    }
+
+    fn sources(&self) -> Vec<SourceImpact> {
+        let ids = std::iter::once(crate::config::LOCAL)
+            .chain(self.config.sources.iter().map(|s| s.id.as_str()));
+        let revision = |side: &Side, id: &str| {
+            let source = side.version.sources.iter().find(|s| s.id == id);
+            source.map(ScannedRevision::from)
+        };
+        ids.map(|id| {
+            let (base, now) = (revision(&self.old, id), revision(&self.new, id));
+            let compared = base.is_some() && now.is_some();
+            SourceImpact {
+                alias: self.config.name(id).to_owned(),
+                compared,
+                files: match compared {
+                    true => self.files(id),
+                    false => Vec::new(),
+                },
+                base,
+                now,
+            }
+        })
+        .collect()
+    }
+
+    fn files(&self, source: &str) -> Vec<FileChange> {
+        compare::changes(
+            source,
+            self.old.version,
+            &self.new.version.files,
+            self.paths,
+        )
+    }
+
+    /// Everything that is not about a single object.
+    fn notes(&self, notes: &mut BTreeSet<Unconfirmed>) {
+        let mut put = |source: Option<&str>, file: Option<&str>, code: &str, detail: String| {
+            notes.insert(Unconfirmed {
+                source: source.map(str::to_owned),
+                file: file.map(str::to_owned),
+                code: code.to_owned(),
+                detail,
+            });
+        };
+        let (old, new) = (&self.old.version.sources, &self.new.version.sources);
+        for before in old {
+            let alias = self.alias(&before.id);
+            if self.config.id_of(&before.id).is_none() {
+                let detail =
+                    "the source is no longer in the settings; its objects are not compared";
+                put(Some(&alias), None, "removed_source", detail.into());
+            } else if let Some(now) = new.iter().find(|s| s.id == before.id) {
+                if now.database != before.database {
+                    let name = |id: &Option<String>| match id {
+                        Some(id) => self.alias(id),
+                        None => "no database".into(),
+                    };
+                    let (from, to) = (name(&before.database), name(&now.database));
+                    let detail = format!("bound to {to} now, and to {from} in the snapshot");
+                    put(Some(&alias), None, "binding_changed", detail);
+                }
+            }
+        }
+        for source in new.iter().filter(|s| old.iter().all(|o| o.id != s.id)) {
+            let detail = "the snapshot does not have this source; its objects are not compared";
+            put(Some(&source.alias), None, "new_source", detail.into());
+        }
+        for (language, reason) in &self.unstable {
+            let detail = match *reason {
+                "no_analyzer" => "its analyzer cannot run here; only changed files are compared",
+                "not_analyzed_before" => "the snapshot was made without its analyzer",
+                "analyzer_changed" => "another version of its analyzer made the snapshot",
+                // The source or file itself is listed.
+                _ => continue,
+            };
+            // Only of interest when there are such files.
+            let mut files = self.new.version.files.iter().chain(&self.old.version.files);
+            if files.any(|f| f.language == *language) {
+                let detail = format!("{language}: {detail}");
+                put(None, None, reason, detail);
+            }
+        }
+        for source in new {
+            for file in self.files(&source.id) {
+                let known = self.new.files.get(&source.id, &file.file);
+                let problem = known.and_then(|f| f.problem.as_deref());
+                let detail = match problem {
+                    Some("no_analyzer") => continue,
+                    Some(_) => "the file is not completely analyzed; objects may be missing",
+                    None if file.change == FileState::Unreadable => "the file cannot be read",
+                    None => continue,
+                };
+                let code = problem.unwrap_or("unreadable");
+                put(Some(&source.alias), Some(&file.file), code, detail.into());
+            }
+        }
+        for (source, file) in self.untraced() {
+            let detail = "the file changed outside of all objects that nex knows, for example in a constant, a type or a script; who else uses that is not known";
+            put(
+                Some(&self.alias(source)),
+                Some(file),
+                "untraced",
+                detail.into(),
+            );
+        }
+    }
+
+    /// Changed files with a difference that belongs to no object.
+    fn untraced(&self) -> BTreeSet<(&'a str, &'a str)> {
+        let mut found = BTreeSet::new();
+        let empty = self.empty_surroundings();
+        let mut check = |file: &'a nex_store::FileVersion,
+                         other: Option<&nex_store::FileVersion>| {
+            if other.is_some_and(|other| other.hash == file.hash) {
+                return;
+            }
+            let Some(own) = &file.surroundings else {
+                return;
+            };
+            let other = other.map(|f| f.surroundings.as_ref());
+            let same = match other {
+                Some(Some(other)) => other == own,
+                // Not known, or the whole file is new or gone.
+                Some(None) => true,
+                None => empty.contains(own),
+            };
+            if !same {
+                found.insert((&*file.source, &*file.file));
+            }
+        };
+        let both = |id: &str| {
+            let has = |side: &Side| side.version.sources.iter().any(|s| s.id == id);
+            has(&self.old) && has(&self.new)
+        };
+        for file in self.new.version.files.iter().filter(|f| both(&f.source)) {
+            // What is new was used by nobody.
+            if let Some(before) = self.old.files.get(&file.source, &file.file) {
+                check(file, Some(before));
+            }
+        }
+        for file in self.old.version.files.iter().filter(|f| both(&f.source)) {
+            let exists = self.paths.get(&file.source);
+            if !exists.is_some_and(|all| all.contains(&file.file)) && !self.is_moved(file) {
+                check(file, None);
+            }
+        }
+        found
+    }
+
+    /// Hashes of files without any code outside of their objects.
+    fn empty_surroundings(&self) -> HashSet<&'a String> {
+        let nothing = crate::fingerprint::of_bytes(b"");
+        let files = self.old.version.files.iter();
+        let all = files.filter_map(|f| f.surroundings.as_ref());
+        all.filter(|s| **s == nothing).collect()
+    }
+
+    /// The same content exists in a file that is new.
+    fn is_moved(&self, file: &nex_store::FileVersion) -> bool {
+        let files = self.new.version.files.iter();
+        let mut same = files.filter(|f| f.hash.is_some() && f.hash == file.hash);
+        same.any(|f| self.old.files.get(&f.source, &f.file).is_none())
+    }
+
+    fn changes(&self, depth: usize) -> Vec<Change> {
+        let mut found: BTreeMap<String, Change> = BTreeMap::new();
+        let mut add = |old: Option<&str>, new: Option<&str>, (change, reason, detail): Finding| {
+            let id = new.or(old).unwrap_or_default().to_owned();
+            // A missing object has a graph of its own. An object that exists has one in each.
+            let one = self.change(old, new, change, reason, detail, depth);
+            found.entry(id).or_insert(one);
+        };
+        for (id, object) in &self.old.objects {
+            if !self.is_compared(object) || self.old.of(id).iter().all(|d| d.partial) {
+                continue;
+            }
+            let now = self.renamed[0].get(id).unwrap_or(id);
+            if !self.new.objects.contains_key(now) || self.new.of(now).is_empty() {
+                if let Some(finding) = self.missing(id) {
+                    add(Some(id), None, finding);
+                }
+            } else if let Some(finding) = self.differs(id, now) {
+                add(Some(id), Some(now), finding);
+            }
+        }
+        for (id, object) in &self.new.objects {
+            let before = self.renamed[1].get(id).unwrap_or(id);
+            let is_new = self.old.of(before).is_empty() && !self.new.of(id).is_empty();
+            if self.is_compared(object) && is_new {
+                if let Some(finding) = self.additional(id) {
+                    add(None, Some(id), finding);
+                }
+            }
+        }
+        for id in self.rewired() {
+            let now = self.renamed[0].get(id).map_or(id, String::as_str);
+            let finding = (Kind::Modified, Some("relations".into()), None);
+            add(Some(id), Some(now), finding);
+        }
+        let mut found: Vec<_> = found.into_values().collect();
+        found.sort_by(|a, b| (a.change, &a.name, &a.object).cmp(&(b.change, &b.name, &b.object)));
+        found
+    }
+
+    /// Both graphs have the source, and the object is more than the file itself.
+    fn is_compared(&self, object: &Object) -> bool {
+        let has = |side: &Side| side.version.sources.iter().any(|s| s.id == object.source);
+        object.kind != "file" && has(&self.old) && has(&self.new)
+    }
+
+    fn language(&self, d: &DefinedAt, side: &Side) -> String {
+        let file = side.files.get(&d.source, &d.file);
+        file.map(|f| f.language.clone()).unwrap_or_default()
+    }
+
+    /// Why an object of the snapshot is not found now. `None` when nothing changed there.
+    fn missing(&self, id: &str) -> Option<Finding> {
+        let unsure = |code: &str, detail: String| {
+            Some((Kind::Unconfirmed, Some(code.to_owned()), Some(detail)))
+        };
+        let definitions = self.old.of(id).iter().filter(|d| !d.partial);
+        let mut all_same = true;
+        let mut present = false;
+        let mut languages = BTreeSet::new();
+        let mut sources = BTreeSet::new();
+        let mut problem = None;
+        for d in definitions {
+            languages.insert(self.language(d, &self.old));
+            sources.insert(&d.source);
+            let before = self.old.files.get(&d.source, &d.file);
+            match self.new.files.get(&d.source, &d.file) {
+                Some(now) => {
+                    present = true;
+                    let same =
+                        now.hash.is_some() && now.hash == before.and_then(|b| b.hash.clone());
+                    all_same &= same;
+                    if let Some(code) = &now.problem {
+                        // The same text is the same object, whether it is analyzed or not.
+                        if !(same && code == "no_analyzer") {
+                            problem = problem.or(Some((code.clone(), d.file.clone())));
+                        }
+                    }
+                }
+                None => {
+                    if let Some(around) = self.new.files.closed_around(&d.source, &d.file) {
+                        problem = problem.or(Some(("unreadable".into(), around.file.clone())));
+                    } else if self
+                        .paths
+                        .get(&d.source)
+                        .is_some_and(|all| all.contains(&d.file))
+                    {
+                        // An analyzer that cannot run may declare fewer types.
+                        present = true;
+                        continue;
+                    }
+                    all_same = false;
+                }
+            }
+        }
+        if let Some((code, file)) = problem {
+            return unsure(&code, format!("{file} is not completely analyzed now"));
+        }
+        let unstable = languages.iter().find_map(|l| self.unstable.get(l));
+        if all_same {
+            if unstable.is_some() {
+                return None;
+            }
+            let detail = "its file did not change, but its database, assembly or project did";
+            return Some((Kind::Deleted, Some("identity".into()), Some(detail.into())));
+        }
+        for source in sources {
+            for language in languages.iter().map(String::as_str).chain([""]) {
+                let key = (source.clone(), language.to_owned());
+                if let Some(file) = self.suspects.get(&key) {
+                    let detail = format!("it may be in {file}, which is not completely analyzed");
+                    return unsure("incomplete", detail);
+                }
+            }
+        }
+        match unstable {
+            Some(reason) if present => {
+                let detail = "its file changed, but other files that explain it cannot be compared";
+                unsure(reason, detail.into())
+            }
+            _ => Some((Kind::Deleted, None, None)),
+        }
+    }
+
+    fn differs(&self, id: &str, now: &str) -> Option<Finding> {
+        let contents = |side: &Side, id: &str| {
+            let all: Option<Vec<_>> = side.of(id).iter().map(|d| side.content(d)).collect();
+            all.map(|mut all| {
+                all.sort();
+                all
+            })
+        };
+        let modified = |reason: &str, detail: Option<&str>| {
+            let detail = detail.map(str::to_owned);
+            Some((Kind::Modified, Some(reason.to_owned()), detail))
+        };
+        let (before, after) = (contents(&self.old, id), contents(&self.new, now));
+        let (Some(before), Some(after)) = (before, after) else {
+            let detail = "its file cannot be read".to_owned();
+            return Some((Kind::Unconfirmed, Some("unreadable".into()), Some(detail)));
+        };
+        // Another version of an analyzer may hash in another way. Equal files are then equal.
+        let replaced = |d: &&DefinedAt| {
+            let language = self.language(d, &self.old);
+            let reason = self.unstable.get(&language).copied();
+            matches!(reason, Some("analyzer_changed"))
+        };
+        let files = |side: &Side<'a>, id: &str| {
+            let hash = |d: &&DefinedAt| side.files.get(&d.source, &d.file)?.hash.clone();
+            let mut all: Vec<_> = side.of(id).iter().map(hash).collect();
+            all.sort();
+            all
+        };
+        let equal_files = files(&self.old, id) == files(&self.new, now);
+        if self.old.of(id).iter().any(replaced) && equal_files {
+            return None;
+        }
+        if before != after {
+            return modified("content", None);
+        }
+        if self.old.surroundings(id) != self.new.surroundings(now) {
+            let detail = "its file changed outside of all objects, which may concern it";
+            return modified("surroundings", Some(detail));
+        }
+        None
+    }
+
+    fn additional(&self, id: &str) -> Option<Finding> {
+        let added = Some((Kind::Added, None, None));
+        for d in self.new.of(id).iter().filter(|d| !d.partial) {
+            let Some(before) = self.old.files.get(&d.source, &d.file) else {
+                if let Some(around) = self.old.files.closed_around(&d.source, &d.file) {
+                    let detail = format!("the snapshot could not read {}", around.file);
+                    return Some((Kind::Unconfirmed, Some("unreadable".into()), Some(detail)));
+                }
+                continue;
+            };
+            let now = self.new.files.get(&d.source, &d.file);
+            let same = before.hash.is_some() && before.hash == now.and_then(|n| n.hash.clone());
+            let unstable = self.unstable.contains_key(&self.language(d, &self.new));
+            match before.problem.as_deref() {
+                // Other files decide whether these are used.
+                Some("not_compiled" | "conditional_code") => {}
+                Some(_) if same => return None,
+                Some(code) => {
+                    let detail = format!("the snapshot has no complete analysis of {}", d.file);
+                    return Some((Kind::Unconfirmed, Some(code.to_owned()), Some(detail)));
+                }
+                None if same && unstable => return None,
+                None => {}
+            }
+        }
+        added
+    }
+
+    /// Objects that use others than before, although both ends exist in both graphs.
+    fn rewired(&self) -> BTreeSet<&'a str> {
+        fn known<'s>(side: &Side<'s>) -> HashMap<&'s str, bool> {
+            // An object is only comparable when all its files are completely analyzed.
+            let mut all = HashMap::new();
+            for d in &side.version.definitions {
+                let file = side.files.get(&d.source, &d.file);
+                let complete = file.is_some_and(|f| f.problem.is_none());
+                *all.entry(&*d.object).or_insert(true) &= complete;
+            }
+            all
+        }
+        let (before, after) = (known(&self.old), known(&self.new));
+        type Relation<'r> = (&'r str, &'r str, &'r str);
+        let now = |id: &'a str| -> &str { self.renamed[0].get(id).map_or(id, String::as_str) };
+        let mut old: HashMap<Relation, &'a str> = HashMap::new();
+        for e in &self.old.graph.edges {
+            old.insert((now(&e.from), &e.kind, now(&e.to)), &e.from);
+        }
+        let new: HashSet<Relation> = self
+            .new
+            .graph
+            .edges
+            .iter()
+            .map(|e| (&*e.from, &*e.kind, &*e.to))
+            .collect();
+        let back = |id: &str| -> Option<&'a str> {
+            let id = self.renamed[1].get(id).map_or(id, String::as_str);
+            before.get_key_value(id).map(|(id, _)| *id)
+        };
+        let mut found = BTreeSet::new();
+        let gone = old.keys().filter(|r| !new.contains(*r));
+        let come = new.iter().filter(|r| !old.contains_key(*r));
+        for (from, _, to) in gone.chain(come).copied() {
+            let (Some(old_from), Some(old_to)) = (back(from), back(to)) else {
+                continue;
+            };
+            let complete = before[old_from] && before[old_to];
+            if !complete || after.get(from) != Some(&true) || after.get(to) != Some(&true) {
+                continue;
+            }
+            let mut definitions = self.old.of(old_from).iter();
+            let unstable =
+                |d: &&DefinedAt| self.unstable.contains_key(&self.language(d, &self.old));
+            if !definitions.any(unstable) {
+                found.insert(old_from);
+            }
+        }
+        found
+    }
+
+    fn change(
+        &self,
+        old: Option<&str>,
+        new: Option<&str>,
+        change: Kind,
+        reason: Option<String>,
+        detail: Option<String>,
+        depth: usize,
+    ) -> Change {
+        let id = new.or(old).unwrap_or_default();
+        let side = if new.is_some() { &self.new } else { &self.old };
+        Change {
+            object: id.to_owned(),
+            name: self.name(id),
+            kind: side.objects[id].kind.clone(),
+            change,
+            reason,
+            detail,
+            old: old.map(|id| self.old.places(id)).unwrap_or_default(),
+            new: new.map(|id| self.new.places(id)).unwrap_or_default(),
+            dependents: self.dependents(old, new, depth),
+        }
+    }
+
+    fn dependents(&self, old: Option<&str>, new: Option<&str>, depth: usize) -> Vec<Dependent> {
+        let now = |id: &str| {
+            self.renamed[0]
+                .get(id)
+                .map_or(id, String::as_str)
+                .to_owned()
+        };
+        let mut found: BTreeMap<(String, String, String), [Option<Evidence>; 2]> = BTreeMap::new();
+        let mut add =
+            |index: usize, distance: usize, key: (String, String, String), edge: &Edge| {
+                let sides = found.entry(key).or_default();
+                let evidence = sides[index].get_or_insert_with(|| Evidence {
+                    distance,
+                    places: Vec::new(),
+                });
+                evidence.places.push(Place {
+                    file: edge.file.clone(),
+                    line: edge.line,
+                });
+            };
+        for step in old
+            .map(|id| self.old.query.refs(id, depth))
+            .unwrap_or_default()
+        {
+            let edge = step.edge;
+            let key = (now(&edge.from), edge.kind.clone(), now(&edge.to));
+            add(0, step.depth, key, edge);
+        }
+        for step in new
+            .map(|id| self.new.query.refs(id, depth))
+            .unwrap_or_default()
+        {
+            let edge = step.edge;
+            let key = (edge.from.clone(), edge.kind.clone(), edge.to.clone());
+            add(1, step.depth, key, edge);
+        }
+        let mut all: Vec<_> = found
+            .into_iter()
+            .map(|((from, relation, to), [old, new])| Dependent {
+                name: self.name(&from),
+                object: from,
+                relation,
+                uses_name: self.name(&to),
+                uses: to,
+                graph: match (&old, &new) {
+                    (Some(_), Some(_)) => Origin::Both,
+                    (Some(_), None) => Origin::Old,
+                    _ => Origin::New,
+                },
+                old,
+                new,
+            })
+            .collect();
+        all.sort_by(|a, b| {
+            let key = |d: &Dependent| (d.distance(), d.name.clone(), d.uses_name.clone());
+            key(a).cmp(&key(b))
+        });
+        all
+    }
+
+    /// The alias now, or the one in the snapshot for a source that was removed.
+    fn alias(&self, id: &str) -> String {
+        match self.config.id_of(id) {
+            Some(_) => self.config.name(id).to_owned(),
+            None => {
+                let mut sources = self.old.version.sources.iter();
+                let source = sources.find(|s| s.id == id);
+                source.map_or_else(|| id.to_owned(), |s| s.alias.clone())
+            }
+        }
+    }
+
+    fn name(&self, id: &str) -> String {
+        let old = || self.old.objects.get(id);
+        let Some(object) = self.new.objects.get(id).or_else(old) else {
+            return id.to_owned();
+        };
+        if object.database_kind.is_empty() || self.config.id_of(&object.source).is_none() {
+            return format!("{}::{}", self.alias(&object.source), object.name);
+        }
+        describe(self.config, object)
+    }
+}
+
+/// Objects of a source get the name of their database only when it has several. One more
+/// database therefore changes the IDs of all others, but not what they are.
+fn renamed(old: &Side, new: &Side) -> [HashMap<String, String>; 2] {
+    type Key<'k> = [&'k str; 5];
+    fn alone<'s>(one: &Side<'s>, other: &Side) -> BTreeMap<Key<'s>, Vec<String>> {
+        let mut found: BTreeMap<Key, Vec<String>> = BTreeMap::new();
+        for (id, o) in &one.objects {
+            if !o.database_kind.is_empty() && !other.objects.contains_key(id) {
+                let key = [&o.source, &o.database_kind, &o.kind, &o.schema, &o.name];
+                let same = found.entry(key.map(String::as_str)).or_default();
+                same.push(id.clone());
+            }
+        }
+        found
+    }
+    let after = alone(new, old);
+    let mut maps = [HashMap::new(), HashMap::new()];
+    for (key, before) in alone(old, new) {
+        if let ([before], Some([after])) = (&*before, after.get(&key).map(Vec::as_slice)) {
+            maps[0].insert(before.clone(), after.clone());
+            maps[1].insert(after.clone(), before.clone());
+        }
+    }
+    maps
+}

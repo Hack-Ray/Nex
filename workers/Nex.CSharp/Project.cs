@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
+using Nex.Worker;
 
 namespace Nex.CSharp;
 
@@ -45,6 +46,12 @@ internal sealed class Project(SourceFile file)
     /// <summary>Assemblies that may use what is internal.</summary>
     public List<string> Friends { get; } = [];
     public HashSet<SourceFile> Code { get; } = [];
+
+    /// <summary>The project file and all files that it imports, in any configuration.</summary>
+    public List<SourceFile> Inputs { get; } = [file];
+
+    /// <summary>Hash of all inputs. Null when they are not completely known.</summary>
+    public string? Content { get; set; }
 
     /// <summary>Whether a file that is not in <see cref="Code"/> is certainly not compiled.</summary>
     public bool KnowsItsCode { get; set; } = true;
@@ -101,11 +108,40 @@ internal sealed partial class ProjectReader
         {
             // Some names of configurations and platforms never belong together. A property
             // that is only missing there tells nothing.
+            project.Content = Hash(project.Inputs);
             project.Links.AddRange(links.Values.Select(l => l.Undefined && l.Paths.Count > 0 ? l with { Unknown = null } : l));
             return project;
         }
         // Its code may still be read without the project.
         return new Project(file) { KnowsItsCode = false };
+    }
+
+    private string Hash(IEnumerable<SourceFile> files)
+    {
+        using var hash = new Tokens();
+        foreach (var file in files)
+        {
+            if (Document(file) is { } root)
+                Add(root);
+            else
+                hash.Add(file.Text);
+        }
+        return hash.Finish();
+
+        void Add(XElement element)
+        {
+            hash.Add(element.Name.LocalName);
+            foreach (var attribute in element.Attributes())
+                hash.Add($"{attribute.Name.LocalName}={attribute.Value}");
+            foreach (var node in element.Nodes())
+            {
+                if (node is XElement child)
+                    Add(child);
+                else if (node is XText text)
+                    hash.Add(text.Value.Trim());
+            }
+            hash.Add("");
+        }
     }
 
     private void Read(Project project, Dictionary<object, Link> links)
@@ -424,7 +460,11 @@ internal sealed partial class ProjectReader
 
         private void Import(SourceFile? file)
         {
-            if (file is null || !_imported.Add(file) || _reader.Document(file) is not { } root)
+            if (file is null || !_imported.Add(file))
+                return;
+            if (!_project.Inputs.Contains(file))
+                _project.Inputs.Add(file);
+            if (_reader.Document(file) is not { } root)
                 return;
             if (++_depth > MaxDepth)
                 throw new LimitException("the imports of the project are nested too deeply");

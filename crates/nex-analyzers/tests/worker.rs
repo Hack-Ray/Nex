@@ -82,7 +82,7 @@ fn behave(mode: &str) {
     } else {
         "tsql"
     };
-    let protocol = if mode == "other_version" { 2 } else { 1 };
+    let protocol = if mode == "other_version" { 3 } else { 2 };
     match mode {
         "no_hello" => say(r#"{"type":"end","count":0}"#),
         "banner" => say("Welcome to a program that is not a worker"),
@@ -104,7 +104,7 @@ fn behave(mode: &str) {
             break;
         }
         if request["type"] != "analyze" {
-            assert_eq!(request["protocol"], 1);
+            assert_eq!(request["protocol"], 2);
             continue;
         }
         count += 1;
@@ -228,7 +228,7 @@ fn failures() {
     assert_eq!((report.objects, report.edges), (3, 1));
     let before = latest_graph(&sandbox.0).unwrap();
     for (mode, reason) in [
-        ("other_version", "uses protocol 2 but this nex needs 1"),
+        ("other_version", "uses protocol 3 but this nex needs 2"),
         ("other_analyzer", "does not offer"),
         ("no_hello", "did not start with hello"),
         ("banner", "invalid line"),

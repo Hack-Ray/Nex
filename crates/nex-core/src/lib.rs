@@ -4,12 +4,17 @@ pub use graph::{Query, Step};
 pub use nex_store::{publish, read, DatabaseRules, Edge, Gap, Graph, Object};
 
 pub mod analysis;
+mod compare;
 pub mod config;
 pub mod contract;
 pub mod error;
 mod files;
+pub mod fingerprint;
+pub mod impact;
+pub mod repository;
 pub mod resolve;
 pub mod scan;
+pub mod status;
 pub mod workspace;
 
 use std::fs;

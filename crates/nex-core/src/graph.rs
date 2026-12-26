@@ -1,4 +1,5 @@
 use crate::{Edge, Graph};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug)]
@@ -7,13 +8,20 @@ pub struct Step<'a> {
     pub edge: &'a Edge,
 }
 
+type Links<'a> = BTreeMap<&'a str, Vec<&'a Edge>>;
+
 pub struct Query<'a> {
     graph: &'a Graph,
+    /// Edges by the object that they start from, and by the one that they lead to.
+    links: [OnceCell<Links<'a>>; 2],
 }
 
 impl<'a> Query<'a> {
     pub fn new(graph: &'a Graph) -> Self {
-        Self { graph }
+        Self {
+            graph,
+            links: Default::default(),
+        }
     }
 
     pub fn deps(&self, start: &str, depth: usize) -> Vec<Step<'a>> {
@@ -26,13 +34,16 @@ impl<'a> Query<'a> {
 
     // Expand each object once, retaining all evidence at its shortest distance.
     fn walk(&self, start: &str, limit: usize, reverse: bool) -> Vec<Step<'a>> {
-        let mut links: BTreeMap<&str, Vec<&Edge>> = BTreeMap::new();
-        for edge in &self.graph.edges {
-            if !edge.kind.eq_ignore_ascii_case("CONTAINS") {
-                let key = if reverse { &edge.to } else { &edge.from };
-                links.entry(key).or_default().push(edge);
+        let links = self.links[usize::from(reverse)].get_or_init(|| {
+            let mut links = Links::new();
+            for edge in &self.graph.edges {
+                if !edge.kind.eq_ignore_ascii_case("CONTAINS") {
+                    let key = if reverse { &edge.to } else { &edge.from };
+                    links.entry(key).or_default().push(edge);
+                }
             }
-        }
+            links
+        });
         let mut distance = BTreeMap::from([(start, 0)]);
         let mut queue = VecDeque::from([start]);
         let mut steps = Vec::new();
@@ -41,7 +52,7 @@ impl<'a> Query<'a> {
             if depth >= limit {
                 continue;
             }
-            for edge in links.remove(node).unwrap_or_default() {
+            for &edge in links.get(node).into_iter().flatten() {
                 let next = if reverse { &edge.from } else { &edge.to };
                 let found = distance.entry(next).or_insert_with(|| {
                     queue.push_back(next);

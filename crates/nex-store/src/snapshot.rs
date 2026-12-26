@@ -1,9 +1,14 @@
+use crate::version::{self, Publication};
 use crate::{Edge, Gap, Graph, Object, STATE_DIR};
 use rusqlite::{params, Connection, Error, OpenFlags, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
-fn connect(root: &Path, flags: OpenFlags) -> Result<Connection> {
+/// Another scan can hold the write lock while it stores a large graph.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+pub(crate) fn connect(root: &Path, flags: OpenFlags) -> Result<Connection> {
     let root = root
         .canonicalize()
         .map_err(|_| Error::InvalidPath(root.into()))?;
@@ -39,16 +44,30 @@ fn merge(objects: &[Object]) -> BTreeMap<String, (&Object, &str, bool)> {
 }
 
 /// Append a complete graph. Returning None indicates cancellation and rollback.
-pub fn publish(
+pub fn publish(root: &Path, graph: &Graph, cancelled: impl FnMut() -> bool) -> Result<Option<i64>> {
+    let publication = Publication {
+        graph,
+        version: None,
+        reused: &[],
+        analyses: &[],
+    };
+    publish_version(root, &publication, cancelled)
+}
+
+/// Like [`publish`], with what the graph was made from. All of it, the reusable analyses
+/// and the removal of old snapshots become visible in one step.
+pub fn publish_version(
     root: &Path,
-    graph: &Graph,
+    publication: &Publication,
     mut cancelled: impl FnMut() -> bool,
 ) -> Result<Option<i64>> {
+    let graph = publication.graph;
     if cancelled() {
         return Ok(None);
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
     let mut db = connect(root, flags)?;
+    db.busy_timeout(PATIENCE)?;
     db.execute_batch("PRAGMA foreign_keys = ON;")?;
     // Spill uncommitted pages to the WAL, never over the last committed graph.
     // Check the returned mode: SQLite can decline a journal mode change.
@@ -132,6 +151,7 @@ pub fn publish(
             insert.execute(params![id, gap.from, gap.reference, gap.file, gap.line])?;
         }
     }
+    version::store(&tx, id, publication)?;
     if cancelled() {
         return Ok(None);
     }
@@ -144,6 +164,8 @@ pub fn publish(
 /// keep the matching readable -wal and -shm files with the database.
 pub fn latest(root: &Path) -> Result<(i64, Graph)> {
     let db = connect(root, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // A scan may remove this snapshot between two statements outside of a transaction.
+    let db = db.unchecked_transaction()?;
     let sql = "SELECT id FROM snapshots ORDER BY id DESC LIMIT 1";
     let id = db.query_row(sql, [], |r| r.get(0))?;
     Ok((id, load(&db, id)?))
@@ -151,11 +173,12 @@ pub fn latest(root: &Path) -> Result<(i64, Graph)> {
 
 pub fn read(root: &Path, id: i64) -> Result<Graph> {
     let db = connect(root, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = db.unchecked_transaction()?;
     db.query_row("SELECT id FROM snapshots WHERE id = ?", [id], |_| Ok(()))?;
     load(&db, id)
 }
 
-fn load(db: &Connection, id: i64) -> Result<Graph> {
+pub(crate) fn load(db: &Connection, id: i64) -> Result<Graph> {
     // Older snapshots have no persisted lookup rules. Keep exact matching for
     // unknown engines and use the original SQL Server defaults for legacy data.
     let has_rules: bool = db.query_row(

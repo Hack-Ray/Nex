@@ -11,4 +11,5 @@ path = "src/main.rs"
 [dependencies]
 nex-analyzers = { path = "../nex-analyzers" }
 nex-core = { path = "../nex-core" }
+serde = "1.0.230"
 serde_json = "1.0.157"

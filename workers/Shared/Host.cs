@@ -6,7 +6,7 @@ namespace Nex.Worker;
 /// <summary>Speaks the protocol with nex on stdin and stdout.</summary>
 internal static class Host
 {
-    private const int Protocol = 1;
+    private const int Protocol = 2;
 
     /// <summary>Parsers are recursive, so long expressions need far more than 1 MiB.</summary>
     public const int StackBytes = 256 * 1024 * 1024;

@@ -1,21 +1,25 @@
 //! Run an analyzer in another process.
 //!
-//! Protocol version 1 uses one JSON object per line, in UTF-8 and with `type` as the tag.
+//! Protocol version 2 uses one JSON object per line, in UTF-8 and with `type` as the tag.
 //! Names and values are those of [`nex_core::analysis`].
 //!
 //! ```text
-//! nex     {"type":"hello","protocol":1}
+//! nex     {"type":"hello","protocol":2}
 //! nex     {"type":"analyze","id":0,"language":"tsql","database_kind":"sqlserver",
 //!          "file":"SaveOrder.sql","parameters":"","text":"CREATE PROCEDURE ..."}
 //! nex     {"type":"end","count":1}
-//! worker  {"type":"hello","protocol":1,"analyzers":[{"language":"tsql","database_kind":"sqlserver"}]}
+//! worker  {"type":"hello","protocol":2,"analyzers":[{"language":"tsql","database_kind":"sqlserver"}]}
 //! worker  {"type":"result","id":0,"language":"tsql","database_kind":"sqlserver",
-//!          "definitions":[...],"references":[...],"findings":[...],"fragments":[]}
+//!          "definitions":[...],"references":[...],"findings":[...],"fragments":[],
+//!          "surroundings":"e3b0c442..."}
 //! worker  {"type":"end","count":1}
 //! ```
 //!
 //! An analyzer that needs all files at once also gets `"source"`, an ID, and `"path"`, the
 //! place of the file. For a binary file `text` is empty; the worker may read it there.
+//!
+//! Version 2 added `content` to definitions and `surroundings` to results: hashes that tell
+//! which part of a file changed. A worker may leave them out.
 //!
 //! The worker then exits with code 0. Results may come in any order. Anything else fails
 //! the scan: another version, unreadable or missing output, an early end, a failure exit
@@ -23,18 +27,21 @@
 
 use nex_core::analysis::{Analysis, SourceAnalyzer, Unit};
 use nex_core::error::{Error, Result};
+use nex_core::fingerprint::{self, Fingerprint};
 use nex_core::DatabaseRules;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::env::{self, consts::EXE_SUFFIX};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 /// Protects nex from a worker that never ends its line.
 const MAX_LINE: u64 = 256 * 1024 * 1024;
 
@@ -258,6 +265,40 @@ impl SourceAnalyzer for Worker {
         self.projects.unwrap_or_default()
     }
 
+    /// The program, its libraries and settings, and the .NET that runs it.
+    fn identity(&self) -> Option<String> {
+        let mut all = Fingerprint::new("worker").with(PROTOCOL.to_string());
+        let mut files = vec![self.program.clone()];
+        for entry in fs::read_dir(self.program.parent()?).ok()? {
+            let path = entry.ok()?.path();
+            let is_part = |e: &OsStr| {
+                ["dll", "json", "so"]
+                    .iter()
+                    .any(|p| e.eq_ignore_ascii_case(p))
+            };
+            if path != self.program && path.extension().is_some_and(is_part) && path.is_file() {
+                files.push(path);
+            }
+        }
+        files.sort();
+        for path in files {
+            all.add(path.file_name()?.as_encoded_bytes());
+            all.add(fingerprint::of_file(&path).ok()?);
+        }
+        let mut settings = self.environment.clone();
+        settings.extend(env::vars_os().filter(|(name, _)| {
+            let name = name.to_string_lossy().to_uppercase();
+            name.starts_with("DOTNET_") || name.starts_with("COMPLUS_")
+        }));
+        settings.sort();
+        for (name, value) in settings {
+            all.add(name.as_encoded_bytes());
+            all.add(value.as_encoded_bytes());
+        }
+        runtimes().iter().for_each(|version| all.add(version));
+        Some(all.finish())
+    }
+
     /// Starts one process per batch, so nothing remains between scans.
     fn analyze(&self, units: &[Unit]) -> Result<Vec<Analysis>> {
         if units.is_empty() {
@@ -338,6 +379,40 @@ pub(crate) fn find(variable: &str, name: &str) -> Result<std::result::Result<Pat
         .map(|nex| nex.with_file_name(&name))
         .filter(|path| path.is_file())
         .ok_or_else(|| format!("{name} is not next to nex and {variable} is not set")))
+}
+
+/// Versions of .NET that can run a worker. Its libraries are part of what C# code means.
+fn runtimes() -> BTreeSet<String> {
+    let mut roots: Vec<PathBuf> = ["DOTNET_ROOT", "DOTNET_ROOT_X64", "DOTNET_ROOT_ARM64"]
+        .iter()
+        .filter_map(env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    if cfg!(windows) {
+        let programs = env::var_os("ProgramFiles").map(PathBuf::from);
+        roots.extend(programs.map(|p| p.join("dotnet")));
+    } else {
+        let usual = [
+            "/usr/share/dotnet",
+            "/usr/lib/dotnet",
+            "/usr/local/share/dotnet",
+        ];
+        roots.extend(usual.map(PathBuf::from));
+        let recorded = fs::read_to_string("/etc/dotnet/install_location");
+        roots.extend(recorded.ok().map(|path| path.trim().into()));
+    }
+    let program = format!("dotnet{EXE_SUFFIX}");
+    let path = env::var_os("PATH").unwrap_or_default();
+    let found = env::split_paths(&path).find_map(|dir| dir.join(&program).canonicalize().ok());
+    roots.extend(found.as_deref().and_then(Path::parent).map(Path::to_owned));
+    let shared = roots
+        .iter()
+        .map(|root| root.join("shared/Microsoft.NETCore.App"));
+    shared
+        .filter_map(|folder| fs::read_dir(folder).ok())
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned()))
+        .collect()
 }
 
 /// Never outlives the batch.

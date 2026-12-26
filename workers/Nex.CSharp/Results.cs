@@ -18,6 +18,12 @@ internal sealed class FileResult(SourceFile file)
     private readonly record struct ReferenceKey(
         int? From, string Kind, string Target, string? Package, string? Source, bool Incoming, string Name, string? File, int Line);
 
+    /// <summary>Hashes of the code of each definition. One can have several parts.</summary>
+    private readonly Dictionary<int, List<string>> _contents = [];
+
+    /// <summary>Hashes of the code outside of them, for each project with the file.</summary>
+    private readonly List<string> _surroundings = [];
+
     public SourceFile File { get; } = file;
 
     public int Define(string kind, string? package, string name, int line)
@@ -27,6 +33,26 @@ internal sealed class FileResult(SourceFile file)
             return index;
         _definitions.Add(new Definition(null, kind, null, null, name, line, false) { Package = package });
         return _index[(kind, package, name)] = _definitions.Count - 1;
+    }
+
+    public void Contains(int definition, string hash)
+    {
+        if (!_contents.TryGetValue(definition, out var all))
+            _contents[definition] = all = [];
+        all.Add(hash);
+    }
+
+    public void Surround(string hash) => _surroundings.Add(hash);
+
+    private static string? Join(List<string>? hashes)
+    {
+        if (hashes is null or [])
+            return null;
+        if (hashes.TrueForAll(h => h == hashes[0]))
+            return hashes[0];
+        using var tokens = new Tokens();
+        hashes.ForEach(tokens.Add);
+        return tokens.Finish();
     }
 
     public int? Find(string kind, string? package, string name) =>
@@ -49,6 +75,8 @@ internal sealed class FileResult(SourceFile file)
     {
         _index.Clear();
         _definitions.Clear();
+        _contents.Clear();
+        _surroundings.Clear();
         _seen.Clear();
         _references.Clear();
         _findings.RemoveWhere(f => f.Code != code);
@@ -56,10 +84,13 @@ internal sealed class FileResult(SourceFile file)
     }
 
     public Result ToResult() => new("result", File.Id, CSharpAnalyzer.Language, "",
-        _definitions,
+        [.. _definitions.Select((d, i) => d with { Content = Join(_contents.GetValueOrDefault(i)) })],
         [.. _references.OrderBy(r => r.Line).ThenBy(r => r.From).ThenBy(r => r.Name, StringComparer.Ordinal)],
         [.. _findings.OrderBy(f => f.Line)],
-        _fragments);
+        _fragments)
+    {
+        Surroundings = Join(_surroundings),
+    };
 }
 
 /// <summary>A file needs more time or memory than any real one.</summary>

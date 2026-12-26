@@ -1,8 +1,10 @@
 //! Workspace commands: read arguments, call the settings service, print its report.
 
 use nex_core::error::{Error, Result};
+use nex_core::impact::{impact, Change, Dependent, ImpactReport, Kind, Origin, Place};
 use nex_core::printable;
-use nex_core::scan::{scan, AnalyzerInfo, GapInfo, ScanReport};
+use nex_core::scan::{scan, scan_full, AnalyzerInfo, GapInfo, ScanReport};
+use nex_core::status::{status, SnapshotEntry, SourceStatus, State, StatusReport};
 use nex_core::workspace::{Approval, SourceInfo, Status, Workspace};
 use serde_json::to_string as json;
 use std::ffi::OsString;
@@ -17,10 +19,16 @@ const USAGE: &str = "Usage:
   nex remove <source> [--json]
   nex bind <source> <database> [--json]
   nex doctor [--json]
-  nex scan [--json]";
+  nex scan [--full] [--json]
+  nex status [--json]
+  nex impact [--base <snapshot>] [--depth <n>] [--json]";
 
 /// Lines of gaps in the text output. `--json` has all of them.
 const SHOWN_GAPS: usize = 20;
+/// The same for files of a source, changed objects, and dependents of one object.
+const SHOWN_FILES: usize = 10;
+const SHOWN_CHANGES: usize = 50;
+const SHOWN_DEPENDENTS: usize = 20;
 
 pub struct Report {
     pub json: String,
@@ -40,11 +48,18 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
     let values: Vec<_> = options.values.iter().map(OsString::as_os_str).collect();
     let command = values.first().and_then(|c| c.to_str()).unwrap_or("");
     // Reject options that the command would otherwise silently ignore.
-    let allowed = match command {
-        "add" => true,
-        "relocate" => options.alias.is_none(),
-        _ => options.alias.is_none() && !options.allow_external,
-    };
+    let given = [
+        (options.alias.is_some(), &["add"][..]),
+        (options.allow_external, &["add", "relocate"]),
+        (options.full, &["scan"]),
+        (
+            options.base.is_some() || options.depth.is_some(),
+            &["impact"],
+        ),
+    ];
+    let allowed = given
+        .iter()
+        .all(|(is_given, commands)| !is_given || commands.contains(&command));
     if !allowed {
         return Err(usage(format!("an option does not apply to {command}")));
     }
@@ -123,12 +138,25 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
             })
         }
         ("scan", []) => {
+            let scan = if options.full { scan_full } else { scan };
             let result = scan(&open()?, &nex_analyzers::registry()?)?;
             report(json(&result), scanned(&result))
         }
-        ("add" | "relocate" | "sources" | "remove" | "bind" | "doctor" | "scan", _) => {
-            Err(usage(format!("wrong number of values for {command}")))
+        ("status", []) => {
+            let result = status(&open()?, &nex_analyzers::registry()?)?;
+            report(json(&result), status_text(&result))
         }
+        ("impact", []) => {
+            let depth = options.depth.unwrap_or(usize::MAX);
+            let registry = nex_analyzers::registry()?;
+            let result = impact(&open()?, &registry, options.base, depth)?;
+            report(json(&result), impact_text(&result))
+        }
+        (
+            "add" | "relocate" | "sources" | "remove" | "bind" | "doctor" | "scan" | "status"
+            | "impact",
+            _,
+        ) => Err(usage(format!("wrong number of values for {command}"))),
         ("", _) => Err(usage("a command is required")),
         _ => Err(usage(format!("unknown command {command:?}"))),
     }
@@ -140,6 +168,23 @@ struct Options {
     alias: Option<String>,
     allow_external: bool,
     json: bool,
+    full: bool,
+    base: Option<i64>,
+    depth: Option<usize>,
+}
+
+/// The value after an option that needs a number and can be used once.
+fn number<T: std::str::FromStr>(
+    name: &str,
+    slot: &mut Option<T>,
+    value: Option<&OsString>,
+) -> Result<()> {
+    let value = value.and_then(|v| v.to_str()).and_then(|v| v.parse().ok());
+    let value = value.ok_or_else(|| usage(format!("{name} needs a number")))?;
+    match slot.replace(value) {
+        Some(_) => Err(usage(format!("{name} can be used only once"))),
+        None => Ok(()),
+    }
 }
 
 impl Options {
@@ -161,6 +206,12 @@ impl Options {
                 if options.alias.replace(alias.to_owned()).is_some() {
                     return Err(usage("--as can be used only once"));
                 }
+            } else if arg == "--full" {
+                options.full = true;
+            } else if arg == "--base" {
+                number("--base", &mut options.base, args.next())?;
+            } else if arg == "--depth" {
+                number("--depth", &mut options.depth, args.next())?;
             } else if arg == "--allow-external" {
                 options.allow_external = true;
             } else if arg.to_string_lossy().starts_with('-') {
@@ -236,6 +287,15 @@ fn scanned(report: &ScanReport) -> String {
     for source in &report.sources {
         lines.push(format!("{}  {} files analyzed", source.alias, source.files));
     }
+    if report.rebuilt {
+        lines.push("The index was damaged. A new one was made; the old one is .nex/index.db.damaged and its snapshots are gone.".into());
+    }
+    for analyzer in report.analyzers.iter().filter(|a| a.reused > 0) {
+        lines.push(format!(
+            "{}  {} analyzed, {} unchanged",
+            analyzer.language, analyzer.analyzed, analyzer.reused
+        ));
+    }
     // One line per missing analyzer instead of one per file.
     let missed = |analyzer: &AnalyzerInfo, gap: &GapInfo| {
         gap.code == "no_analyzer" && analyzer.reason.as_ref() == Some(&gap.detail)
@@ -271,6 +331,195 @@ fn scanned(report: &ScanReport) -> String {
         lines.push(format!("  ... {more} more; use --json to list all"));
     }
     lines.join("\n")
+}
+
+fn snapshot_text(snapshot: &SnapshotEntry) -> String {
+    match &snapshot.created {
+        Some(created) => format!("{} ({created})", snapshot.id),
+        None => format!("{} (from an older nex)", snapshot.id),
+    }
+}
+
+fn revision_text(commit: Option<&str>, uncommitted: Option<usize>) -> String {
+    let commit = match commit {
+        // Long enough to be unique in practice, like in Git itself.
+        Some(id) => format!("commit {}", id.get(..12).unwrap_or(id)),
+        None => "no commit yet".into(),
+    };
+    match uncommitted {
+        Some(0) | None => commit,
+        Some(count) => format!("{commit}, {count} uncommitted"),
+    }
+}
+
+/// `lines` and then how many are left out.
+fn shorten(
+    lines: impl ExactSizeIterator<Item = String>,
+    limit: usize,
+    indent: &str,
+) -> Vec<String> {
+    let more = lines.len().saturating_sub(limit);
+    let mut shown: Vec<_> = lines.take(limit).collect();
+    if more > 0 {
+        shown.push(format!("{indent}... {more} more; use --json to list all"));
+    }
+    shown
+}
+
+fn word(value: impl serde::Serialize) -> String {
+    let value = serde_json::to_value(value).unwrap_or_default();
+    value.as_str().unwrap_or_default().replace('_', " ")
+}
+
+fn status_text(report: &StatusReport) -> String {
+    let mut lines = vec![match &report.snapshot {
+        None => "Not scanned yet; run `nex scan`".to_owned(),
+        Some(snapshot) => {
+            let advice = match report.index {
+                State::Current => "",
+                State::Offline => "; some sources are offline",
+                _ => "; run `nex scan`",
+            };
+            let index = word(report.index);
+            format!("Snapshot {}: {index}{advice}", snapshot_text(snapshot))
+        }
+    }];
+    for reason in &report.reasons {
+        lines.push(match *reason {
+            "settings_changed" => "The sources or bindings changed since the snapshot".into(),
+            "analyzer_changed" => "The snapshot was made with other analyzers".into(),
+            _ => "The snapshot is from an older nex; what changed since then is not known".into(),
+        });
+    }
+    for source in &report.sources {
+        lines.extend(source_text(source));
+    }
+    if report.snapshots.len() > 1 {
+        let ids: Vec<_> = report.snapshots.iter().map(|s| s.id.to_string()).collect();
+        lines.push(format!("Kept snapshots: {}", ids.join(", ")));
+    }
+    lines.join("\n")
+}
+
+fn source_text(source: &SourceStatus) -> Vec<String> {
+    let mut line = format!("{}  {}", source.alias, word(source.state));
+    if let Some(problem) = source.problem {
+        line += &format!(": {problem}");
+    }
+    let scanned = source.scanned.as_ref();
+    if let Some(now) = &source.now {
+        let text = match now.repository {
+            "git" => {
+                let count = now.uncommitted.as_ref().map(Vec::len);
+                revision_text(now.commit.as_deref(), count)
+            }
+            "none" => "not in Git".into(),
+            _ => format!("version unknown: {}", now.reason.unwrap_or_default()),
+        };
+        line += &format!("  {text}");
+        // Only when it adds something.
+        if let Some(before) = scanned.filter(|s| s.commit != now.commit && s.repository == "git") {
+            let before = revision_text(before.commit.as_deref(), before.uncommitted);
+            line += &format!("  (scanned at {before})");
+        }
+    } else if let Some(before) = scanned.filter(|s| s.repository == "git") {
+        let before = revision_text(before.commit.as_deref(), before.uncommitted);
+        line += &format!("  (scanned at {before})");
+    }
+    let mut lines = vec![line];
+    let files = source.changes.iter();
+    let files = files.map(|f| format!("  {}  {}", word(f.change), printable(&f.file)));
+    lines.extend(shorten(files, SHOWN_FILES, "  "));
+    lines
+}
+
+fn impact_text(report: &ImpactReport) -> String {
+    let mut lines = vec![format!(
+        "Compared with snapshot {}",
+        snapshot_text(&report.base)
+    )];
+    let mut any = false;
+    for source in report.sources.iter().filter(|s| s.compared) {
+        any |= !source.files.is_empty();
+        lines.push(match source.files.len() {
+            0 => format!("{}  no changed files", source.alias),
+            count => format!("{}  {count} changed files", source.alias),
+        });
+        let files = source.files.iter();
+        let files = files.map(|f| format!("  {}  {}", word(f.change), printable(&f.file)));
+        lines.extend(shorten(files, SHOWN_FILES, "  "));
+    }
+    let changes = report.changes.iter().map(change_text);
+    lines.extend(shorten(changes, SHOWN_CHANGES, ""));
+    if report.changes.is_empty() {
+        lines.push("No object changed".into());
+        // Most likely the changes were already scanned.
+        if let ([.., earlier], false) = (report.other_bases.as_slice(), any) {
+            lines.push(format!(
+                "To compare with an earlier snapshot, run `nex impact --base {}`",
+                earlier.id
+            ));
+        }
+    }
+    if !report.unconfirmed.is_empty() {
+        lines.push("Unconfirmed:".into());
+    }
+    let notes = report.unconfirmed.iter().map(|note| {
+        let mut line = "  ".to_owned();
+        if let Some(source) = &note.source {
+            line += &format!("{source}  ");
+        }
+        if let Some(file) = &note.file {
+            line += &format!("{}  ", printable(file));
+        }
+        line + &format!("{}: {}", note.code, printable(&note.detail))
+    });
+    lines.extend(shorten(notes, SHOWN_GAPS, "  "));
+    lines.join("\n")
+}
+
+fn change_text(change: &Change) -> String {
+    let places = if change.new.is_empty() {
+        &change.old
+    } else {
+        &change.new
+    };
+    let place = |p: &Place| format!("{}:{}", printable(&p.file), p.line);
+    let places: Vec<_> = places.iter().map(place).collect();
+    let mut line = word(change.change);
+    match change.reason.as_deref() {
+        Some("content") | None => {}
+        Some(reason) => line += &format!(" ({})", reason.replace('_', " ")),
+    }
+    line += &format!("  {}  {}", printable(&change.name), places.join(", "));
+    if change.change == Kind::Unconfirmed {
+        let detail = change.detail.as_deref().unwrap_or_default();
+        line += &format!("  {}", printable(detail));
+    }
+    let mut lines = vec![line];
+    let dependents = change.dependents.iter().map(dependent_text);
+    lines.extend(shorten(dependents, SHOWN_DEPENDENTS, "  "));
+    lines.join("\n")
+}
+
+fn dependent_text(dependent: &Dependent) -> String {
+    let side = dependent.new.as_ref().or(dependent.old.as_ref());
+    let places = side.map(|side| side.places.as_slice()).unwrap_or_default();
+    let place = |p: &Place| format!("{}:{}", printable(&p.file), p.line);
+    let places: Vec<_> = places.iter().map(place).collect();
+    let graph = match dependent.graph {
+        Origin::Old => "old",
+        Origin::New => "new",
+        Origin::Both => "both",
+    };
+    format!(
+        "  {}  {graph}  {}  {} {}  {}",
+        dependent.distance(),
+        printable(&dependent.name),
+        dependent.relation,
+        printable(&dependent.uses_name),
+        places.join(", ")
+    )
 }
 
 fn report(json: serde_json::Result<String>, text: String) -> Result<Report> {

@@ -41,10 +41,10 @@ pub fn update_config<T, E: From<io::Error>>(
 
 /// The operating system drops this lock when its process ends, however it ends.
 /// The empty lock file stays: deleting it would let two processes lock two files.
-struct Lock(File);
+pub(crate) struct Lock(File);
 
 impl Lock {
-    fn acquire(path: &Path) -> io::Result<Self> {
+    pub(crate) fn acquire(path: &Path) -> io::Result<Self> {
         match fs::symlink_metadata(path) {
             Ok(meta) if !meta.is_file() => {
                 return Err(invalid(".nex/config.lock must be a regular file"))
