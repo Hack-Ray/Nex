@@ -386,6 +386,41 @@ CREATE TABLE dbo.Events(i int)";
 
 #[test]
 #[ignore = "needs the .NET worker"]
+fn missing_go_retains_the_parser_error_location() {
+    let script = "USE Shop\nGO\nCREATE TABLE dbo.K(i int)\nGO\nSET NOCOUNT ON\nCREATE PROC dbo.P AS SELECT * FROM dbo.K";
+    let result = &analyze(&[script])[0];
+    assert!(result.findings.iter().any(|finding| {
+        finding.code == "parse_error"
+            && finding.line == 6
+            && finding.detail == "syntax error 46010; the entire file is not analyzed"
+    }));
+    assert!(result.definitions.is_empty());
+    assert!(result.references.is_empty());
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn unrelated_parse_error_preserves_statements_in_the_same_batch() {
+    let script = "USE Shop
+CREATE TABLE dbo.A(i int);
+CREATE TABLE dbo.B(i int);
+INSERT dbo.A SELECT * FROM dbo.B;
+GRANT SELECT ON dbo.A TO $(AppUser);
+INSERT dbo.B SELECT * FROM dbo.A;";
+    let result = &analyze(&[script])[0];
+    assert_eq!(result.definitions.len(), 2);
+    assert_eq!(result.references.len(), 4);
+    assert!(result
+        .definitions
+        .iter()
+        .all(|definition| definition.database.as_deref() == Some("Shop")));
+    assert_eq!(result.findings.len(), 1);
+    assert_eq!(result.findings[0].code, "parse_error");
+    assert_eq!(result.findings[0].line, 5);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
 fn given_use_only_in_comments_or_literals_then_an_error_keeps_the_database() {
     let script = "USE Shop\nGO\nSELECT 'USE', [USE] FROM /* USE */\nGO\nSELECT * FROM dbo.Orders";
     expect(&[(
