@@ -47,6 +47,15 @@ jobs:
           $zip = 'dist/nex-x86_64-pc-windows-msvc.zip'
           Compress-Archive -Path target/x86_64-pc-windows-msvc/release/nex.exe -DestinationPath $zip
           "$((Get-FileHash $zip).Hash.ToLower())  $(Split-Path $zip -Leaf)" | Set-Content dist/SHA256SUMS
+      # Windows clients default to Restricted, which blocks script modules but not "irm | iex".
+      - name: Install and uninstall under the Restricted execution policy
+        shell: powershell
+        run: |
+          $env:NEX_DIST = (Resolve-Path dist).Path
+          foreach ($name in 'install.ps1', 'uninstall.ps1') {
+            powershell -NoProfile -ExecutionPolicy Restricted -Command "`$ErrorActionPreference = 'Stop'; if ((Get-ExecutionPolicy) -ne 'Restricted') { throw 'policy is not Restricted' }; Get-Content -Raw scripts/nex/$name | Invoke-Expression"
+            if ($LASTEXITCODE -ne 0) { throw "$name failed under Restricted" }
+          }
       - name: Test in Windows PowerShell 5.1
         shell: powershell
         run: ./scripts/nex/test-install.ps1 -Dist (Resolve-Path dist).Path
