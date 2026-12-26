@@ -112,3 +112,47 @@ fn given_state_link_when_initializing_then_reject_redirect_to_legacy_data() {
     assert!(!cli(&project.0, &["init"]).status.success());
     assert!(!legacy.join("config.toml").exists());
 }
+
+#[test]
+fn given_empty_config_when_retried_then_report_error_without_overwrite() {
+    let project = Project::new();
+    let state = project.0.join(".nex");
+    fs::create_dir(&state).unwrap();
+    let config = state.join("config.toml");
+    fs::write(&config, []).unwrap();
+    let out = cli(&project.0, &["init", "--json"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr).unwrap().contains("is empty"));
+    assert_eq!(fs::metadata(config).unwrap().len(), 0);
+}
+
+#[test]
+fn given_concurrent_initializers_then_only_one_publishes_a_complete_config() {
+    let project = Project::new();
+    let gate = std::sync::Barrier::new(8);
+    let root = &project.0;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    gate.wait();
+                    let created = init(root, &[]).unwrap().created;
+                    assert_eq!(
+                        fs::read(root.join(".nex/config.toml")).unwrap(),
+                        b"version = 1\n"
+                    );
+                    created
+                })
+            })
+            .collect();
+        assert_eq!(
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .filter(|created| *created)
+                .count(),
+            1
+        );
+    });
+    assert_eq!(fs::read_dir(root.join(".nex")).unwrap().count(), 1);
+}
