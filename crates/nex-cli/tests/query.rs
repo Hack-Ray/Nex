@@ -116,6 +116,8 @@ path = "db"
                 "table",
                 "Orders",
             ),
+            Object::database("src:1", &Rules(true), "demo", None, "table", "Order.Lines"),
+            Object::database("src:1", &Rules(true), "demo", None, "table", "a::b]c"),
         ],
         ..Graph::default()
     };
@@ -137,10 +139,25 @@ path = "db"
         "src:1::Orders",
         "db::Items",
         "other.Orders",
+        "[dbo].[Orders]",
+        "db::[DBO].[orders]",
+        "[Orders]",
+        r#""dbo"."Orders""#,
+        "[Order.Lines]",
+        "dbo.[Order.Lines]",
+        "db::[dbo].[order.lines]",
+        "dbo.[a::b]]c]",
     ] {
         assert!(found(key), "{key}");
     }
-    for key in ["db::items", "missing::Orders", "dbo.Items"] {
+    for key in [
+        "db::items",
+        "missing::Orders",
+        "dbo.Items",
+        "dbo.Order.Lines",
+        "[dbo.Orders]",
+        "[dbo",
+    ] {
         assert!(!found(key), "{key}");
     }
     fs::remove_dir_all(root).unwrap();

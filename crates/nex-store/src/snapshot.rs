@@ -1,5 +1,6 @@
 use crate::{Edge, Gap, Graph, Object, STATE_DIR};
 use rusqlite::{params, Connection, Error, OpenFlags, Result};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 fn connect(root: &Path, flags: OpenFlags) -> Result<Connection> {
@@ -18,6 +19,23 @@ fn connect(root: &Path, flags: OpenFlags) -> Result<Connection> {
         state.join("index.db"),
         flags | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
+}
+
+/// One row per ID. Analyzers may disagree about how to look up the same object; then
+/// only what all of them confirm is kept, so an unqualified name cannot pick the wrong one.
+fn merge(objects: &[Object]) -> BTreeMap<String, (&Object, &str, bool)> {
+    let mut merged = BTreeMap::new();
+    for object in objects {
+        let (_, schema, folds) =
+            merged
+                .entry(object.id())
+                .or_insert((object, object.default_schema.as_str(), true));
+        if *schema != object.default_schema {
+            *schema = "";
+        }
+        *folds &= object.folds_case;
+    }
+    merged
 }
 
 /// Append a complete graph. Returning None indicates cancellation and rollback.
@@ -76,13 +94,13 @@ pub fn publish(
         let sql = "INSERT INTO objects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
         let mut insert = tx.prepare(sql)?;
         let mut rules = tx.prepare("INSERT INTO lookup_rules VALUES (?, ?, ?, ?)")?;
-        for object in &graph.objects {
+        for (key, (object, default_schema, folds_case)) in merge(&graph.objects) {
             if cancelled() {
                 return Ok(None);
             }
             insert.execute(params![
                 id,
-                object.id(),
+                key,
                 object.source,
                 object.language,
                 object.kind,
@@ -92,12 +110,7 @@ pub fn publish(
                 object.name,
             ])?;
             if !object.database_kind.is_empty() {
-                rules.execute(params![
-                    id,
-                    object.id(),
-                    object.default_schema,
-                    object.folds_case
-                ])?;
+                rules.execute(params![id, key, default_schema, folds_case])?;
             }
         }
     }

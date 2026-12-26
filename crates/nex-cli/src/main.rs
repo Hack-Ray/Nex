@@ -4,7 +4,7 @@ mod query;
 use nex_core::{Analyzer, InitReport};
 use std::{env, io, process::ExitCode};
 
-// Register built-in analyzers here as they become available.
+// Analyzers of source files belong to `nex scan`; see the nex-analyzers crate.
 const ANALYZERS: &[&dyn Analyzer] = &[];
 
 fn run(args: &[std::ffi::OsString]) -> io::Result<InitReport> {

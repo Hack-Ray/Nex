@@ -1,0 +1,652 @@
+//! Scans with synthetic analyzers for a language and databases that nex does not know.
+
+use nex_core::analysis::{
+    Analysis, Definition, Finding, Fragment, Reference, Registry, SourceAnalyzer, Unit,
+};
+use nex_core::error::{Error, Result};
+use nex_core::scan::{scan, ScanReport};
+use nex_core::workspace::{Approval, Workspace};
+use nex_core::{contract, init, latest_graph, DatabaseRules, Graph, Query};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{env, fs, process};
+
+/// A database whose scripts have one statement per line:
+/// `define <kind> <name>`, `change <kind> <name>`, `use <database>` or `<EDGE> <name>`.
+struct FakeSql(&'static str);
+
+impl DatabaseRules for FakeSql {
+    fn kind(&self) -> &str {
+        self.0
+    }
+    fn default_schema(&self) -> &str {
+        "main"
+    }
+    fn normalize(&self, id: &str) -> String {
+        id.to_lowercase()
+    }
+}
+
+impl SourceAnalyzer for FakeSql {
+    fn language(&self) -> &str {
+        "fakesql"
+    }
+    fn extensions(&self) -> &[&str] {
+        &[".fsql"]
+    }
+    fn database(&self) -> Option<&dyn DatabaseRules> {
+        Some(self)
+    }
+    fn analyze(&self, units: &[Unit]) -> Result<Vec<Analysis>> {
+        Ok(units.iter().map(|unit| self.unit(unit)).collect())
+    }
+}
+
+/// `[database/][schema.]name`
+fn parts(text: &str) -> (Option<String>, Option<String>, String) {
+    let (database, rest) = match text.split_once('/') {
+        Some((database, rest)) => (Some(database.to_owned()), rest),
+        None => (None, text),
+    };
+    match rest.split_once('.') {
+        Some((schema, name)) => (database, Some(schema.into()), name.into()),
+        None => (database, None, rest.into()),
+    }
+}
+
+impl FakeSql {
+    fn unit(&self, unit: &Unit) -> Analysis {
+        let mut result = Analysis {
+            language: "fakesql".into(),
+            database_kind: self.0.into(),
+            ..Analysis::default()
+        };
+        let mut selected = None;
+        let mut from = None;
+        for (line, text) in (1..).zip(unit.text.lines()) {
+            let words: Vec<_> = text.split_whitespace().collect();
+            match words.as_slice() {
+                [] => {}
+                ["use", name] => selected = Some((*name).to_owned()),
+                [verb @ ("define" | "change"), kind, name] => {
+                    let (database, schema, name) = parts(name);
+                    from = Some(result.definitions.len());
+                    result.definitions.push(Definition {
+                        kind: (*kind).into(),
+                        database: database.or(selected.clone()),
+                        schema,
+                        name,
+                        line,
+                        partial: *verb == "change",
+                    });
+                }
+                [edge, name] if edge.bytes().all(|b| b.is_ascii_uppercase()) => {
+                    let (database, schema, name) = parts(name);
+                    result.references.push(Reference {
+                        from,
+                        kind: (*edge).into(),
+                        targets: vec!["table".into(), "routine".into()],
+                        database: database.or(selected.clone()),
+                        schemas: schema.into_iter().collect(),
+                        name,
+                        line,
+                    });
+                }
+                _ => result.findings.push(Finding {
+                    from,
+                    code: "parse_error".into(),
+                    detail: "synthetic".into(),
+                    line,
+                }),
+            }
+        }
+        result
+    }
+}
+
+/// A language with `fn <name>`, `call <name>` and `sql <database or -> <statement>`,
+/// where `|` starts another line of SQL on the same source line.
+struct FakeCode;
+
+impl SourceAnalyzer for FakeCode {
+    fn language(&self) -> &str {
+        "fakecode"
+    }
+    fn extensions(&self) -> &[&str] {
+        &[".fcode"]
+    }
+    fn database(&self) -> Option<&dyn DatabaseRules> {
+        None
+    }
+    fn analyze(&self, units: &[Unit]) -> Result<Vec<Analysis>> {
+        Ok(units.iter().map(code_unit).collect())
+    }
+}
+
+fn code_unit(unit: &Unit) -> Analysis {
+    let mut result = Analysis {
+        language: "fakecode".into(),
+        ..Analysis::default()
+    };
+    let mut from = None;
+    for (line, text) in (1..).zip(unit.text.lines()) {
+        let words: Vec<_> = text.splitn(3, ' ').collect();
+        match words.as_slice() {
+            [""] => {}
+            ["fn", name] => {
+                from = Some(result.definitions.len());
+                result.definitions.push(Definition {
+                    kind: "function".into(),
+                    database: None,
+                    schema: None,
+                    name: (*name).into(),
+                    line,
+                    partial: false,
+                });
+            }
+            ["call", name] => result.references.push(Reference {
+                from,
+                kind: "CALLS".into(),
+                targets: vec!["function".into()],
+                database: None,
+                schemas: vec![],
+                name: (*name).into(),
+                line,
+            }),
+            ["sql", kind, text] => result.fragments.push(Fragment {
+                from,
+                text: text.replace('|', "\n"),
+                database_kind: (*kind != "-").then(|| (*kind).into()),
+                parameters: ":name".into(),
+                lines: vec![line; text.split('|').count()],
+            }),
+            _ => result.findings.push(Finding {
+                from,
+                code: "parse_error".into(),
+                detail: "synthetic".into(),
+                line,
+            }),
+        }
+    }
+    result
+}
+
+/// Returns whatever the test wants.
+struct Scripted(Behaviour);
+type Behaviour = fn(&[Unit]) -> Result<Vec<Analysis>>;
+
+impl SourceAnalyzer for Scripted {
+    fn language(&self) -> &str {
+        "fakecode"
+    }
+    fn extensions(&self) -> &[&str] {
+        &[".fcode"]
+    }
+    fn database(&self) -> Option<&dyn DatabaseRules> {
+        None
+    }
+    fn analyze(&self, units: &[Unit]) -> Result<Vec<Analysis>> {
+        self.0(units)
+    }
+}
+
+struct Sandbox(PathBuf);
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let sandbox = Self(env::temp_dir().join(format!("nex-scan-{}-{id}", process::id())));
+        fs::create_dir_all(sandbox.root()).unwrap();
+        init(&sandbox.root(), &[]).unwrap();
+        sandbox
+    }
+
+    fn root(&self) -> PathBuf {
+        self.0.join("app")
+    }
+
+    /// `path` is relative to the parent of the workspace.
+    fn write(&self, path: &str, content: impl AsRef<[u8]>) {
+        let path = self.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn open(&self) -> Workspace {
+        Workspace::open(&self.root()).unwrap()
+    }
+
+    fn add(&self, path: &str, alias: &str) {
+        let path = self.0.join(path);
+        fs::create_dir_all(&path).unwrap();
+        self.open()
+            .add(&path, alias, &mut |_: &Path| Approval::Granted)
+            .unwrap();
+    }
+
+    fn scan(&self, registry: &Registry) -> ScanReport {
+        scan(&self.open(), registry).unwrap()
+    }
+
+    fn graph(&self) -> Graph {
+        latest_graph(&self.root()).unwrap()
+    }
+}
+
+fn registry() -> Registry {
+    let mut registry = Registry::default();
+    registry.register(Box::new(FakeCode)).unwrap();
+    registry.register(Box::new(FakeSql("fakedb"))).unwrap();
+    registry
+}
+
+fn gaps(report: &ScanReport) -> Vec<String> {
+    let one = |g: &nex_core::scan::GapInfo| {
+        format!(
+            "{} {}:{} {}: {}",
+            g.source, g.file, g.line, g.code, g.detail
+        )
+    };
+    report.gaps.iter().map(one).collect()
+}
+
+/// `from EDGE to file:line` with short names.
+fn edges(graph: &Graph) -> Vec<String> {
+    let name = |id: &str| {
+        let object = graph.objects.iter().find(|o| o.id() == id).unwrap();
+        match object.database.as_str() {
+            "" => object.name.clone(),
+            database => format!("{database}/{}", object.name),
+        }
+    };
+    let mut edges: Vec<_> = graph
+        .edges
+        .iter()
+        .map(|e| {
+            let (from, to) = (name(&e.from), name(&e.to));
+            format!("{from} {} {to} {}:{}", e.kind, e.file, e.line)
+        })
+        .collect();
+    edges.sort();
+    edges
+}
+
+#[test]
+fn every_analyzer_passes_the_same_contract() {
+    let samples = |valid, broken| contract::Samples { valid, broken };
+    contract::check(
+        &FakeSql("fakedb"),
+        &samples("define routine save\nWRITES orders", "define ("),
+    );
+    contract::check(
+        &FakeCode,
+        &samples("fn save\nsql fakedb WRITES orders|READS items", "???"),
+    );
+}
+
+#[test]
+fn given_sql_in_code_then_core_routes_it_and_maps_lines_back() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "db/tables.fsql",
+        "define table Orders\ndefine table Items\n",
+    );
+    sandbox.write(
+        "db/save.fsql",
+        "define routine Save\n\nWRITES main.orders\nREADS Items",
+    );
+    sandbox.write(
+        "app/src/shop.fcode",
+        "fn submit\n\ncall store\nfn store\nsql fakedb EXECUTES save|READS ITEMS\n",
+    );
+    sandbox.add("db", "db");
+    sandbox.open().bind("local", "db").unwrap();
+    let report = sandbox.scan(&registry());
+    assert_eq!(gaps(&report), [""; 0]);
+    let graph = sandbox.graph();
+    assert_eq!(
+        edges(&graph),
+        [
+            "save READS items save.fsql:4",
+            "save WRITES orders save.fsql:3",
+            "store EXECUTES save src/shop.fcode:5",
+            "store READS items src/shop.fcode:5",
+            "submit CALLS store src/shop.fcode:3",
+        ]
+    );
+    let orders = graph.objects.iter().find(|o| o.name == "orders").unwrap();
+    let depths: Vec<_> = Query::new(&graph)
+        .refs(&orders.id(), 3)
+        .iter()
+        .map(|s| s.depth)
+        .collect();
+    assert_eq!(depths, [1, 2, 3]);
+    // The same input gives the same graph.
+    sandbox.scan(&registry());
+    assert_eq!(sandbox.graph(), graph);
+}
+
+#[test]
+fn given_no_analyzer_or_unknown_database_then_record_gaps_and_continue() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "app/a.fcode",
+        "fn a\nsql - READS orders\nsql otherdb READS orders\nsql brokendb READS orders\n",
+    );
+    sandbox.write("app/b.other", "anything");
+    sandbox.write("app/c.fsql", "define table orders\nREADS orders");
+    sandbox.write("app/readme.MD", "text");
+    let mut registry = registry();
+    registry
+        .unavailable("other", "", &[".other"], "not installed")
+        .unwrap();
+    registry
+        .unavailable("brokensql", "brokendb", &[".bsql"], "no worker")
+        .unwrap();
+    let report = sandbox.scan(&registry);
+    assert_eq!(
+        gaps(&report),
+        [
+            "local a.fcode:2 unknown_database_kind: the program does not show which database runs this SQL",
+            "local a.fcode:3 no_analyzer: no analyzer for otherdb",
+            "local a.fcode:4 no_analyzer: no worker",
+            "local b.other:1 no_analyzer: not installed",
+        ]
+    );
+    assert_eq!(report.skipped.get(".md"), Some(&1));
+    assert_eq!(report.sources[0].files, 2);
+    let graph = sandbox.graph();
+    assert_eq!(edges(&graph), ["orders READS orders c.fsql:2"]);
+    assert_eq!(graph.gaps.len(), 4);
+    let stored = |gap: &nex_core::Gap| gap.reference.starts_with("unknown_database_kind: ");
+    assert!(graph.gaps.iter().any(stored));
+}
+
+#[test]
+fn given_two_databases_for_one_file_type_then_do_not_guess_the_dialect() {
+    let sandbox = Sandbox::new();
+    sandbox.write("app/a.fsql", "define table orders");
+    sandbox.write("app/a.fcode", "fn a\nsql seconddb BAD\nfn b");
+    let mut registry = registry();
+    registry.register(Box::new(FakeSql("seconddb"))).unwrap();
+    let error = registry.register(Box::new(FakeSql("fakedb"))).unwrap_err();
+    assert_eq!(error.code, "duplicate_analyzer");
+    let report = sandbox.scan(&registry);
+    assert_eq!(
+        gaps(&report),
+        [
+            "local a.fcode:2 parse_error: synthetic",
+            "local a.fsql:1 unknown_database_kind: the file may be fakesql/fakedb or fakesql/seconddb",
+        ]
+    );
+}
+
+#[test]
+fn given_references_that_nothing_confirms_then_only_gaps() {
+    let sandbox = Sandbox::new();
+    sandbox.write("db/t.fsql", "define table orders\ndefine table x.only");
+    sandbox.write("app/q.fsql", "READS orders\nREADS missing");
+    sandbox.write(
+        "app/q.fcode",
+        "fn a\nsql fakedb READS orders|define table t",
+    );
+    sandbox.add("db", "db");
+    let unbound = [
+        "local q.fcode:2 ambiguous: orders may be db::main.orders",
+        "local q.fcode:2 embedded_definition: the program defines t",
+        "local q.fsql:1 ambiguous: orders may be db::main.orders",
+        "local q.fsql:2 not_found: missing",
+    ];
+    assert_eq!(gaps(&sandbox.scan(&registry())), unbound);
+    assert!(sandbox.graph().edges.is_empty());
+
+    // Bound: scripts beside the program may mean the database too.
+    sandbox.open().bind("local", "db").unwrap();
+    let report = sandbox.scan(&registry());
+    assert_eq!(gaps(&report), [unbound[1], unbound[3]]);
+    assert_eq!(
+        edges(&sandbox.graph()),
+        ["a READS orders q.fcode:2", "q.fsql READS orders q.fsql:1",]
+    );
+
+    // Two definitions in reach, or a schema that is not the default: still not certain.
+    sandbox.write("app/own.fsql", "define table orders");
+    sandbox.write(
+        "app/q.fsql",
+        "READS main.orders\nREADS only\nREADS other/main.orders",
+    );
+    assert_eq!(
+        gaps(&sandbox.scan(&registry()))[1..],
+        [
+            "local q.fsql:1 ambiguous: main.orders may be db::main.orders or local::main.orders",
+            "local q.fsql:2 ambiguous: only may be db::x.only",
+            "local q.fsql:3 cross_database: other.main.orders; no source confirms that it is this database",
+        ]
+    );
+}
+
+#[test]
+fn given_scripts_that_name_their_database_then_separate_objects_only_when_needed() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "app/1.fsql",
+        "use Shop\ndefine table orders\nREADS shop/orders",
+    );
+    sandbox.write(
+        "app/2.fsql",
+        "define routine save\nWRITES orders\nREADS SHOP/orders",
+    );
+    let one_name = [
+        "orders READS orders 1.fsql:3",
+        "save READS orders 2.fsql:3",
+        "save WRITES orders 2.fsql:2",
+    ];
+    assert_eq!(gaps(&sandbox.scan(&registry())), [""; 0]);
+    assert_eq!(edges(&sandbox.graph()), one_name);
+
+    sandbox.write(
+        "app/3.fsql",
+        "use Archive\ndefine table orders\nREADS orders",
+    );
+    let report = sandbox.scan(&registry());
+    assert_eq!(
+        gaps(&report),
+        ["local 2.fsql:2 ambiguous: orders may be local::main.orders in archive or local::main.orders in shop"]
+    );
+    assert_eq!(
+        edges(&sandbox.graph()),
+        [
+            "archive/orders READS archive/orders 3.fsql:3",
+            "save READS shop/orders 2.fsql:3",
+            "shop/orders READS shop/orders 1.fsql:3",
+        ]
+    );
+}
+
+#[test]
+fn given_partial_definition_then_it_belongs_to_the_object_that_exists() {
+    let sandbox = Sandbox::new();
+    sandbox.write("app/1.fsql", "define table orders\ndefine table customers");
+    sandbox.write("app/2.fsql", "change table Orders\nREFERENCES customers");
+    sandbox.write("app/3.fsql", "change table gone\nREFERENCES customers");
+    let report = sandbox.scan(&registry());
+    assert_eq!(gaps(&report), ["local 3.fsql:1 not_found: gone"]);
+    assert_eq!(
+        edges(&sandbox.graph()),
+        [
+            "2.fsql ALTERS orders 2.fsql:1",
+            "3.fsql REFERENCES customers 3.fsql:2",
+            "orders REFERENCES customers 2.fsql:2",
+        ]
+    );
+}
+
+#[test]
+fn given_nested_sources_and_tool_folders_then_read_each_file_once() {
+    let sandbox = Sandbox::new();
+    let table = "define table orders";
+    for path in [
+        "app/keep.fsql",
+        "app/db/own.fsql",
+        "app/.git/x.fsql",
+        "app/.nex/x.fsql",
+        "app/.xscanner/x.fsql",
+        "app/Bin/x.fsql",
+        "app/obj/x.fsql",
+        "app/web/node_modules/x.fsql",
+    ] {
+        sandbox.write(path, table);
+    }
+    sandbox.add("app/db", "db");
+    let report = sandbox.scan(&registry());
+    let files: Vec<_> = report
+        .sources
+        .iter()
+        .map(|s| (s.alias.as_str(), s.files))
+        .collect();
+    assert_eq!(files, [("local", 1), ("db", 1)]);
+    assert_eq!(report.objects, 2);
+}
+
+#[test]
+fn given_file_that_cannot_be_read_then_gap_and_the_rest_is_analyzed() {
+    let sandbox = Sandbox::new();
+    let table = "define table orders";
+    let wide = |order: fn(u16) -> [u8; 2]| -> Vec<u8> {
+        let units = format!("\u{feff}{table}é");
+        units.encode_utf16().flat_map(order).collect()
+    };
+    sandbox.write("app/1.fsql", [b"\xEF\xBB\xBF", table.as_bytes()].concat());
+    sandbox.write("app/2.fsql", wide(u16::to_le_bytes));
+    sandbox.write("app/3.fsql", wide(u16::to_be_bytes));
+    sandbox.write("app/4.fsql", b"define table \xA4\xA4");
+    sandbox.write("app/5.fsql", b"\xFF\xFEa");
+    sandbox.write("app/6.fsql", "");
+    fs::File::create(sandbox.root().join("7.fsql"))
+        .unwrap()
+        .set_len(40 * 1024 * 1024)
+        .unwrap();
+    let report = sandbox.scan(&registry());
+    let codes: Vec<_> = report
+        .gaps
+        .iter()
+        .map(|g| (g.file.as_str(), g.code.as_str()))
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            ("4.fsql", "unsupported_encoding"),
+            ("5.fsql", "unsupported_encoding"),
+            ("7.fsql", "too_large"),
+        ]
+    );
+    let names = sandbox.graph().objects;
+    assert!(names.iter().any(|o| o.name == "orders"));
+    assert!(names.iter().any(|o| o.name == "ordersé"));
+}
+
+#[cfg(unix)]
+#[test]
+fn given_links_then_never_leave_the_source() {
+    use std::os::unix::fs::symlink;
+    let sandbox = Sandbox::new();
+    sandbox.write("app/real/a.fsql", "define table orders");
+    sandbox.write("outside/secret.fsql", "define table secret");
+    let root = sandbox.root();
+    symlink(root.join("real"), root.join("again")).unwrap();
+    symlink(&root, root.join("real/loop")).unwrap();
+    symlink(sandbox.0.join("outside"), root.join("out")).unwrap();
+    symlink(sandbox.0.join("outside/secret.fsql"), root.join("s.fsql")).unwrap();
+    symlink("nowhere", root.join("notes.txt")).unwrap();
+    let report = sandbox.scan(&registry());
+    let codes: Vec<_> = report
+        .gaps
+        .iter()
+        .map(|g| (g.file.as_str(), g.code.as_str()))
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            ("out", "link_not_followed"),
+            ("s.fsql", "link_not_followed")
+        ]
+    );
+    let graph = sandbox.graph();
+    assert!(graph.objects.iter().all(|o| o.name != "secret"));
+    assert_eq!(report.sources[0].files, 1);
+}
+
+#[test]
+fn given_missing_source_then_fail_and_keep_the_last_snapshot() {
+    let sandbox = Sandbox::new();
+    sandbox.write("db/t.fsql", "define table orders");
+    sandbox.add("db", "db");
+    sandbox.scan(&registry());
+    let before = sandbox.graph();
+    fs::remove_dir_all(sandbox.0.join("db")).unwrap();
+    let error = scan(&sandbox.open(), &registry()).unwrap_err();
+    assert_eq!(error.code, "missing_path");
+    assert!(error.message.contains("nex relocate db"), "{error}");
+    assert_eq!(sandbox.graph(), before);
+}
+
+#[test]
+fn given_failed_or_inconsistent_analyzer_then_publish_nothing() {
+    let sandbox = Sandbox::new();
+    sandbox.write("app/a.fcode", "fn a\n");
+    sandbox.scan(&registry());
+    let before = sandbox.graph();
+    let cases: [(&str, Behaviour); 9] = [
+        ("synthetic", |_| Err(Error::new("synthetic", "stopped"))),
+        ("invalid_analysis", |_| Ok(vec![])),
+        ("invalid_analysis", |_| Ok(vec![Analysis::default()])),
+        ("invalid_analysis", |u| {
+            changed(u, |a| a.database_kind = "fakedb".into())
+        }),
+        ("invalid_analysis", |u| {
+            changed(u, |a| a.definitions[0].line = 9)
+        }),
+        ("invalid_analysis", |u| {
+            changed(u, |a| a.definitions[0].line = 0)
+        }),
+        ("invalid_analysis", |u| {
+            changed(u, |a| {
+                a.definitions[0].kind = "FunctionDeclarationSyntax".into()
+            })
+        }),
+        ("invalid_analysis", |u| {
+            changed(u, |a| a.definitions[0].name.clear())
+        }),
+        ("invalid_analysis", |u| {
+            changed(u, |a| {
+                a.fragments.push(Fragment {
+                    from: Some(1),
+                    text: String::new(),
+                    database_kind: None,
+                    parameters: String::new(),
+                    lines: vec![1],
+                })
+            })
+        }),
+    ];
+    for (code, behaviour) in cases {
+        let mut registry = Registry::default();
+        registry.register(Box::new(Scripted(behaviour))).unwrap();
+        let error = scan(&sandbox.open(), &registry).unwrap_err();
+        assert_eq!(error.code, code, "{error}");
+        assert_eq!(sandbox.graph(), before);
+    }
+}
+
+fn changed(units: &[Unit], change: fn(&mut Analysis)) -> Result<Vec<Analysis>> {
+    let mut results: Vec<_> = units.iter().map(code_unit).collect();
+    change(&mut results[0]);
+    Ok(results)
+}

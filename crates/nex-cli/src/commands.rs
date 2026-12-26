@@ -1,6 +1,7 @@
 //! Workspace commands: read arguments, call the settings service, print its report.
 
 use nex_core::error::{Error, Result};
+use nex_core::scan::{scan, ScanReport};
 use nex_core::workspace::{Approval, SourceInfo, Status, Workspace};
 use serde_json::to_string as json;
 use std::ffi::OsString;
@@ -14,7 +15,11 @@ const USAGE: &str = "Usage:
   nex relocate <source> <new-path> [--allow-external] [--json]
   nex remove <source> [--json]
   nex bind <source> <database> [--json]
-  nex doctor [--json]";
+  nex doctor [--json]
+  nex scan [--json]";
+
+/// Lines of gaps in the text output. `--json` has all of them.
+const SHOWN_GAPS: usize = 20;
 
 pub struct Report {
     pub json: String,
@@ -110,7 +115,11 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
                 ..report(json(&diagnosis), lines.join("\n"))?
             })
         }
-        ("add" | "relocate" | "sources" | "remove" | "bind" | "doctor", _) => {
+        ("scan", []) => {
+            let result = scan(&open()?, &nex_analyzers::registry()?)?;
+            report(json(&result), scanned(&result))
+        }
+        ("add" | "relocate" | "sources" | "remove" | "bind" | "doctor" | "scan", _) => {
             Err(usage(format!("wrong number of values for {command}")))
         }
         ("", _) => Err(usage("a command is required")),
@@ -206,6 +215,46 @@ fn line(source: &SourceInfo) -> String {
         line += "  [missing]";
     }
     line
+}
+
+fn scanned(report: &ScanReport) -> String {
+    let gaps = &report.gaps;
+    let mut lines = vec![format!(
+        "Snapshot {}: {} objects, {} relations, {} gaps",
+        report.snapshot,
+        report.objects,
+        report.edges,
+        gaps.len()
+    )];
+    for source in &report.sources {
+        lines.push(format!("{}  {} files analyzed", source.alias, source.files));
+    }
+    for analyzer in &report.analyzers {
+        // Only worth a line when files or SQL were actually left out because of it.
+        if let Some(reason) = &analyzer.reason {
+            let missed = gaps
+                .iter()
+                .filter(|gap| gap.code == "no_analyzer" && gap.detail == *reason)
+                .count();
+            if missed > 0 {
+                lines.push(format!("{}  not analyzed: {reason}", analyzer.language));
+            }
+        }
+    }
+    if !gaps.is_empty() {
+        lines.push("Gaps (dependencies that could not be confirmed):".into());
+    }
+    for gap in gaps.iter().take(SHOWN_GAPS) {
+        lines.push(format!(
+            "  {}  {}:{}  {}: {}",
+            gap.source, gap.file, gap.line, gap.code, gap.detail
+        ));
+    }
+    if gaps.len() > SHOWN_GAPS {
+        let more = gaps.len() - SHOWN_GAPS;
+        lines.push(format!("  ... {more} more; use --json to list all"));
+    }
+    lines.join("\n")
 }
 
 fn report(json: serde_json::Result<String>, text: String) -> Result<Report> {

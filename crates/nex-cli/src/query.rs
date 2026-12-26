@@ -1,3 +1,4 @@
+use nex_core::resolve::{parse_object, split_alias};
 use nex_core::{config::Config, latest_graph, workspace::Workspace, Graph, Query};
 use std::{env, ffi::OsString, io};
 
@@ -8,19 +9,31 @@ fn usage() -> io::Error {
     )
 }
 
+/// Accepts a full ID or `[alias::][schema.]name`, written like in `nex_core::resolve`.
 fn resolve(graph: &Graph, config: &Config, value: &str) -> io::Result<String> {
     if graph.objects.iter().any(|o| o.id() == value) {
         return Ok(value.to_owned());
     }
-    let qualified = value
-        .split_once("::")
-        .map(|(key, name)| (config.id_of(key).unwrap_or(key), name));
+    let (source, name) = match split_alias(value) {
+        Ok((alias, name)) => (alias.map(|a| config.id_of(a).unwrap_or(a)), name),
+        Err(_) => (None, value),
+    };
+    let database = parse_object(name);
     let mut matches = graph.objects.iter().filter(|o| {
-        o.matches_name(value)
-            || qualified.is_some_and(|(source, name)| o.source == source && o.matches_name(name))
+        let here = source.is_none_or(|source| o.source == source);
+        if o.database_kind.is_empty() {
+            // Names in code may contain `::` themselves.
+            return o.name == value || (here && o.name == name);
+        }
+        let named =
+            |(schema, name): &(Option<String>, String)| o.matches_name(schema.as_deref(), name);
+        here && database.as_ref().is_some_and(named)
     });
     let Some(object) = matches.next() else {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "unknown object"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("unknown object {value:?}; use [alias::][schema.]name and write [a.b] for a name that contains a dot"),
+        ));
     };
     if matches.next().is_some() {
         return Err(io::Error::new(

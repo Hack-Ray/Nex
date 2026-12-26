@@ -5,12 +5,11 @@
 //!   object is not there the answer is `NotFound`, never another database.
 //! - Without a binding the answer is at best `Ambiguous`, even for one candidate:
 //!   the right database may simply not have been added yet.
-//! - Without a schema SQL Server tries the caller's default schema, which is unknown
-//!   here, and then `dbo`. Only a sole match in `dbo` is therefore certain.
+//! - Without a schema the database tries the caller's default schema, which is unknown
+//!   here, and then its general default (`dbo` in SQL Server). Only a sole match in
+//!   that general default is therefore certain.
 //!
-//! Names are compared by Unicode lowercase, like SQL Server's usual case-insensitive
-//! collations. Other collation rules (accents, width, Turkish i) are not modelled. In
-//! a case-sensitive database, names that differ only by case are reported as ambiguous.
+//! The rules of each database, not this module, decide which names are equal.
 //! `database.schema.name` is rejected, because the physical database name of a source
 //! is not known. A reference written inside a database's own scripts gets no special
 //! treatment; an analyzer that knows the origin should qualify the name.
@@ -43,30 +42,8 @@ pub enum Resolution {
     NotFound,
 }
 
-struct SqlServer;
-impl crate::DatabaseRules for SqlServer {
-    fn kind(&self) -> &str {
-        "sqlserver"
-    }
-    fn default_schema(&self) -> &str {
-        "dbo"
-    }
-    fn normalize(&self, id: &str) -> String {
-        id.to_lowercase()
-    }
-}
-
-/// `from` is the alias or ID of the source that contains the reference.
-pub fn resolve(
-    config: &Config,
-    from: &str,
-    name: &str,
-    candidates: &[Candidate],
-) -> Result<Resolution> {
-    resolve_with_rules(config, from, name, candidates, |_| &SqlServer)
-}
-
-/// Select identifier rules by exact source ID, including for unbound searches.
+/// `from` is the alias or ID of the source that contains the reference. `rules_for`
+/// selects the identifier rules by exact source ID, including for unbound searches.
 pub fn resolve_with_rules<'a>(
     config: &Config,
     from: &str,
@@ -110,11 +87,11 @@ pub fn resolve_with_rules<'a>(
         }
         only_default &= same(&candidate.schema, rules.default_schema());
         matches.push(Match {
-            qualified: format!(
-                "{}::{}.{}",
-                config.name(&candidate.source),
-                quote(&candidate.schema),
-                quote(&candidate.name)
+            qualified: qualify(
+                config,
+                &candidate.source,
+                &candidate.schema,
+                &candidate.name,
             ),
             source: candidate.source.clone(),
         });
@@ -129,7 +106,14 @@ pub fn resolve_with_rules<'a>(
     })
 }
 
-fn split_alias(name: &str) -> Result<(Option<&str>, &str)> {
+/// The printed form of an object, which is valid input again.
+pub fn qualify(config: &Config, source: &str, schema: &str, name: &str) -> String {
+    let source = config.name(source);
+    format!("{source}::{}.{}", quote(schema), quote(name))
+}
+
+/// Split `alias::object`. The object part is returned as written.
+pub fn split_alias(name: &str) -> Result<(Option<&str>, &str)> {
     match name.split_once("::") {
         // `::` inside brackets or quotes belongs to the identifier.
         Some((alias, object)) if !alias.contains(['[', '"']) => {
@@ -144,7 +128,7 @@ fn split_alias(name: &str) -> Result<(Option<&str>, &str)> {
 }
 
 /// `name` or `schema.name`, with optional `[...]` or `"..."` around each part.
-fn parse_object(text: &str) -> Option<(Option<String>, String)> {
+pub fn parse_object(text: &str) -> Option<(Option<String>, String)> {
     let (first, rest) = parse_part(text)?;
     if rest.is_empty() {
         return Some((None, first));
@@ -180,7 +164,7 @@ fn parse_part(text: &str) -> Option<(String, &str)> {
     None
 }
 
-fn quote(part: &str) -> String {
+pub(crate) fn quote(part: &str) -> String {
     let plain = part
         .chars()
         .all(|c| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '$'));

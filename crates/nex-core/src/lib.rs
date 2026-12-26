@@ -3,15 +3,21 @@ mod graph;
 pub use graph::{Query, Step};
 pub use nex_store::{publish, read, DatabaseRules, Edge, Gap, Graph, Object};
 
+pub mod analysis;
 pub mod config;
+pub mod contract;
 pub mod error;
+mod files;
 pub mod resolve;
+pub mod scan;
 pub mod workspace;
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// A step that `init` runs on the new workspace. Analyzers of source files implement
+/// [`analysis::SourceAnalyzer`] and run in [`scan::scan`].
 pub trait Analyzer {
     /// Return objects, resolved edges with file/line evidence and unresolved gaps.
     fn run(&self, root: &Path) -> io::Result<Graph>;
