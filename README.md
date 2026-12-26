@@ -6,17 +6,50 @@ Nex 是從 XScanner 2.0 延伸的本機依賴分析工具。第一個目標是�
 
 ## Nex 開發計畫
 
-以下為預定介面。Rust 版尚未發布，現有使用者請繼續使用 `xscanner` 和 `.xscanner/`。
+Rust 版尚未發布，現有使用者請繼續使用 `xscanner` 和 `.xscanner/`。從原始碼建置後，目前可以設定工作區與來源。掃描、查詢和 MCP 仍是預定介面。
 
-### 從一張表追到呼叫端
+### 設定來源（已可使用）
 
-假設 Client、Server 和 DDL 分別放在三個 Git repository。在 Client 執行 `nex init`，工具會先分析本機專案。遇到缺少的引用時，再引導你選擇其他來源。以下示範手動加入來源的等價操作。
+假設 Client、Server 和 DDL 分別放在三個 Git repository。在 Client 執行：
 
 ```sh
 nex init
-nex add ../Server --as server
-nex add ../Database --as db
+nex add ../Server --as server --allow-external
+nex add ../Database --as db --allow-external
 nex bind server db
+nex sources
+nex doctor
+```
+
+`nex sources` 的輸出（合成範例）
+
+```text
+local  /work/Client
+server  /work/Server  -> db  [external]
+db  /work/Database  [external]
+```
+
+| 指令 | 用途 |
+| --- | --- |
+| `nex init` | 建立或沿用工作區。執行的專案本身就是來源，別名固定為 `local` |
+| `nex add <路徑> --as <別名>` | 加入來源。同一個資料夾只能加入一次 |
+| `nex sources` | 列出來源、實際路徑與綁定 |
+| `nex relocate <來源> <新路徑>` | 資料夾搬移後更新路徑，保留 ID 與綁定 |
+| `nex remove <來源>` | 移除設定與相關綁定，不刪除來源的檔案 |
+| `nex bind <來源> <資料庫來源>` | 指定來源使用的資料庫。每個來源一個，再次執行會改用新的資料庫 |
+| `nex doctor` | 檢查遺失或重複的路徑與損壞的綁定，並提示修正指令。不修改設定，有問題時結束碼不是 0 |
+
+- **外部路徑** 位於工作區以外的資料夾需要核准。在終端機執行會詢問，預設為否。腳本或 `--json` 不會等待輸入，請確認路徑後加上 `--allow-external`。
+- **別名** 可使用文字、數字、`-`、`_`、`.`，不分大小寫，不可重複。
+- **JSON** 每個指令都支援 `--json`。失敗時輸出含 `error` 代碼的 JSON，結束碼不是 0。
+- **設定檔** 內容在 `.nex/config.toml`，手動加入的註解會保留，但附在被移除項目上的註解會一併移除。遇到不認識的版本或欄位時會停止，不覆寫檔案。
+- **同名物件** 未綁定時一律列為候選，只有一個候選也不自動採用。綁定後只在該資料庫尋找，找不到就回報找不到。`db::dbo.Orders` 可直接指定來源。這項規則已有測試，等分析器與查詢指令完成後才會出現在輸出中。
+
+### 從一張表追到呼叫端
+
+以下為預定介面。工具會先分析本機專案，遇到缺少的引用時，再引導你選擇其他來源。來源設定完成後即可反查：
+
+```sh
 nex refs db::dbo.Orders --depth 3
 ```
 
@@ -26,7 +59,7 @@ nex refs db::dbo.Orders --depth 3
 | --- | --- | --- | --- |
 | 1 | db · dbo.SaveOrder | 寫入 dbo.Orders | SaveOrder.sql:5 |
 | 2 | server · OrderService.Save | 執行 dbo.SaveOrder | OrderService.cs:14 |
-| 3 | client · Checkout.Submit | 呼叫 OrderService.Save | Checkout.cs:9 |
+| 3 | local · Checkout.Submit | 呼叫 OrderService.Save | Checkout.cs:9 |
 
 同名資料庫物件會列出候選。動態 SQL 等無法確認的引用會標記為分析缺口。查不到呼叫端時，請先確認來源是否齊全、索引是否過期。
 
@@ -34,8 +67,7 @@ nex refs db::dbo.Orders --depth 3
 
 | 預定指令 | 用途 |
 | --- | --- |
-| `nex status` / `nex sources` | 查看工作區、各來源版本及索引狀態 |
-| `nex doctor` | 補齊缺少的來源或修正綁定 |
+| `nex status` | 查看工作區、各來源版本及索引狀態 |
 | `nex scan --jobs 2` | 限制並行分析數，更新本機索引 |
 | `nex deps` / `nex refs` | 查詢指定物件依賴誰、誰引用它 |
 | `nex path` / `nex explain` | 追蹤路徑並查看證據 |

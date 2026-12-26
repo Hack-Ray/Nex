@@ -41,7 +41,6 @@ name = "nex-cli"
 version = "0.1.0"
 dependencies = [
  "nex-core",
- "serde",
  "serde_json",
 ]
 
