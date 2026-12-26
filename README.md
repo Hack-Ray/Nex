@@ -92,7 +92,7 @@ Unconfirmed:
 - **資料庫名稱** `Demo.dbo.Orders` 只對應以 `USE Demo` 或 `CREATE TABLE Demo.dbo.Orders` 等寫法確認建立在 `Demo` 的物件，否則列為缺口。同一來源的物件最好全部都寫同一個 `USE`，或全部不寫，兩者都視為同一個資料庫。寫法混合或有多個資料庫時，同名物件會分開記錄。沒寫資料庫的引用只對應同樣沒寫資料庫的物件，其他資料庫也有同名物件時列為缺口。
 - **略過** 不讀取 `.git`、`.nex`、`.xscanner`、`bin`、`obj` 與 `node_modules`，也不跟隨連結。來源包含另一個來源時，每個檔案只分析一次。
 - **檔案** 支援 UTF-8，以及有 BOM 的 UTF-16。其他編碼與超過 32 MiB 的檔案會列為缺口。
-- **失敗** 來源遺失、設定損壞或 worker 中斷時不發布，上一份快照仍可查詢。`.nex/index.db` 損壞時會另建新的索引，舊檔改名為 `index.db.damaged`，原有快照無法再用。沒有設定也找不到 worker 時仍會發布，該語言的檔案全部列為缺口。`NEX_SQL_WORKER` 或 `NEX_CSHARP_WORKER` 指向不存在的檔案時直接失敗。
+- **失敗** 來源遺失、設定損壞或 worker 中斷時不發布，上一份快照仍可查詢。`.nex/index.db` 損壞時會另建新的索引，舊檔改名為 `index.db.damaged`，原有快照無法再用。無法判斷是否損壞時會停止並提示處理方式。索引被鎖定、磁碟已滿或權限不足不算損壞，排除後再掃描即可。沒有設定也找不到 worker 時仍會發布，該語言的檔案全部列為缺口。`NEX_SQL_WORKER` 或 `NEX_CSHARP_WORKER` 指向不存在的檔案時直接失敗。
 - **名稱寫法** 資料庫物件的查詢接受 `Orders`、`dbo.Orders`、`[dbo].[Orders]` 與 `db::dbo.Orders`。名稱含有 `.` 時要加方括號，例如 `dbo.[Order.Lines]`。名稱中的換行等控制字元在終端顯示為 `\n`、`\u{1b}`，JSON 保留原值。
 
 #### C# 專案
@@ -157,7 +157,7 @@ db  outdated  commit ffff3bd48bc5, 3 uncommitted
 
 - **狀態** `current` 表示索引與檔案一致，`outdated` 表示需要重新掃描，`offline` 表示資料夾打不開或變成空的，`not scanned` 表示快照中沒有這個來源。
 - **未提交** 包含已修改、已刪除與未追蹤的檔案，清單在 `nex status --json`。只有提交而內容相同時，索引仍是 `current`。
-- **Git** 不是必要條件。沒有 repository、沒有安裝 Git，或 Git 因擁有者不同而拒絕讀取時，仍以檔案內容判斷。nex 不寫入來源的 repository，也不執行其中設定的 hook、filter 或 fsmonitor。使用 Git LFS 等 filter 的檔案可能多列為未提交。
+- **Git** 不是必要條件。沒有 repository、沒有安裝 Git，Git 因擁有者不同而拒絕讀取，或超過 60 秒沒有回應時，仍以檔案內容判斷。只使用 `PATH` 中絕對路徑的 `git`。nex 不寫入來源的 repository，也不執行其中設定的 hook、filter 或 fsmonitor。使用 Git LFS 等 filter 的檔案可能多列為未提交。
 
 ### 修改會影響誰（已可使用）
 
@@ -189,13 +189,13 @@ added  db::dbo.archiveorder  procs/ArchiveOrder.sql:1
 | `deleted` | 快照中的舊圖 |
 | `added` | 目前檔案的新圖 |
 | `modified` | 兩張圖的聯集，以 `old`、`new`、`both` 標明 |
-| `unconfirmed` | 兩張圖的聯集。無法確認是否已刪除或變動，並附上原因 |
+| `unconfirmed` | 物件所在的圖。無法確認是否已刪除或變動，並附上原因 |
 
 - **修改** 物件的內容不同就算修改，只有註解、空白或位置不同則不算。檔案中不屬於任何物件的內容改變時，例如 `using` 或常數，該檔案的物件都列為可能受影響（`surroundings`）。內容相同但使用的物件不同時也算（`relations`），例如改了綁定。
 - **簽章** 方法改名或改參數後是另一個物件，舊的列為 `deleted`，新的列為 `added`。
 - **選項** `--base <快照>` 指定較早的快照，`--depth <n>` 限制距離，預設不限。重新掃描後最近的快照已包含修改，要改用 `--base`。可用的編號列在 `nex status`。
 - **保留數量** 保留最近 10 份不同的快照。沒有變動的掃描只更新編號，不佔用名額，舊編號仍可用於 `--base`。舊版 nex 建立的快照可以查詢，但不能當作基準，請先重新掃描。
-- **不算刪除** 來源離線、從設定移除、檔案無法讀取、語法錯誤或缺少 worker 時，相關物件不會列為 `deleted`，原因列在 `Unconfirmed`。離線來源的呼叫端仍從舊圖列出，標為 `old`。方法移進停用的 `#if` 時也列為 `unconfirmed`，因為 nex 沒有分析那一段。
+- **不算刪除** 來源離線、從設定移除、檔案無法讀取、語法錯誤或缺少 worker 時，相關物件不會列為 `deleted`，原因列在 `Unconfirmed`。離線來源的呼叫端仍從舊圖列出，標為 `old`。方法移進停用的 `#if` 時也列為 `unconfirmed`，因為 nex 沒有分析那一段。資料夾改成獨立來源而檔案仍在時列為 `moved_source`。
 - **無法比對** C# 檔案互相影響。有檔案不能分析，或來源離線、新加入時，使用的物件因此不同的方法列為 `unconfirmed`，不直接算修改。含有停用的 `#if` 或沒有專案編譯的檔案不影響其他內容的比對。只要有無法確認的部分，就不會顯示 `No object changed`，JSON 的 `complete` 為 `false`。
 - **查不到的使用者** 常數與型別不是圖中的物件。它們改變時會列為 `untraced`，請另外確認其他檔案是否使用。
 

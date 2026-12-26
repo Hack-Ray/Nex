@@ -126,6 +126,10 @@ pub fn init(start: &Path, analyzers: &[&dyn Analyzer]) -> io::Result<InitReport>
 
 pub fn latest_graph(start: &Path) -> io::Result<Graph> {
     let root = find_root(start)?;
-    let (_, graph) = nex_store::latest(&root).map_err(io::Error::other)?;
+    let (_, graph) =
+        nex_store::latest(&root).map_err(|error| match nex_store::is_damaged(&error) {
+            true => io::Error::other(status::unreadable(error).message),
+            false => io::Error::other(error),
+        })?;
     Ok(graph)
 }

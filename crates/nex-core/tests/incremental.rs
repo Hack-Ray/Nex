@@ -254,6 +254,55 @@ fn a_broken_index_is_replaced_and_kept_aside() {
     }
 }
 
+/// Parts of the file are lost, or rows no longer fit together. Reading can still work then,
+/// and only storing the next snapshot fails.
+#[test]
+fn an_index_that_is_partly_broken_is_replaced() {
+    let sandbox = Sandbox::shop("partly");
+    sandbox.scan();
+    sandbox.write("db/new.sql", "proc New\nuses Save\nuses Nothing\n");
+    sandbox.scan();
+    let expected = sandbox.graph();
+    let index = sandbox.root().join(".nex/index.db");
+    let restore = |bytes: &[u8]| {
+        for name in ["index.db-wal", "index.db-shm", "index.db.damaged"] {
+            let _ = fs::remove_file(index.with_file_name(name));
+        }
+        fs::write(&index, bytes).unwrap();
+    };
+    let intact = fs::read(&index).unwrap();
+    let mut rebuilt = 0;
+    let mut check = |name: &str| {
+        let report = scan(&sandbox.open(), &sandbox.registry());
+        let report = report.unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(sandbox.graph(), expected, "{name}");
+        let aside = index.with_file_name("index.db.damaged").exists();
+        assert_eq!(aside, report.rebuilt, "{name}");
+        rebuilt += usize::from(report.rebuilt);
+    };
+    const PAGE: usize = 4096;
+    assert_eq!(intact.len() % PAGE, 0);
+    for page in 1..intact.len() / PAGE {
+        for source in [None, Some(page - 1)] {
+            let mut bytes = intact.clone();
+            let place = page * PAGE;
+            match source {
+                None => bytes[place..place + PAGE].fill(0),
+                Some(other) => bytes.copy_within(other * PAGE..(other + 1) * PAGE, place),
+            }
+            restore(&bytes);
+            check(&format!("page {page}, {source:?}"));
+        }
+    }
+    restore(&intact);
+    sqlite(
+        &sandbox,
+        "PRAGMA foreign_keys = OFF; UPDATE versions SET snapshot = 3 WHERE snapshot = 1",
+    );
+    check("rows that do not fit together");
+    assert!(rebuilt > 10, "{rebuilt}");
+}
+
 /// The library changes while the analyzer reads it. The hash from before belongs to
 /// another file then.
 #[test]

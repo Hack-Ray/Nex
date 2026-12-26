@@ -29,6 +29,10 @@ const BATCH_BYTES: usize = 16 * 1024 * 1024;
 /// Change it when saved analyses of this nex must not be used by the next one.
 const SAVED_FORMAT: &str = "nex analysis 2";
 
+/// What the user can do when nex cannot tell whether the index is broken.
+pub(crate) const REPAIR: &str =
+    "\n  fix: if this stays, delete .nex/index.db and run `nex scan`; its snapshots are lost then";
+
 /// Stands for the identity of an analyzer that cannot run.
 pub(crate) const UNAVAILABLE: &str = "unavailable";
 
@@ -137,14 +141,22 @@ fn run(workspace: &Workspace, registry: &Registry, full: bool) -> Result<ScanRep
         analyses: &found.analyses,
     };
     let publish = || nex_store::publish_version(workspace.root(), &publication, || false);
-    let failed = |e: &dyn std::fmt::Display| {
-        Error::new("publish_failed", format!("nothing was published: {e}"))
+    let failed = |e: &nex_store::StoreError| {
+        let hint = if nex_store::is_temporary(e) {
+            ""
+        } else {
+            REPAIR
+        };
+        Error::new(
+            "publish_failed",
+            format!("nothing was published: {e}{hint}"),
+        )
     };
     let mut rebuilt = false;
     let snapshot = match publish() {
         Err(error) if nex_store::is_damaged(&error) => {
-            nex_store::set_aside(workspace.root()).map_err(|e| failed(&e))?;
-            rebuilt = true;
+            rebuilt = nex_store::set_aside(workspace.root())
+                .map_err(|e| Error::new("publish_failed", format!("nothing was published: {e}")))?;
             publish()
         }
         result => result,

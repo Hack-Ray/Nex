@@ -5,7 +5,7 @@ use crate::analysis::Registry;
 use crate::compare::{self, FileChange, Paths};
 use crate::error::{Error, Result};
 use crate::repository::Revision;
-use crate::scan::{analyzers, source_version, Listed};
+use crate::scan::{analyzers, source_version, Listed, REPAIR};
 use crate::workspace::Workspace;
 use nex_store::{SourceVersion, Version};
 use serde::Serialize;
@@ -88,10 +88,14 @@ pub(crate) const EMPTY: &str = "the folder is empty but had files; it may not be
 
 pub(crate) fn unreadable(error: nex_store::StoreError) -> Error {
     if nex_store::is_damaged(&error) {
-        let message = ".nex/index.db is damaged; `nex scan` makes a new one";
-        return Error::new("damaged_index", message);
+        let message = ".nex/index.db is damaged; `nex scan` repairs or replaces it";
+        return Error::new("damaged_index", format!("{message}{REPAIR}"));
     }
-    Error::new("unreadable_index", format!(".nex/index.db: {error}"))
+    let hint = match nex_store::is_temporary(&error) {
+        true => "",
+        false => REPAIR,
+    };
+    Error::new("unreadable_index", format!(".nex/index.db: {error}{hint}"))
 }
 
 pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport> {

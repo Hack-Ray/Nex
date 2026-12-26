@@ -1,7 +1,7 @@
 use nex_store::{
-    history, initialize, is_damaged, latest, latest_version, publish, publish_version, read,
-    set_aside, snapshot, Analyses, DefinedAt, Edge, FileVersion, Graph, Object, Publication, Saved,
-    SourceVersion, Version, KEPT,
+    history, initialize, is_damaged, is_temporary, latest, latest_version, publish,
+    publish_version, read, set_aside, snapshot, Analyses, DefinedAt, Edge, FileVersion, Graph,
+    Object, Publication, Saved, SourceVersion, Version, KEPT,
 };
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -236,13 +236,62 @@ fn only_a_broken_index_is_set_aside() {
     let root = &folder.0;
     save(root, "a", &[], &[]);
     // Another process already replaced it.
-    set_aside(root).unwrap();
+    assert!(!set_aside(root).unwrap());
     assert_eq!(latest(root).unwrap().1, graph("a"));
 
     let index = root.join(".nex/index.db");
     fs::write(&index, "not a database, whatever its name says").unwrap();
     assert!(is_damaged(&latest(root).unwrap_err()));
-    set_aside(root).unwrap();
+    assert!(set_aside(root).unwrap());
     assert!(!index.exists());
     assert_eq!(save(root, "b", &[], &[]), 1);
+}
+
+/// A lock, a full disk or missing rights go away again. The index must survive them.
+#[test]
+fn only_errors_of_the_content_count_as_damage() {
+    use rusqlite::{ffi, Error};
+    let error = |code| Error::SqliteFailure(ffi::Error::new(code), None);
+    for code in [
+        ffi::SQLITE_BUSY,
+        ffi::SQLITE_LOCKED,
+        ffi::SQLITE_FULL,
+        ffi::SQLITE_PERM,
+        ffi::SQLITE_READONLY,
+        ffi::SQLITE_CANTOPEN,
+        ffi::SQLITE_IOERR,
+        ffi::SQLITE_NOMEM,
+    ] {
+        assert!(
+            !is_damaged(&error(code)) && is_temporary(&error(code)),
+            "{code}"
+        );
+    }
+    for code in [
+        ffi::SQLITE_CORRUPT,
+        ffi::SQLITE_NOTADB,
+        ffi::SQLITE_CONSTRAINT,
+    ] {
+        assert!(
+            is_damaged(&error(code)) && !is_temporary(&error(code)),
+            "{code}"
+        );
+    }
+    // Neither is certain, so nex only tells what to do.
+    let unknown = error(ffi::SQLITE_ERROR);
+    assert!(!is_damaged(&unknown) && !is_temporary(&unknown));
+
+    let folder = folder("locked");
+    let root = &folder.0;
+    save(root, "a", &[], &[]);
+    let other = Connection::open(root.join(".nex/index.db")).unwrap();
+    other
+        .execute_batch(
+            "PRAGMA locking_mode = EXCLUSIVE; PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE",
+        )
+        .unwrap();
+    assert!(is_temporary(&latest(root).unwrap_err()));
+    assert!(set_aside(root).is_err());
+    drop(other);
+    assert_eq!(latest(root).unwrap().1, graph("a"));
 }

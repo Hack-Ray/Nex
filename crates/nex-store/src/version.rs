@@ -406,23 +406,44 @@ impl Analyses {
     }
 }
 
-/// Whether the database file itself is broken, so that trying again cannot help.
+/// Whether the content of the database is broken, so that trying again cannot help. nex
+/// only stores what fits together, so a violated constraint comes from earlier rows.
 pub fn is_damaged(error: &Error) -> bool {
+    let code = error.sqlite_error_code();
     matches!(
-        error.sqlite_error_code(),
-        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+        code,
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase | ErrorCode::ConstraintViolation)
+    ) || matches!(
+        error,
+        Error::FromSqlConversionFailure(..)
+            | Error::IntegralValueOutOfRange(..)
+            | Error::InvalidColumnType(..)
+            | Error::Utf8Error(..)
     )
 }
 
-/// Move a broken database to `.nex/index.db.damaged`. Another process may have done that
-/// already, so look again first.
-pub fn set_aside(root: &Path) -> io::Result<()> {
+/// Whether the reason is outside of the database: another process uses it, the disk is full,
+/// or it may not be read or written.
+pub fn is_temporary(error: &Error) -> bool {
+    let code = error.sqlite_error_code();
+    let unknown = matches!(code, None | Some(ErrorCode::Unknown));
+    !unknown && !is_damaged(error)
+}
+
+/// Read everything once. The result tells whether all rows are intact and fit together.
+fn is_intact(root: &Path) -> Result<bool> {
+    let db = connect(root, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let answer: String = db.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+    Ok(answer == "ok" && !db.prepare("PRAGMA foreign_key_check")?.exists([])?)
+}
+
+/// Move a broken database to `.nex/index.db.damaged` and return true. Another process may
+/// have done that already, so look again first and leave an intact one alone.
+pub fn set_aside(root: &Path) -> io::Result<bool> {
     let state = root.join(STATE_DIR);
     let _lock = Lock::acquire(&state.join("config.lock"))?;
-    let check = connect(root, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .and_then(|db| db.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0)));
-    match check {
-        Ok(answer) if answer == "ok" => return Ok(()),
+    match is_intact(root) {
+        Ok(true) => return Ok(false),
         Err(error) if !is_damaged(&error) => return Err(io::Error::other(error)),
         _ => {}
     }
@@ -432,5 +453,6 @@ pub fn set_aside(root: &Path) -> io::Result<()> {
             _ => {}
         }
     }
-    fs::rename(state.join("index.db"), state.join("index.db.damaged"))
+    fs::rename(state.join("index.db"), state.join("index.db.damaged"))?;
+    Ok(true)
 }
