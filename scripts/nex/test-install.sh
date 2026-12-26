@@ -135,20 +135,27 @@ healthy "after a repair"
 
 # A worker that cannot load one of its libraries must not blame the file that needed it.
 unchanged() {
-    [ "$(cksum <"$root/project/.nex/index.db")" = "$before" ] || fail "$1: the index has changed"
+    [ "$(cksum <"$root/$folder/.nex/index.db")" = "$before" ] || fail "$1: the index has changed"
 }
-before=$(cksum <"$root/project/.nex/index.db")
-for library in System.Runtime.Numerics System.Xml.ReaderWriter System.IO.MemoryMappedFiles; do
+# The last one is needed by both workers, so it takes a project without C# to see the other.
+mkdir -p "$root/scripts/.git"
+echo 'CREATE TABLE dbo.Orders (Id int)' >"$root/scripts/orders.sql"
+(cd "$root/scripts" && "$nex" init && "$nex" scan) >/dev/null || fail "scripts alone cannot be scanned"
+for library in System.Runtime.Numerics System.Xml.ReaderWriter System.IO.MemoryMappedFiles System.Text.RegularExpressions; do
+    folder=project
+    [ "$library" != System.Text.RegularExpressions ] || folder=scripts
+    before=$(cksum <"$root/$folder/.nex/index.db")
     file=$(echo "$share"/versions/*/$library.dll)
     mv "$file" "$root/library"
-    if (cd "$root/project" && "$nex" scan) >/dev/null 2>&1; then fail "scan without $library"; fi
+    if (cd "$root/$folder" && "$nex" scan) >/dev/null 2>&1; then fail "scan without $library"; fi
     unchanged "scan without $library"
     echo damaged >"$file"
-    if (cd "$root/project" && "$nex" scan) >/dev/null 2>"$root/error"; then fail "scan with a damaged $library"; fi
+    if (cd "$root/$folder" && "$nex" scan) >/dev/null 2>"$root/error"; then fail "scan with a damaged $library"; fi
     grep -q 'a library that belongs to nex cannot be loaded' "$root/error" || fail "unclear message: $(cat "$root/error")"
     unchanged "scan with a damaged $library"
     mv "$root/library" "$file"
 done
+folder=project
 healthy "after damaged libraries"
 
 # A worker that has started, but gets its files only when the test says so.
