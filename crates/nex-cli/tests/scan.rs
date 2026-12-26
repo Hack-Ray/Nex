@@ -1,0 +1,304 @@
+use serde_json::Value;
+use std::path::PathBuf;
+use std::process::{self, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{env, fs};
+
+const WORKER: &str = "NEX_SQL_WORKER";
+
+struct Sandbox(PathBuf);
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let sandbox = Self(env::temp_dir().join(format!("nex-scan-cli-{}-{id}", process::id())));
+        fs::create_dir_all(sandbox.0.join("Client")).unwrap();
+        fs::create_dir_all(sandbox.0.join("Database/procs")).unwrap();
+        sandbox.write("Database/tables.sql", TABLES);
+        sandbox.write("Database/procs/SaveOrder.sql", SAVE_ORDER);
+        sandbox.ok(&["init"], None);
+        let add = ["add", "../Database", "--as", "db", "--allow-external"];
+        sandbox.ok(&add, None);
+        sandbox
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        fs::write(self.0.join(path), text).unwrap();
+    }
+
+    fn run(&self, args: &[&str], worker: Option<&str>) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nex"));
+        command.env_remove(WORKER).envs(worker.map(|w| (WORKER, w)));
+        command
+            .current_dir(self.0.join("Client"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&str], worker: Option<&str>) -> String {
+        let out = self.run(args, worker);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+const TABLES: &str = "CREATE TABLE dbo.Orders (Id int, Total money)
+GO
+CREATE TABLE dbo.Audit (Id int)
+GO
+CREATE VIEW dbo.OpenOrders AS
+SELECT Id FROM dbo.Orders
+";
+
+const SAVE_ORDER: &str = "CREATE PROCEDURE dbo.SaveOrder @sql nvarchar(max) AS
+BEGIN
+  SELECT Id FROM dbo.OpenOrders
+  UPDATE o SET Total = 1
+  FROM dbo.Orders o
+  INSERT INTO [dbo].[Audit] (Id) SELECT Id FROM #recent
+  EXEC (@sql)
+  EXEC dbo.Missing
+END
+GO
+CREATE PROCEDURE dbo.SubmitOrder AS
+EXEC SaveOrder N''
+";
+
+#[test]
+fn given_no_worker_then_scan_reports_gaps_and_succeeds() {
+    let sandbox = Sandbox::new();
+    sandbox.write("Client/Shop.cs", "class Shop { }");
+    sandbox.write("Client/notes.txt", "text");
+    let text = sandbox.ok(&["scan"], None);
+    assert!(text.contains("db  0 files analyzed"), "{text}");
+    assert!(text.contains("tsql  2 not analyzed: "), "{text}");
+    assert!(!text.contains("tables.sql"), "{text}");
+    // An empty value is like none.
+    let report = sandbox.ok(&["scan", "--json"], Some(""));
+    let report: Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["snapshot"], 2);
+    assert_eq!(report["skipped"][".txt"], 1);
+    let gaps = report["gaps"].as_array().unwrap();
+    let files: Vec<_> = gaps.iter().map(|g| g["file"].as_str().unwrap()).collect();
+    assert_eq!(files, ["procs/SaveOrder.sql", "tables.sql", "Shop.cs"]);
+    assert!(gaps.iter().all(|g| g["code"] == "no_analyzer"));
+    assert!(!sandbox.run(&["scan", "extra"], None).status.success());
+}
+
+#[test]
+fn given_wrong_worker_path_then_scan_fails_and_keeps_the_snapshot() {
+    let sandbox = Sandbox::new();
+    sandbox.ok(&["scan"], None);
+    let index = sandbox.0.join("Client/.nex/index.db");
+    let before = fs::read(&index).unwrap();
+    // A file that does not exist, and a folder.
+    for path in [sandbox.0.join("nowhere"), sandbox.0.clone()] {
+        let out = sandbox.run(&["scan", "--json"], path.to_str());
+        assert!(!out.status.success());
+        let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(error["error"], "worker_not_found");
+        assert!(error["message"].as_str().unwrap().contains(WORKER));
+        assert_eq!(fs::read(&index).unwrap(), before);
+    }
+}
+
+/// Windows does not allow such file names.
+#[cfg(unix)]
+#[test]
+fn given_control_characters_in_names_then_only_json_keeps_them() {
+    let sandbox = Sandbox::new();
+    let name = "Client/a\nb\u{1b}[2K.sql";
+    fs::write(sandbox.0.join(name), b"\xFF").unwrap();
+    let link = sandbox.0.join("Client/x\nlocal  y\u{1b}[2K.sql");
+    std::os::unix::fs::symlink("nowhere", link).unwrap();
+    let json = sandbox.ok(&["scan", "--json"], None);
+    let report: Value = serde_json::from_str(&json).unwrap();
+    let gaps = report["gaps"].as_array().unwrap();
+    assert!(gaps.iter().any(|g| g["file"] == "a\nb\u{1b}[2K.sql"));
+    let text = sandbox.ok(&["scan"], None);
+    assert!(
+        !text.contains(|c: char| c.is_control() && c != '\n'),
+        "{text:?}"
+    );
+    let gap = r"  local  x\nlocal  y\u{1b}[2K.sql:1  link_not_followed: ";
+    assert!(text.lines().any(|line| line.starts_with(gap)), "{text}");
+}
+
+#[test]
+fn given_program_that_is_no_worker_then_scan_fails_without_a_snapshot() {
+    let sandbox = Sandbox::new();
+    // nex itself starts, but does not speak the protocol.
+    let out = sandbox.run(&["scan", "--json"], Some(env!("CARGO_BIN_EXE_nex")));
+    assert!(!out.status.success());
+    let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(error["error"], "worker_failed");
+    assert!(!sandbox.0.join("Client/.nex/index.db").exists());
+}
+
+/// Run with `-- --ignored` after building the worker; see README.md.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn real_worker_finds_the_writer_of_a_table() {
+    let worker = env::var(WORKER).expect("set NEX_SQL_WORKER to the built worker");
+    let worker = Some(worker.as_str());
+    let sandbox = Sandbox::new();
+    let report = sandbox.ok(&["scan", "--json"], worker);
+    let report: Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["sources"][1]["files"], 2);
+    let gaps: Vec<_> = report["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| format!("{}:{} {} {}", g["file"], g["line"], g["code"], g["detail"]))
+        .collect();
+    assert_eq!(
+        gaps,
+        [
+            r#""procs/SaveOrder.sql":7 "dynamic_sql" "EXEC (...)""#,
+            r#""procs/SaveOrder.sql":8 "not_found" "dbo.Missing""#,
+        ]
+    );
+
+    let text = sandbox.ok(&["scan"], worker);
+    let gap = "  db  procs/SaveOrder.sql:7  dynamic_sql: EXEC (...)";
+    assert!(text.lines().any(|line| line == gap), "{text}");
+
+    // Leave out the random source ID.
+    let refs = |args: &[&str]| -> Vec<String> {
+        let out = sandbox.ok(args, None);
+        let name = |id: &str| id.rsplit(':').next().unwrap().to_owned();
+        out.lines()
+            .map(|line| {
+                let columns: Vec<_> = line.split('\t').collect();
+                let (from, to) = (name(columns[1]), name(columns[3]));
+                format!("{} {from} {} {to} {}", columns[0], columns[2], columns[4])
+            })
+            .collect()
+    };
+    for name in ["Orders", "db::dbo.Orders", "[DBO].[orders]"] {
+        assert_eq!(
+            refs(&["refs", name, "--depth", "3"]),
+            [
+                "1 saveorder WRITES orders procs/SaveOrder.sql:4",
+                "1 openorders READS orders tables.sql:6",
+                "2 submitorder EXECUTES saveorder procs/SaveOrder.sql:12",
+            ],
+            "{name}"
+        );
+    }
+
+    // A failing worker keeps the previous answer.
+    let failed = sandbox.run(&["scan"], Some(env!("CARGO_BIN_EXE_nex")));
+    assert!(!failed.status.success());
+    assert_eq!(refs(&["refs", "Audit"]).len(), 1);
+}
+
+/// Scripts that once gave wrong relations or stopped the scan.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn real_worker_keeps_databases_schemas_and_modules_apart() {
+    let worker = env::var(WORKER).expect("set NEX_SQL_WORKER to the built worker");
+    let sandbox = Sandbox::new();
+    let write = |name: &str, text: &str| sandbox.write(&format!("Client/{name}.sql"), text);
+    write("empty", "SELECT Demo..Tax(1)");
+    write("main", "CREATE TABLE dbo.Bills(i int)");
+    write("arch", "USE Archive\nGO\nCREATE TABLE dbo.Log(i int)");
+    write(
+        "p",
+        "CREATE PROC dbo.ArchiveBills AS\nINSERT INTO Archive.dbo.Bills(i) VALUES (1)\nSELECT * FROM Archive.dbo.Log\nSELECT * FROM dbo.Bills",
+    );
+    write(
+        "schema",
+        "CREATE SCHEMA sales CREATE TABLE Offers(i int)\nGO\nSELECT * FROM sales.Offers",
+    );
+    write(
+        "move",
+        "CREATE TABLE dbo.Fact(i int)\nGO\nCREATE TABLE dbo.Arch(i int)\nGO\nCREATE PROC dbo.Move AS\nALTER TABLE dbo.Fact SWITCH TO dbo.Arch\nGO\nCREATE PROC dbo.Night AS EXEC dbo.Move",
+    );
+    write(
+        "broken",
+        &format!("EXEC p N'password={}", "x".repeat(100_000)),
+    );
+    write(
+        "control",
+        "CREATE TABLE dbo.[a\n1\tb\u{1b}[2K] (i int)\nGO\nSELECT * FROM dbo.[a\n1\tb\u{1b}[2K]\nSELECT * FROM dbo.[c\n\u{1b}]",
+    );
+    let json = sandbox.ok(&["scan", "--json"], Some(&worker));
+    assert!(!json.contains("password"));
+    let report: Value = serde_json::from_str(&json).unwrap();
+    let gaps: Vec<_> = report["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g["source"] == "local")
+        .map(|g| {
+            let text = |key: &str| g[key].as_str().unwrap().to_owned();
+            (text("file"), text("code"), text("detail"))
+        })
+        .collect();
+    let expected = [
+        (
+            "broken.sql",
+            "parse_error",
+            "syntax error 46030; this part is not analyzed",
+        ),
+        ("control.sql", "not_found", "dbo.[c\n\u{1b}]"),
+        (
+            "empty.sql",
+            "cross_database",
+            "Demo..Tax; no source confirms that it is this database",
+        ),
+        (
+            "p.sql",
+            "cross_database",
+            "Archive.dbo.Bills; no source confirms that it is this database",
+        ),
+    ];
+    assert_eq!(
+        gaps,
+        expected.map(|(a, b, c)| (a.into(), b.into(), c.into()))
+    );
+
+    let edges = |args: &[&str]| -> Vec<String> {
+        let name = |id: &str| id.splitn(5, ':').last().unwrap().to_owned();
+        let out = sandbox.ok(args, None);
+        let lines = out.lines().map(|line| {
+            let columns: Vec<_> = line.split('\t').collect();
+            assert_eq!(columns.len(), 5, "{line:?}");
+            let (from, to) = (name(columns[1]), name(columns[3]));
+            format!("{} {from} {} {to}", columns[0], columns[2])
+        });
+        lines.collect()
+    };
+    assert_eq!(
+        edges(&["refs", "dbo.Bills"]),
+        ["1 :dbo:archivebills READS :dbo:bills"]
+    );
+    assert_eq!(
+        edges(&["refs", "dbo.Log"]),
+        ["1 :dbo:archivebills READS archive:dbo:log"]
+    );
+    assert_eq!(edges(&["refs", "sales.Offers"]).len(), 1);
+    assert_eq!(
+        edges(&["refs", "dbo.Fact", "--depth", "5"]),
+        [
+            "1 :dbo:move ALTERS :dbo:fact",
+            "2 :dbo:night EXECUTES :dbo:move"
+        ]
+    );
+    let shown = edges(&["refs", "dbo.[a\n1\tb\u{1b}[2K]"]);
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].ends_with(r":dbo:a\n1\tb\u{1b}[2k"), "{shown:?}");
+    let text = sandbox.ok(&["scan"], Some(&worker));
+    assert!(text.contains(r"not_found: dbo.[c\n\u{1b}]"), "{text}");
+}

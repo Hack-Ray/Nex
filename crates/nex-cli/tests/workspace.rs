@@ -1,4 +1,5 @@
-use nex_core::resolve::{resolve, Candidate, Resolution};
+use nex_analyzers::SqlServer;
+use nex_core::resolve::{resolve_with_rules, Candidate, Resolution};
 use nex_core::workspace::Workspace;
 use serde_json::Value;
 use std::io::Read;
@@ -104,7 +105,10 @@ fn given_readme_flow_then_binding_persists_and_decides_resolution() {
             .unwrap()
             .config()
             .unwrap();
-        resolve(&config, "server", "dbo.SaveOrder", &candidates).unwrap()
+        resolve_with_rules(&config, "server", "dbo.SaveOrder", &candidates, |_| {
+            &SqlServer
+        })
+        .unwrap()
     };
     assert!(matches!(lookup(), Resolution::Ambiguous(all) if all.len() == 2));
     let out = sandbox.ok(&["bind", "server", "db"]);

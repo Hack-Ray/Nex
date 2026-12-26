@@ -100,6 +100,19 @@ impl Workspace {
         Config::parse(&nex_store::read_config(&self.root).map_err(explain)?)
     }
 
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The ID and real path of every source.
+    pub(crate) fn roots(&self, config: &Config) -> Result<Vec<(String, PathBuf)>> {
+        let mut roots = vec![(LOCAL.to_owned(), self.root.clone())];
+        for source in &config.sources {
+            roots.push((source.id.clone(), canonical(&self.absolute(&source.path))?));
+        }
+        Ok(roots)
+    }
+
     pub fn sources(&self) -> Result<SourceList> {
         let config = self.config()?;
         let ids = std::iter::once(LOCAL).chain(config.sources.iter().map(|s| s.id.as_str()));

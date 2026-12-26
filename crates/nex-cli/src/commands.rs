@@ -1,6 +1,8 @@
 //! Workspace commands: read arguments, call the settings service, print its report.
 
 use nex_core::error::{Error, Result};
+use nex_core::printable;
+use nex_core::scan::{scan, AnalyzerInfo, GapInfo, ScanReport};
 use nex_core::workspace::{Approval, SourceInfo, Status, Workspace};
 use serde_json::to_string as json;
 use std::ffi::OsString;
@@ -14,7 +16,11 @@ const USAGE: &str = "Usage:
   nex relocate <source> <new-path> [--allow-external] [--json]
   nex remove <source> [--json]
   nex bind <source> <database> [--json]
-  nex doctor [--json]";
+  nex doctor [--json]
+  nex scan [--json]";
+
+/// Lines of gaps in the text output. `--json` has all of them.
+const SHOWN_GAPS: usize = 20;
 
 pub struct Report {
     pub json: String,
@@ -71,13 +77,15 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
             if let Some(source) = &removal.source {
                 lines.push(format!(
                     "Removed {} (files kept at {})",
-                    source.alias, source.path
+                    printable(&source.alias),
+                    printable(&source.path)
                 ));
             }
             for binding in &removal.removed_bindings {
                 lines.push(format!(
                     "Removed binding {} -> {}",
-                    binding.source, binding.database
+                    printable(&binding.source),
+                    printable(&binding.database)
                 ));
             }
             report(json(&removal), lines.join("\n"))
@@ -99,7 +107,11 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
             let mut lines: Vec<_> = diagnosis
                 .issues
                 .iter()
-                .map(|i| format!("{}: {}\n  fix: {}", i.source, i.message, i.fix))
+                .map(|i| {
+                    let [source, message, fix] =
+                        [&i.source, &i.message, &i.fix].map(|s| printable(s));
+                    format!("{source}: {message}\n  fix: {fix}")
+                })
                 .collect();
             lines.push(match diagnosis.issues.len() {
                 0 => "No problems found".to_owned(),
@@ -110,7 +122,11 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
                 ..report(json(&diagnosis), lines.join("\n"))?
             })
         }
-        ("add" | "relocate" | "sources" | "remove" | "bind" | "doctor", _) => {
+        ("scan", []) => {
+            let result = scan(&open()?, &nex_analyzers::registry()?)?;
+            report(json(&result), scanned(&result))
+        }
+        ("add" | "relocate" | "sources" | "remove" | "bind" | "doctor" | "scan", _) => {
             Err(usage(format!("wrong number of values for {command}")))
         }
         ("", _) => Err(usage("a command is required")),
@@ -176,7 +192,7 @@ fn confirm(path: &Path, input: &mut dyn BufRead, output: &mut dyn Write) -> io::
     write!(
         output,
         "{} is outside this workspace. Allow nex to use it? [y/N] ",
-        path.display()
+        printable(&path.display().to_string())
     )?;
     output.flush()?;
     let mut answer = String::new();
@@ -195,9 +211,9 @@ fn describe(status: Status, source: &SourceInfo) -> String {
 }
 
 fn line(source: &SourceInfo) -> String {
-    let mut line = format!("{}  {}", source.alias, source.path);
+    let mut line = format!("{}  {}", printable(&source.alias), printable(&source.path));
     if let Some(database) = &source.database {
-        line += &format!("  -> {database}");
+        line += &format!("  -> {}", printable(database));
     }
     if source.external {
         line += "  [external]";
@@ -206,6 +222,55 @@ fn line(source: &SourceInfo) -> String {
         line += "  [missing]";
     }
     line
+}
+
+fn scanned(report: &ScanReport) -> String {
+    let gaps = &report.gaps;
+    let mut lines = vec![format!(
+        "Snapshot {}: {} objects, {} relations, {} gaps",
+        report.snapshot,
+        report.objects,
+        report.edges,
+        gaps.len()
+    )];
+    for source in &report.sources {
+        lines.push(format!("{}  {} files analyzed", source.alias, source.files));
+    }
+    // One line per missing analyzer instead of one per file.
+    let missed = |analyzer: &AnalyzerInfo, gap: &GapInfo| {
+        gap.code == "no_analyzer" && analyzer.reason.as_ref() == Some(&gap.detail)
+    };
+    for analyzer in &report.analyzers {
+        let count = gaps.iter().filter(|gap| missed(analyzer, gap)).count();
+        if let Some(reason) = analyzer.reason.as_ref().filter(|_| count > 0) {
+            lines.push(format!(
+                "{}  {count} not analyzed: {reason}",
+                analyzer.language
+            ));
+        }
+    }
+    let listed: Vec<_> = gaps
+        .iter()
+        .filter(|gap| !report.analyzers.iter().any(|a| missed(a, gap)))
+        .collect();
+    if !listed.is_empty() {
+        lines.push("Unconfirmed:".into());
+    }
+    for gap in listed.iter().take(SHOWN_GAPS) {
+        lines.push(format!(
+            "  {}  {}:{}  {}: {}",
+            gap.source,
+            printable(&gap.file),
+            gap.line,
+            gap.code,
+            printable(&gap.detail)
+        ));
+    }
+    if listed.len() > SHOWN_GAPS {
+        let more = listed.len() - SHOWN_GAPS;
+        lines.push(format!("  ... {more} more; use --json to list all"));
+    }
+    lines.join("\n")
 }
 
 fn report(json: serde_json::Result<String>, text: String) -> Result<Report> {

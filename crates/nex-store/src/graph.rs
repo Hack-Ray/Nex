@@ -4,10 +4,19 @@ pub trait DatabaseRules {
     fn default_schema(&self) -> &str;
     fn normalize(&self, identifier: &str) -> String;
 
-    /// Override for custom collations that must use exact snapshot lookup.
+    /// Whether names may be looked up in any case. Override it with `false` when that
+    /// is not certain; lookups then compare exactly.
     fn folds_case(&self) -> bool {
         self.normalize("A") == self.normalize("a")
     }
+}
+
+/// Snapshots keep names but not the rules, so lookups can only fold by Unicode. That is
+/// safe for a name when the rules treat all its letters in the same way. Turkish
+/// collations, for example, disagree about the letter i and are then compared exactly.
+fn folds_like_unicode(rules: &dyn DatabaseRules, name: &str) -> bool {
+    let upper = name.to_uppercase();
+    rules.normalize(&upper) == upper.to_lowercase() && rules.normalize(name) == name.to_lowercase()
 }
 
 /// Open vocabularies let new languages and database engines share the same graph.
@@ -47,26 +56,31 @@ impl Object {
         kind: &str,
         name: &str,
     ) -> Self {
+        let default_schema = rules.normalize(rules.default_schema());
+        let schema = schema.map_or_else(|| default_schema.clone(), |s| rules.normalize(s));
+        let name = rules.normalize(name);
         Self {
             source: source.into(),
             language: String::new(),
             kind: kind.into(),
-            default_schema: rules.normalize(rules.default_schema()),
-            folds_case: rules.folds_case(),
+            folds_case: rules.folds_case()
+                && [&default_schema, &schema, &name]
+                    .iter()
+                    .all(|part| folds_like_unicode(rules, part)),
+            default_schema,
             database_kind: rules.kind().into(),
             database: rules.normalize(database),
-            schema: rules.normalize(schema.unwrap_or_else(|| rules.default_schema())),
-            name: rules.normalize(name),
+            schema,
+            name,
         }
     }
 
-    pub fn matches_name(&self, input: &str) -> bool {
+    /// `schema` and `name` are plain identifiers. Without a schema the default one is meant.
+    pub fn matches_name(&self, schema: Option<&str>, name: &str) -> bool {
         if self.database_kind.is_empty() {
-            return self.name == input;
+            return schema.is_none() && self.name == name;
         }
-        let (schema, name) = input
-            .rsplit_once('.')
-            .unwrap_or((&self.default_schema, input));
+        let schema = schema.unwrap_or(&self.default_schema);
         if self.folds_case {
             self.schema.to_lowercase() == schema.to_lowercase()
                 && self.name.to_lowercase() == name.to_lowercase()

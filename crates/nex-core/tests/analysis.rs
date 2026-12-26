@@ -26,6 +26,7 @@ impl DatabaseRules for Rules {
     }
 }
 
+#[derive(Clone)]
 struct Example {
     caller: Object,
     target: Object,
@@ -113,7 +114,23 @@ fn given_two_languages_and_engines_when_published_then_refs_keep_namespaces_sepa
         assert_eq!(refs[0].edge.line, 8);
     }
 
+    // Analyzers that disagree on the default schema still share one object.
+    let mut other = Example {
+        caller: Object::code("app", "csharp", "method", "other"),
+        ..cs.clone()
+    };
+    let dbo = Rules {
+        engine: "sqlserver",
+        schema: "dbo",
+        lowercase: false,
+    };
+    other.target = table(&dbo, Some("sales"), "orders");
+    init(&root, &[&cs, &other]).unwrap();
+    let shared = latest_graph(&root).unwrap();
+    assert_eq!(shared.objects.len(), 3);
+    assert_eq!(Query::new(&shared).refs(&other.target.id(), 1).len(), 2);
+
     assert!(init(&root, &[&cs, &Failed]).is_err());
-    assert_eq!(latest_graph(&root).unwrap(), graph);
+    assert_eq!(latest_graph(&root).unwrap(), shared);
     fs::remove_dir_all(root).unwrap();
 }

@@ -3,15 +3,21 @@ mod graph;
 pub use graph::{Query, Step};
 pub use nex_store::{publish, read, DatabaseRules, Edge, Gap, Graph, Object};
 
+pub mod analysis;
 pub mod config;
+pub mod contract;
 pub mod error;
+mod files;
 pub mod resolve;
+pub mod scan;
 pub mod workspace;
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// A step that `init` runs on the new workspace. Analyzers of source files implement
+/// [`analysis::SourceAnalyzer`] and run in [`scan::scan`].
 pub trait Analyzer {
     /// Return objects, resolved edges with file/line evidence and unresolved gaps.
     fn run(&self, root: &Path) -> io::Result<Graph>;
@@ -47,6 +53,22 @@ pub fn plain(path: &Path) -> PathBuf {
         }
     }
     path.to_owned()
+}
+
+/// Text for a terminal. Names come from scanned projects, so characters that start new lines,
+/// move the cursor or reorder text are shown as escapes.
+pub fn printable(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hidden = matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}');
+        if c.is_control() || hidden {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
 }
 
 fn find_root(start: &Path) -> io::Result<PathBuf> {

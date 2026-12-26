@@ -1,0 +1,298 @@
+//! How a scan reacts to a worker that misbehaves. No .NET is needed: this program starts
+//! itself as the worker. It has its own `main` because the usual test harness writes to
+//! stdout, which belongs to the protocol.
+
+use nex_analyzers::worker::Worker;
+use nex_analyzers::{sql_server, SqlServer};
+use nex_core::analysis::{line_count, Registry, SourceAnalyzer, Unit};
+use nex_core::scan::{scan, ScanReport};
+use nex_core::workspace::Workspace;
+use nex_core::{contract, init, latest_graph};
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use std::{env, fs, process, thread};
+
+const MODE: &str = "NEX_TEST_WORKER_MODE";
+const STARTED: &str = "NEX_TEST_WORKER_STARTED";
+
+fn main() {
+    if let Ok(mode) = env::var(MODE) {
+        return behave(&mode);
+    }
+    let tests: [(&str, fn()); 5] = [
+        ("healthy_worker_passes_the_contract", healthy),
+        ("large_batches_do_not_block_the_pipes", large_batches),
+        ("failures_keep_the_last_snapshot", failures),
+        ("silent_worker_is_stopped", silent_worker_is_stopped),
+        ("program_that_cannot_start_fails_the_scan", cannot_start),
+    ];
+    for (name, test) in tests {
+        test();
+        println!("test {name} ... ok");
+    }
+}
+
+fn worker(mode: &str, patience: Duration) -> Worker {
+    let program = env::current_exe().unwrap();
+    Worker::new(program, "tsql", &[".sql"], Some(&SqlServer), patience).env(MODE, mode)
+}
+
+const LONG: Duration = Duration::from_secs(60);
+
+/// Understands `table <name>`, `reads <name>` and nothing else.
+fn answer(request: &Value) -> Value {
+    let (mut definitions, mut references, mut findings) = (vec![], vec![], vec![]);
+    for (line, text) in (1..).zip(request["text"].as_str().unwrap().lines()) {
+        match text.split_once(' ') {
+            _ if text.is_empty() => {}
+            Some(("table", name)) => definitions.push(json!({
+                "from": null, "kind": "table", "database": null, "schema": null, "name": name,
+                "line": line, "partial": false
+            })),
+            Some(("reads", name)) => references.push(json!({
+                "uncertain": false, "from": null, "kind": "READS", "targets": ["table"], "database": null,
+                "schemas": ["dbo"], "name": name, "line": line
+            })),
+            _ => findings.push(json!({
+                "from": null, "code": "parse_error", "detail": "synthetic", "line": line
+            })),
+        }
+    }
+    json!({
+        "type": "result", "id": request["id"], "language": "tsql",
+        "database_kind": "sqlserver", "definitions": definitions,
+        "references": references, "findings": findings, "fragments": []
+    })
+}
+
+fn behave(mode: &str) {
+    if let Some(path) = env::var_os(STARTED) {
+        fs::write(path, process::id().to_string()).unwrap();
+    }
+    let mut out = io::stdout().lock();
+    let mut say = |line: &str| {
+        writeln!(out, "{line}").unwrap();
+        out.flush().unwrap();
+    };
+    let offered = if mode == "other_analyzer" {
+        "plsql"
+    } else {
+        "tsql"
+    };
+    let protocol = if mode == "other_version" { 2 } else { 1 };
+    match mode {
+        "no_hello" => say(r#"{"type":"end","count":0}"#),
+        "banner" => say("Welcome to a program that is not a worker"),
+        "exit_at_once" => process::exit(3),
+        _ => say(&json!({
+            "type": "hello", "protocol": protocol,
+            "analyzers": [{"language": offered, "database_kind": "sqlserver"}]
+        })
+        .to_string()),
+    }
+    if mode == "silent" {
+        thread::sleep(LONG * 5);
+    }
+    let mut count = 0;
+    for line in io::stdin().lock().lines() {
+        let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if request["type"] == "end" {
+            assert_eq!(request["count"], count);
+            break;
+        }
+        if request["type"] != "analyze" {
+            assert_eq!(request["protocol"], 1);
+            continue;
+        }
+        count += 1;
+        let mut result = answer(&request);
+        match mode {
+            "crash" => process::abort(),
+            "early_success" => process::exit(0),
+            "half_line" => {
+                print!("{}", &result.to_string()[..40]);
+                io::stdout().flush().unwrap();
+                process::exit(0);
+            }
+            "wrong_id" => result["id"] = json!(99),
+            "wrong_database" => result["database_kind"] = json!("postgresql"),
+            "wrong_line" => result["definitions"][0]["line"] = json!(1000),
+            "missing_field" => {
+                result.as_object_mut().unwrap().remove("findings");
+            }
+            "parser_type" => {
+                result["definitions"][0]["kind"] = json!("CreateTableStatement");
+            }
+            "repeated" => say(&result.to_string()),
+            "left_out" => continue,
+            "chatty" => eprintln!("{}", "diagnostic ".repeat(50)),
+            _ => {}
+        }
+        say(&result.to_string());
+    }
+    if mode == "wrong_count" {
+        count += 1;
+    }
+    if mode != "no_end" {
+        say(&json!({"type": "end", "count": count}).to_string());
+    }
+    match mode {
+        "after_end" => say(r#"{"type":"end","count":2}"#),
+        "bad_exit" => process::exit(4),
+        "never_exits" => {
+            // Close the pipe but stay alive, as a hanging shutdown does.
+            #[cfg(unix)]
+            unsafe {
+                extern "C" {
+                    fn close(fd: i32) -> i32;
+                }
+                close(1);
+            }
+            thread::sleep(LONG * 5);
+        }
+        _ => {}
+    }
+}
+
+struct Sandbox(PathBuf);
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Sandbox {
+    fn new(name: &str) -> Self {
+        let sandbox = Self(env::temp_dir().join(format!("nex-{name}-{}", process::id())));
+        fs::create_dir(&sandbox.0).unwrap();
+        init(&sandbox.0, &[]).unwrap();
+        fs::write(sandbox.0.join("a.sql"), "table Orders\nreads Orders\n").unwrap();
+        fs::write(sandbox.0.join("b.sql"), "table Items\n").unwrap();
+        sandbox
+    }
+
+    fn scan(&self, worker: Worker) -> nex_core::error::Result<ScanReport> {
+        let mut registry = Registry::default();
+        registry.register(Box::new(worker)).unwrap();
+        scan(&Workspace::open(&self.0).unwrap(), &registry)
+    }
+}
+
+fn healthy() {
+    let samples = contract::Samples {
+        valid: "table a\nreads a",
+        broken: "??? nex_contract_secret",
+    };
+    contract::check(&worker("healthy", LONG), &samples);
+}
+
+/// Requests and answers are both far larger than any pipe buffer.
+fn large_batches() {
+    let units: Vec<_> = (0..400)
+        .map(|i| Unit {
+            file: format!("{i}.sql"),
+            text: "reads some_table\r\n".repeat(400) + "table é\u{2028}\t\"'\\",
+            parameters: String::new(),
+        })
+        .collect();
+    let results = worker("chatty", LONG).analyze(&units).unwrap();
+    assert_eq!(results.len(), 400);
+    for (unit, result) in units.iter().zip(&results) {
+        assert_eq!(result.references.len(), 400);
+        assert_eq!(result.definitions[0].name, "é\u{2028}\t\"'\\");
+        assert_eq!(result.definitions[0].line, line_count(&unit.text));
+    }
+}
+
+fn failures() {
+    let sandbox = Sandbox::new("failures");
+    let report = sandbox.scan(worker("healthy", LONG)).unwrap();
+    assert_eq!((report.objects, report.edges), (3, 1));
+    let before = latest_graph(&sandbox.0).unwrap();
+    for (mode, reason) in [
+        ("other_version", "uses protocol 2 but this nex needs 1"),
+        ("other_analyzer", "does not offer"),
+        ("no_hello", "did not start with hello"),
+        ("banner", "invalid line"),
+        ("exit_at_once", "stopped before it was finished"),
+        ("crash", "stopped before it was finished"),
+        ("early_success", "stopped before it was finished"),
+        ("half_line", "could not be read"),
+        ("wrong_id", "unexpected result 99"),
+        ("repeated", "unexpected result 0"),
+        ("left_out", "left out a result"),
+        ("missing_field", "missing field"),
+        ("no_end", "stopped before it was finished"),
+        ("wrong_count", "lost count"),
+        ("after_end", "continued after the end"),
+        ("bad_exit", "failed at the end"),
+        ("wrong_database", "result is for tsql/postgresql"),
+        ("wrong_line", "line 1000 of 3"),
+        ("parser_type", "not a valid kind"),
+    ] {
+        let error = sandbox.scan(worker(mode, LONG)).unwrap_err();
+        assert!(error.message.contains(reason), "{mode}: {error}");
+        let after = latest_graph(&sandbox.0).unwrap();
+        assert_eq!(after, before, "{mode} changed the snapshot");
+    }
+    // The next healthy scan works as usual.
+    fs::write(sandbox.0.join("b.sql"), "reads Orders\n").unwrap();
+    let next = sandbox.scan(worker("healthy", LONG)).unwrap();
+    assert_eq!((next.snapshot, next.edges), (report.snapshot + 1, 2));
+}
+
+fn silent_worker_is_stopped() {
+    let sandbox = Sandbox::new("silent");
+    let started = sandbox.0.join("started");
+    let modes: &[(&str, &str)] = if cfg!(unix) {
+        &[
+            ("silent", "did not answer"),
+            ("never_exits", "did not exit"),
+        ]
+    } else {
+        &[("silent", "did not answer")]
+    };
+    for (mode, reason) in modes {
+        let begin = Instant::now();
+        // Long enough to start the process on a busy machine, short for a test.
+        let hanging = worker(mode, Duration::from_secs(5)).env(STARTED, &started);
+        let error = sandbox.scan(hanging).unwrap_err();
+        assert!(error.message.contains(reason), "{mode}: {error}");
+        assert!(begin.elapsed() < LONG, "{mode}");
+        assert!(latest_graph(&sandbox.0).is_err(), "{mode} was published");
+        let id = fs::read_to_string(&started).unwrap();
+        assert!(!is_running(&id), "{mode}: process {id} is still running");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_running(id: &str) -> bool {
+    std::path::Path::new("/proc").join(id).exists()
+}
+
+#[cfg(windows)]
+fn is_running(id: &str) -> bool {
+    let filter = format!("PID eq {id}");
+    let list = process::Command::new("tasklist")
+        .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&list.stdout).contains(&format!("\"{id}\""))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn is_running(_: &str) -> bool {
+    false
+}
+
+fn cannot_start() {
+    let sandbox = Sandbox::new("start");
+    let program = sandbox.0.join("a.sql");
+    let error = sandbox.scan(sql_server(program)).unwrap_err();
+    assert_eq!(error.code, "worker_failed");
+    assert!(error.message.contains("could not start"), "{error}");
+    assert!(latest_graph(&sandbox.0).is_err());
+}

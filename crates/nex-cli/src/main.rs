@@ -1,10 +1,10 @@
 mod commands;
 mod query;
 
-use nex_core::{Analyzer, InitReport};
+use nex_core::{printable, Analyzer, InitReport};
 use std::{env, io, process::ExitCode};
 
-// Register built-in analyzers here as they become available.
+// Analyzers of source files belong to `nex scan`; see the nex-analyzers crate.
 const ANALYZERS: &[&dyn Analyzer] = &[];
 
 fn run(args: &[std::ffi::OsString]) -> io::Result<InitReport> {
@@ -22,6 +22,13 @@ fn run(args: &[std::ffi::OsString]) -> io::Result<InitReport> {
     nex_core::init(&env::current_dir()?, ANALYZERS)
 }
 
+/// Messages have several lines of their own, but can repeat names from a project.
+fn complain(error: impl std::fmt::Display) {
+    let message = error.to_string();
+    let lines: Vec<_> = message.lines().map(printable).collect();
+    eprintln!("nex: {}", lines.join("\n"));
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if let Some(command @ ("deps" | "refs" | "path" | "explain")) =
@@ -30,7 +37,7 @@ fn main() -> ExitCode {
         return match query::run(command, &args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("nex: {error}");
+                complain(error);
                 ExitCode::FAILURE
             }
         };
@@ -62,7 +69,7 @@ fn workspace(args: &[std::ffi::OsString]) -> ExitCode {
                 let body = serde_json::json!({ "error": error.code, "message": error.message });
                 println!("{body}");
             }
-            eprintln!("nex: {error}");
+            complain(error);
             ExitCode::FAILURE
         }
     }
@@ -89,7 +96,10 @@ fn init(args: &[std::ffi::OsString]) -> ExitCode {
                     "Reused"
                 };
                 let root = nex_core::plain(&report.root);
-                println!("{action} {}\nAnalyzers: {status}", root.display());
+                println!(
+                    "{action} {}\nAnalyzers: {status}",
+                    printable(&root.display().to_string())
+                );
             }
             ExitCode::SUCCESS
         }
@@ -97,7 +107,7 @@ fn init(args: &[std::ffi::OsString]) -> ExitCode {
             if json {
                 println!(r#"{{"error":"init_failed"}}"#);
             }
-            eprintln!("nex: {error}");
+            complain(error);
             ExitCode::FAILURE
         }
     }
