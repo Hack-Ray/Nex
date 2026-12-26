@@ -1,6 +1,8 @@
 mod graph;
+mod snapshot;
 
 pub use graph::{Edge, Gap, Graph};
+pub use snapshot::{latest, publish, read};
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
