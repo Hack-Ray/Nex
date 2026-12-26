@@ -1,4 +1,4 @@
-use nex_core::{init, Analyzer};
+use nex_core::{init, Analyzer, Graph};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -89,10 +89,10 @@ fn given_conflicting_file_when_initializing_then_fail_without_overwrite() {
 fn given_registered_analyzers_when_initialized_then_each_runs_after_setup() {
     struct Probe(Cell<usize>);
     impl Analyzer for Probe {
-        fn run(&self, root: &Path) -> io::Result<()> {
+        fn run(&self, root: &Path) -> io::Result<Graph> {
             assert!(root.join(".nex/config.toml").is_file());
             self.0.set(self.0.get() + 1);
-            Ok(())
+            Ok(Graph::default())
         }
     }
     let project = Project::new();

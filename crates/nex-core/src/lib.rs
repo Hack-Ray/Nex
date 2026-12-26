@@ -1,3 +1,8 @@
+mod graph;
+
+pub use graph::{Query, Step};
+pub use nex_store::{publish, read, DatabaseRules, Edge, Gap, Graph, Object};
+
 pub mod config;
 pub mod error;
 pub mod resolve;
@@ -8,7 +13,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub trait Analyzer {
-    fn run(&self, root: &Path) -> io::Result<()>;
+    /// Return objects, resolved edges with file/line evidence and unresolved gaps.
+    fn run(&self, root: &Path) -> io::Result<Graph>;
 }
 
 #[derive(Debug)]
@@ -72,12 +78,27 @@ pub fn init(start: &Path, analyzers: &[&dyn Analyzer]) -> io::Result<InitReport>
         ));
     }
     let created = nex_store::initialize(&root)?;
-    for analyzer in analyzers {
-        analyzer.run(&root)?;
+    if !analyzers.is_empty() {
+        let mut graph = Graph::default();
+        for analyzer in analyzers {
+            let output = analyzer.run(&root)?;
+            graph.objects.extend(output.objects);
+            graph.edges.extend(output.edges);
+            graph.gaps.extend(output.gaps);
+        }
+        graph.objects.sort_unstable();
+        graph.objects.dedup();
+        publish(&root, &graph, || false).map_err(io::Error::other)?;
     }
     Ok(InitReport {
         root,
         created,
         analyzers_run: analyzers.len(),
     })
+}
+
+pub fn latest_graph(start: &Path) -> io::Result<Graph> {
+    let root = find_root(start)?;
+    let (_, graph) = nex_store::latest(&root).map_err(io::Error::other)?;
+    Ok(graph)
 }

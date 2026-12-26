@@ -1,0 +1,220 @@
+use crate::{Edge, Gap, Graph, Object, STATE_DIR};
+use rusqlite::{params, Connection, Error, OpenFlags, Result};
+use std::path::Path;
+
+fn connect(root: &Path, flags: OpenFlags) -> Result<Connection> {
+    let root = root
+        .canonicalize()
+        .map_err(|_| Error::InvalidPath(root.into()))?;
+    let state = root.join(STATE_DIR);
+    if root
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case(".xscanner"))
+        || !state.symlink_metadata().is_ok_and(|m| m.is_dir())
+    {
+        return Err(Error::InvalidPath(state));
+    }
+    Connection::open_with_flags(
+        state.join("index.db"),
+        flags | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+}
+
+/// Append a complete graph. Returning None indicates cancellation and rollback.
+pub fn publish(
+    root: &Path,
+    graph: &Graph,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<Option<i64>> {
+    if cancelled() {
+        return Ok(None);
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
+    let mut db = connect(root, flags)?;
+    db.execute_batch("PRAGMA foreign_keys = ON;")?;
+    // Spill uncommitted pages to the WAL, never over the last committed graph.
+    // Check the returned mode: SQLite can decline a journal mode change.
+    let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(Error::InvalidQuery);
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY);
+         CREATE TABLE IF NOT EXISTS objects (
+             snapshot INTEGER NOT NULL REFERENCES snapshots(id),
+             id TEXT NOT NULL, source TEXT NOT NULL, language TEXT NOT NULL,
+             kind TEXT NOT NULL, database_kind TEXT NOT NULL, db_name TEXT NOT NULL,
+             schema_name TEXT NOT NULL, name TEXT NOT NULL,
+             PRIMARY KEY (snapshot, id)
+         );
+         CREATE TABLE IF NOT EXISTS lookup_rules (
+             snapshot INTEGER NOT NULL, id TEXT NOT NULL,
+             default_schema TEXT NOT NULL, folds_case INTEGER NOT NULL,
+             PRIMARY KEY (snapshot, id),
+             FOREIGN KEY (snapshot, id) REFERENCES objects(snapshot, id)
+         );
+         CREATE TABLE IF NOT EXISTS edges (
+             snapshot INTEGER NOT NULL REFERENCES snapshots(id),
+             src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL,
+             file TEXT NOT NULL, line INTEGER NOT NULL CHECK (line > 0),
+             FOREIGN KEY (snapshot, src) REFERENCES objects(snapshot, id),
+             FOREIGN KEY (snapshot, dst) REFERENCES objects(snapshot, id)
+         );
+         CREATE INDEX IF NOT EXISTS edge_snap ON edges(snapshot);
+         CREATE TABLE IF NOT EXISTS gaps (
+             snapshot INTEGER NOT NULL REFERENCES snapshots(id),
+             src TEXT NOT NULL, reference TEXT NOT NULL,
+             file TEXT NOT NULL, line INTEGER NOT NULL CHECK (line > 0),
+             FOREIGN KEY (snapshot, src) REFERENCES objects(snapshot, id)
+         );
+         CREATE INDEX IF NOT EXISTS gap_snap ON gaps(snapshot);
+         INSERT INTO snapshots DEFAULT VALUES;",
+    )?;
+    let id = tx.last_insert_rowid();
+    {
+        let sql = "INSERT INTO objects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        let mut insert = tx.prepare(sql)?;
+        let mut rules = tx.prepare("INSERT INTO lookup_rules VALUES (?, ?, ?, ?)")?;
+        for object in &graph.objects {
+            if cancelled() {
+                return Ok(None);
+            }
+            insert.execute(params![
+                id,
+                object.id(),
+                object.source,
+                object.language,
+                object.kind,
+                object.database_kind,
+                object.database,
+                object.schema,
+                object.name,
+            ])?;
+            if !object.database_kind.is_empty() {
+                rules.execute(params![
+                    id,
+                    object.id(),
+                    object.default_schema,
+                    object.folds_case
+                ])?;
+            }
+        }
+    }
+    {
+        let mut insert = tx.prepare("INSERT INTO edges VALUES (?, ?, ?, ?, ?, ?)")?;
+        for e in &graph.edges {
+            if cancelled() {
+                return Ok(None);
+            }
+            insert.execute(params![id, e.from, e.to, e.kind, e.file, e.line])?;
+        }
+    }
+    {
+        let mut insert = tx.prepare("INSERT INTO gaps VALUES (?, ?, ?, ?, ?)")?;
+        for gap in &graph.gaps {
+            if cancelled() {
+                return Ok(None);
+            }
+            insert.execute(params![id, gap.from, gap.reference, gap.file, gap.line])?;
+        }
+    }
+    if cancelled() {
+        return Ok(None);
+    }
+    tx.commit()?;
+    Ok(Some(id))
+}
+
+/// The ID pins all queries to the same committed version, even during publication.
+/// As with read(), SQLite may need to create WAL sidecars. On read-only media
+/// keep the matching readable -wal and -shm files with the database.
+pub fn latest(root: &Path) -> Result<(i64, Graph)> {
+    let db = connect(root, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let sql = "SELECT id FROM snapshots ORDER BY id DESC LIMIT 1";
+    let id = db.query_row(sql, [], |r| r.get(0))?;
+    Ok((id, load(&db, id)?))
+}
+
+pub fn read(root: &Path, id: i64) -> Result<Graph> {
+    let db = connect(root, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.query_row("SELECT id FROM snapshots WHERE id = ?", [id], |_| Ok(()))?;
+    load(&db, id)
+}
+
+fn load(db: &Connection, id: i64) -> Result<Graph> {
+    // Older snapshots have no persisted lookup rules. Keep exact matching for
+    // unknown engines and use the original SQL Server defaults for legacy data.
+    let has_rules: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lookup_rules')",
+        [],
+        |row| row.get(0),
+    )?;
+    let sql = if has_rules {
+        "SELECT source, language, kind, database_kind, db_name, schema_name, name,
+                default_schema, folds_case
+         FROM objects LEFT JOIN lookup_rules USING(snapshot, id)
+         WHERE snapshot = ? ORDER BY objects.id"
+    } else {
+        "SELECT source, language, kind, database_kind, db_name, schema_name, name, NULL, NULL
+         FROM objects WHERE snapshot = ? ORDER BY id"
+    };
+    let mut objects = db.prepare(sql)?;
+    let objects = objects
+        .query_map([id], |r| {
+            let database_kind: String = r.get(3)?;
+            let legacy_sql = database_kind.eq_ignore_ascii_case("sqlserver");
+            Ok(Object {
+                source: r.get(0)?,
+                language: r.get(1)?,
+                kind: r.get(2)?,
+                database_kind,
+                default_schema: r.get::<_, Option<String>>(7)?.unwrap_or_else(|| {
+                    if legacy_sql {
+                        "dbo".into()
+                    } else {
+                        String::new()
+                    }
+                }),
+                folds_case: r.get::<_, Option<bool>>(8)?.unwrap_or(legacy_sql),
+                database: r.get(4)?,
+                schema: r.get(5)?,
+                name: r.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>>>()?;
+    let mut edges = db.prepare(
+        "SELECT src, dst, kind, file, line FROM edges
+         WHERE snapshot = ? ORDER BY src, dst, kind, file, line",
+    )?;
+    let mut gaps = db.prepare(
+        "SELECT src, reference, file, line FROM gaps
+         WHERE snapshot = ? ORDER BY src, reference, file, line",
+    )?;
+    let edges = edges
+        .query_map([id], |r| {
+            Ok(Edge {
+                from: r.get(0)?,
+                to: r.get(1)?,
+                kind: r.get(2)?,
+                file: r.get(3)?,
+                line: r.get(4)?,
+            })
+        })?
+        .collect::<Result<Vec<_>>>()?;
+    let gaps = gaps
+        .query_map([id], |r| {
+            Ok(Gap {
+                from: r.get(0)?,
+                reference: r.get(1)?,
+                file: r.get(2)?,
+                line: r.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Graph {
+        objects,
+        edges,
+        gaps,
+    })
+}

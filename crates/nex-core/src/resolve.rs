@@ -43,12 +43,36 @@ pub enum Resolution {
     NotFound,
 }
 
+struct SqlServer;
+impl crate::DatabaseRules for SqlServer {
+    fn kind(&self) -> &str {
+        "sqlserver"
+    }
+    fn default_schema(&self) -> &str {
+        "dbo"
+    }
+    fn normalize(&self, id: &str) -> String {
+        id.to_lowercase()
+    }
+}
+
 /// `from` is the alias or ID of the source that contains the reference.
 pub fn resolve(
     config: &Config,
     from: &str,
     name: &str,
     candidates: &[Candidate],
+) -> Result<Resolution> {
+    resolve_with_rules(config, from, name, candidates, |_| &SqlServer)
+}
+
+/// Select identifier rules by exact source ID, including for unbound searches.
+pub fn resolve_with_rules<'a>(
+    config: &Config,
+    from: &str,
+    name: &str,
+    candidates: &[Candidate],
+    rules_for: impl Fn(&str) -> &'a dyn crate::DatabaseRules,
 ) -> Result<Resolution> {
     let from = config.require(from)?;
     let (alias, object) = split_alias(name)?;
@@ -67,18 +91,24 @@ pub fn resolve(
         ));
     }
 
-    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
     let mut matches = Vec::new();
-    let mut only_dbo = true;
+    let mut only_default = true;
     for candidate in candidates {
-        config.require(&candidate.source)?;
+        if config.require(&candidate.source)? != candidate.source {
+            return Err(Error::new(
+                "invalid_source_id",
+                "candidate source must be an exact ID".to_owned(),
+            ));
+        }
+        let rules = rules_for(&candidate.source);
+        let same = |a: &str, b: &str| rules.normalize(a) == rules.normalize(b);
         if target.as_ref().is_some_and(|id| *id != candidate.source)
             || !same(&object, &candidate.name)
             || schema.as_ref().is_some_and(|s| !same(s, &candidate.schema))
         {
             continue;
         }
-        only_dbo &= same(&candidate.schema, "dbo");
+        only_default &= same(&candidate.schema, rules.default_schema());
         matches.push(Match {
             qualified: format!(
                 "{}::{}.{}",
@@ -91,7 +121,7 @@ pub fn resolve(
     }
     matches.sort();
     matches.dedup();
-    let certain = target.is_some() && (schema.is_some() || only_dbo);
+    let certain = target.is_some() && (schema.is_some() || only_default);
     Ok(match matches.len() {
         0 => Resolution::NotFound,
         1 if certain => Resolution::Resolved(matches.remove(0)),

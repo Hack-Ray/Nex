@@ -125,7 +125,7 @@ impl Config {
     }
 
     /// Find a source ID by alias or by ID. Aliases cannot contain `:`, so IDs never clash.
-    pub(crate) fn id_of(&self, key: &str) -> Option<&str> {
+    pub fn id_of(&self, key: &str) -> Option<&str> {
         if key.eq_ignore_ascii_case(LOCAL) {
             return Some(LOCAL);
         }

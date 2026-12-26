@@ -206,3 +206,46 @@ fn given_names_or_settings_that_cannot_be_interpreted_then_report_error() {
         "unknown_source"
     );
 }
+
+#[test]
+fn given_source_alias_in_candidate_then_reject_it() {
+    assert_eq!(
+        resolve(
+            &bound("src:1"),
+            "server",
+            "Orders",
+            &[object("db", "dbo", "Orders")]
+        )
+        .unwrap_err()
+        .code,
+        "invalid_source_id"
+    );
+}
+
+#[test]
+fn given_case_sensitive_source_then_use_its_default_schema() {
+    struct Exact;
+    impl nex_core::DatabaseRules for Exact {
+        fn kind(&self) -> &str {
+            "custom"
+        }
+        fn default_schema(&self) -> &str {
+            "public"
+        }
+        fn normalize(&self, id: &str) -> String {
+            id.to_owned()
+        }
+    }
+    let config = bound("src:1");
+    let candidates = [object("src:1", "public", "Orders")];
+    let lookup = |name: &str| {
+        nex_core::resolve::resolve_with_rules(&config, "server", name, &candidates, |id| {
+            assert_eq!(id, "src:1");
+            &Exact
+        })
+        .unwrap()
+    };
+    assert!(matches!(lookup("Orders"), Resolution::Resolved(_)));
+    assert_eq!(lookup("orders"), Resolution::NotFound);
+    assert_eq!(lookup("dbo.Orders"), Resolution::NotFound);
+}
