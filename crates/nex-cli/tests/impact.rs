@@ -280,6 +280,68 @@ fn a_source_without_git_works_like_any_other() {
     );
 }
 
+/// The real `git` may be configured not to start anything. This one tells how it is called.
+#[cfg(unix)]
+#[test]
+fn git_is_called_without_programs_and_variables_of_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new(false);
+    let script = "#!/bin/sh
+{ echo \"call $*\"; env | grep ^GIT_; } >>\"$0.log\"
+case \"$*\" in
+    *--get-regexp*) printf 'filter.evil.clean\\0filter.evil.required\\0' ;;
+    *--show-prefix*) echo ;;
+    *--porcelain*) printf '# branch.oid 0123456789abcdef\\0' ;;
+esac
+";
+    sandbox.write("bin/git", script);
+    let program = sandbox.folder.join("bin/git");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = env::var_os("PATH").unwrap_or_default();
+    let folders = [sandbox.folder.join("bin")]
+        .into_iter()
+        .chain(env::split_paths(&path));
+    let out = Command::new(env!("CARGO_BIN_EXE_nex"))
+        .current_dir(sandbox.folder.join("Client"))
+        .arg("status")
+        .env("PATH", env::join_paths(folders).unwrap())
+        .env("GIT_DIR", "/elsewhere")
+        .env("GIT_EXTERNAL_DIFF", "evil")
+        .env("GIT_CONFIG_GLOBAL", "/settings/of/the/user")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("commit 0123456789ab"), "{text}");
+
+    let log = fs::read_to_string(sandbox.folder.join("bin/git.log")).unwrap();
+    let calls: Vec<_> = log.split("call ").skip(1).collect();
+    assert!(!calls.is_empty());
+    for call in calls {
+        let (args, variables) = call.split_once('\n').unwrap();
+        for part in [
+            "--no-optional-locks",
+            "-c core.fsmonitor= ",
+            "-c core.hooksPath=/dev/null",
+        ] {
+            assert!(args.contains(part), "{part}: {args}");
+        }
+        // Reading the names of the filters starts none.
+        if !args.contains("--get-regexp") {
+            let off = "-c filter.evil.clean= -c filter.evil.required=false ";
+            assert!(args.contains(off), "{args}");
+        }
+        assert!(!variables.contains("GIT_DIR=") && !variables.contains("GIT_EXTERNAL_DIFF="));
+        for kept in [
+            "GIT_CONFIG_GLOBAL=/settings/of/the/user\n",
+            "GIT_OPTIONAL_LOCKS=0\n",
+            "GIT_ALLOW_PROTOCOL=none\n",
+            "GIT_NO_LAZY_FETCH=1\n",
+        ] {
+            assert!(variables.contains(kept), "{kept}: {variables}");
+        }
+    }
+}
+
 #[test]
 fn wrong_options_and_missing_snapshots_are_errors() {
     let sandbox = Sandbox::new(false);
