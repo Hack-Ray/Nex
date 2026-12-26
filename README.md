@@ -1,4 +1,57 @@
-# XScanner 2.0
+# Nex
+
+Nex 是從 XScanner 2.0 延伸的本機依賴分析工具。第一個目標是讓開發者改動一張 SQL Server 資料表時，能沿著預存程序、C# 服務一路追到另一個 repository 的呼叫端。
+
+**目前可用的是 Windows x64 的 `xscanner`。** [安裝與操作](#xscanner-20) · [完整使用手冊](docs/USER_MANUAL.zh-TW.md) · [開發進度](https://github.com/Hack-Ray/Nex/issues)
+
+## Nex 開發計畫
+
+以下為預定介面。Rust 版尚未發布，現有使用者請繼續使用 `xscanner` 和 `.xscanner/`。
+
+### 從一張表追到呼叫端
+
+假設 Client、Server 和 DDL 分別放在三個 Git repository。在 Client 執行 `nex init`，工具會先分析本機專案。遇到缺少的引用時，再引導你選擇其他來源。以下示範手動加入來源的等價操作。
+
+```sh
+nex init
+nex add ../Server --as server
+nex add ../Database --as db
+nex bind server db
+nex refs db::dbo.Orders --depth 3
+```
+
+預期反查結果（合成範例）
+
+| 距離 | 依賴者 | 關係 | 證據 |
+| --- | --- | --- | --- |
+| 1 | db · dbo.SaveOrder | 寫入 dbo.Orders | SaveOrder.sql:5 |
+| 2 | server · OrderService.Save | 執行 dbo.SaveOrder | OrderService.cs:14 |
+| 3 | client · Checkout.Submit | 呼叫 OrderService.Save | Checkout.cs:9 |
+
+同名資料庫物件會列出候選。動態 SQL 等無法確認的引用會標記為分析缺口。查不到呼叫端時，請先確認來源是否齊全、索引是否過期。
+
+### 日常工作
+
+| 預定指令 | 用途 |
+| --- | --- |
+| `nex status` / `nex sources` | 查看工作區、各來源版本及索引狀態 |
+| `nex doctor` | 補齊缺少的來源或修正綁定 |
+| `nex scan --jobs 2` | 限制並行分析數，更新本機索引 |
+| `nex deps` / `nex refs` | 查詢指定物件依賴誰、誰引用它 |
+| `nex path` / `nex explain` | 追蹤路徑並查看證據 |
+| `nex impact` | 比對基準與工作樹，從舊快照追查已刪除物件 |
+| `nex mcp --stdio --workspace .` | 讓本機 Agent 唯讀查詢已發布的快照 |
+
+### 實作方向
+
+- **Rust 核心** 管理 CLI、來源、排程、跨來源解析、圖查詢、SQLite 快照與 MCP。每個工作區使用獨立的 `.nex/`，保留既有 XScanner 資料。
+- **分析器** 掃描時才啟動 .NET worker，使用 Roslyn 和 ScriptDom 分批解析 C# 與 T-SQL。第一階段以本機 SQL 腳本為主。
+- **效能** 無變更時重用索引。掃描中斷保留上一份完整快照。用相同輸入比對 XScanner 與 Nex 的時間、CPU、峰值記憶體及解析結果。
+- **Agent** 查詢固定工作區與快照，回傳相對路徑、行號及缺口。MCP 不執行掃描或任意 SQL。連接外部模型前請確認哪些專案資訊可分享。
+
+---
+
+## XScanner 2.0
 
 XScanner 是 Windows x64 命令列靜態分析工具，用來整理 C#、SQL Server 預存程序與資料表之間的相依關係。正式 `win-x64` 套件為 self-contained，使用者電腦不需要另外安裝 .NET。
 
@@ -126,5 +179,5 @@ xscanner deadlock <name> --shared
 
 ## 補充
 
-- 使用者安裝與解除安裝腳本位於 [scripts](C:\SideProject\XScanner\scripts)。
-- 更完整的繁中操作說明可參考 [USER_MANUAL.zh-TW.md](C:\SideProject\XScanner\docs\USER_MANUAL.zh-TW.md)。
+- 使用者安裝與解除安裝腳本位於 [scripts](scripts)。
+- 更完整的繁中操作說明可參考 [USER_MANUAL.zh-TW.md](docs/USER_MANUAL.zh-TW.md)。
