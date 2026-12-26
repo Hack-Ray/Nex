@@ -16,9 +16,10 @@ internal enum LinkKind
 /// <summary>What a project says it uses.</summary>
 /// <param name="Paths">Where it may be. Several when that depends on how somebody builds.</param>
 /// <param name="Unknown">The property without which the path cannot be told.</param>
+/// <param name="Undefined">No file defines that property, at least not for this configuration.</param>
 /// <param name="InBuild">False when the project does not compile against it.</param>
 internal sealed record Link(
-    LinkKind Kind, string Name, IReadOnlyList<string> Paths, string? Unknown, bool Conditional, bool InBuild,
+    LinkKind Kind, string Name, IReadOnlyList<string> Paths, string? Unknown, bool Undefined, bool Conditional, bool InBuild,
     SourceFile DeclaredIn, int Line)
 {
     public bool IsPackage => Kind == LinkKind.Package || Paths.Any(IsPackagePath);
@@ -98,7 +99,9 @@ internal sealed partial class ProjectReader
         var links = new Dictionary<object, Link>();
         if (_results.Try(file, () => Read(project, links)))
         {
-            project.Links.AddRange(links.Values);
+            // Some names of configurations and platforms never belong together. A property
+            // that is only missing there tells nothing.
+            project.Links.AddRange(links.Values.Select(l => l.Undefined && l.Paths.Count > 0 ? l with { Unknown = null } : l));
             return project;
         }
         // Its code may still be read without the project.
@@ -259,6 +262,9 @@ internal sealed partial class ProjectReader
         private readonly Builds _known;
         private readonly XElement? _root;
         private readonly bool _isSdk;
+
+        /// <summary>The only configuration that certainly exists.</summary>
+        private readonly bool _isMain;
         private readonly HashSet<SourceFile> _imported = [];
         private readonly List<(SourceFile File, XElement Group, bool? Applies)> _items = [];
         private readonly List<(object Key, Link Link)> _links = [];
@@ -280,6 +286,7 @@ internal sealed partial class ProjectReader
             _project = project;
             _known = known;
             Build = build;
+            _isMain = build.Configuration == Usual.Configuration && build.Platform == Usual.Platform;
             _properties["MSBuildProjectName"] = Paths.WithoutExtension(file.Name);
             _properties["MSBuildProjectFile"] = Paths.Last(file.Name);
             _properties["MSBuildProjectExtension"] = ".csproj";
@@ -362,6 +369,7 @@ internal sealed partial class ProjectReader
                 {
                     Paths = [.. other.Paths.Union(link.Paths)],
                     Unknown = other.Unknown ?? link.Unknown,
+                    Undefined = (other.Unknown is null || other.Undefined) && (link.Unknown is null || link.Undefined),
                     Conditional = other.Conditional && link.Conditional,
                     InBuild = other.InBuild || link.InBuild,
                 };
@@ -491,7 +499,7 @@ internal sealed partial class ProjectReader
             if (path.Missing is { } missing)
             {
                 // Files of the SDK, of Visual Studio and of packages.
-                if (!IsToolProperty(missing))
+                if (!IsToolProperty(missing) && (_isMain || !path.Undefined))
                     Report(file, import, "unresolved_property", $"the path of an imported file uses {missing}");
                 return;
             }
@@ -614,7 +622,7 @@ internal sealed partial class ProjectReader
                     break;
                 case "PackageReference":
                     foreach (var name in Names(item, "Include"))
-                        Add(LinkKind.Package, name, name, [], null);
+                        Add(LinkKind.Package, name, name, []);
                     break;
                 case "InternalsVisibleTo" when _isSdk && !IsOff("GenerateAssemblyInfo") && !IsOff("GenerateInternalsVisibleToAttributes"):
                     foreach (var name in Names(item, "Include"))
@@ -641,8 +649,9 @@ internal sealed partial class ProjectReader
                     _project.Friends.Add(friend.Text);
             }
 
-            void Add(LinkKind link, string include, string name, IReadOnlyList<string> paths, string? unknown, bool inBuild = true, XObject? at = null) =>
-                _links.Add(((item, link, include, name), new Link(link, name, paths, unknown, condition is null, inBuild, file, Line(at ?? item))));
+            void Add(LinkKind link, string include, string name, IReadOnlyList<string> paths,
+                string? unknown = null, bool undefined = false, bool inBuild = true, XObject? at = null) =>
+                _links.Add(((item, link, include, name), new Link(link, name, paths, unknown, undefined, condition is null, inBuild, file, Line(at ?? item))));
 
             void Reference(SourceFile file, XElement item, string include, bool? condition)
             {
@@ -656,34 +665,34 @@ internal sealed partial class ProjectReader
                 if (path is null)
                 {
                     var unknown = Expand(file, name);
-                    Add(LinkKind.Reference, include, unknown.Text, [], unknown.Missing);
+                    Add(LinkKind.Reference, include, unknown.Text, [], unknown.Missing, unknown.Undefined);
                     return;
                 }
-                var (paths, missing) = Places(file, path);
+                var (paths, missing, undefined) = Places(file, path);
                 if (isPath && Glob.IsPattern(path))
                 {
                     foreach (var library in paths.SelectMany(Match).Where(f => f.Is(".dll")))
-                        Add(LinkKind.Reference, include, Paths.WithoutExtension(library.Name), [library.FullPath], null);
+                        Add(LinkKind.Reference, include, Paths.WithoutExtension(library.Name), [library.FullPath]);
                     if (missing is null)
                         return;
                 }
-                Add(LinkKind.Reference, include, Expand(file, name).Text, paths, missing, at: hint);
+                Add(LinkKind.Reference, include, Expand(file, name).Text, paths, missing, undefined, at: hint);
             }
 
             void ProjectReference(SourceFile file, XElement item, string include, bool? condition)
             {
                 var inBuild = !Children(item, "ReferenceOutputAssembly").Any(v => v.Equals("false", StringComparison.OrdinalIgnoreCase));
-                var (paths, missing) = Places(file, include);
+                var (paths, missing, undefined) = Places(file, include);
                 foreach (var path in paths.DefaultIfEmpty(""))
                 {
                     if (Glob.IsPattern(path))
                     {
                         foreach (var project in Match(path).Where(f => f.Is(".csproj")))
-                            Add(LinkKind.Project, include, Paths.WithoutExtension(project.Name), [project.FullPath], null, inBuild);
+                            Add(LinkKind.Project, include, Paths.WithoutExtension(project.Name), [project.FullPath], inBuild: inBuild);
                     }
                     else
                     {
-                        Add(LinkKind.Project, include, Paths.WithoutExtension(include), path == "" ? [] : [path], missing, inBuild);
+                        Add(LinkKind.Project, include, Paths.WithoutExtension(include), path == "" ? [] : [path], missing, undefined, inBuild);
                     }
                 }
             }
@@ -702,10 +711,10 @@ internal sealed partial class ProjectReader
         private static string[] Names(XElement item, string attribute) => Split(item.Attribute(attribute)?.Value);
 
         /// <summary>The place that a path means, if it is known.</summary>
-        private (IReadOnlyList<string> Paths, string? Missing) Places(SourceFile file, string path)
+        private (IReadOnlyList<string> Paths, string? Missing, bool Undefined) Places(SourceFile file, string path)
         {
             var expanded = Expand(file, path);
-            return (expanded.Missing is null ? [Paths.Join(_file.Folder, expanded.Text)] : [], expanded.Missing);
+            return (expanded.Missing is null ? [Paths.Join(_file.Folder, expanded.Text)] : [], expanded.Missing, expanded.Undefined);
         }
 
         private void Compile(SourceFile file, XElement item, bool? condition)

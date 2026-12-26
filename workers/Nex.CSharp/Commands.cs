@@ -324,6 +324,14 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
         "ExecuteNonQuery", "ExecuteScalar", "ExecuteReader", "ExecuteXmlReader", "ExecuteDataSet", "ExecuteDataTable", "FillDataSet",
     };
 
+    private static readonly HashSet<string> Dapper =
+        ["Execute", "Query", "QueryFirst", "QueryFirstOrDefault", "QuerySingle", "QuerySingleOrDefault", "QueryMultiple"];
+
+    /// <summary>Then these methods of a value whose type is unknown are clear enough.</summary>
+    private readonly Lazy<bool> _importsDapper = new(() => model.SyntaxTree.GetRoot()
+        .DescendantNodes(n => n is CompilationUnitSyntax or BaseNamespaceDeclarationSyntax)
+        .OfType<UsingDirectiveSyntax>().Any(u => u.NamespaceOrType.ToString() == "Dapper"));
+
     /// <summary>A class that looks like a command, but whose provider is not known.</summary>
     public bool IsUnknownCommand(BaseObjectCreationExpressionSyntax node, string type, int? owner)
     {
@@ -365,7 +373,9 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
         var onConnection = receiver is not null && IsConnection(receiver);
         // `SqlMapper.Execute(connection, ...)` is the same as `connection.Execute(...)`.
         var isDapper = name is not null && (name.StartsWith("Execute", StringComparison.Ordinal) || name.StartsWith("Query", StringComparison.Ordinal))
-            && (onConnection || arguments.Any(IsConnection));
+            && (onConnection || arguments.Any(IsConnection)
+                || (hasText && method is null && !isDefined && Dapper.Contains(WithoutAsync(name)) && receiver is not null
+                    && IsUnknown(receiver) && _importsDapper.Value));
         if (!hasType && !(hasText && (onConnection || isDapper || IsCommandMaker(node, method))) && !(hasUnknown && isDapper)
             && !(IsSqlName(name, arguments, hasText, hasUnknown)
                 && (method is not null || (IsUnknownReceiver(node, receiver, name!) && (isLast || !isDefined || IsDatabase(receiver))))))
@@ -397,6 +407,9 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
         _ => null,
     };
 
+    private static string WithoutAsync(string name) =>
+        name.EndsWith("Async", StringComparison.Ordinal) ? name[..^"Async".Length] : name;
+
     private bool IsConnection(ExpressionSyntax expression) => Is(model.GetTypeInfo(expression).Type, "Connection");
 
     private bool IsString(ExpressionSyntax expression) => model.GetTypeInfo(expression).Type is { } type
@@ -410,8 +423,7 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
     {
         if (name is null)
             return false;
-        if (name.EndsWith("Async", StringComparison.Ordinal))
-            name = name[..^"Async".Length];
+        name = WithoutAsync(name);
         // A real command has these methods too, but gives them no text.
         return EntityFramework.Contains(name) ? hasText || hasUnknown
             : Helpers.Contains(name) && (hasText || (hasUnknown && arguments.Count > 1));

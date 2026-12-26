@@ -1011,7 +1011,40 @@ fn references_of_every_configuration_count() {
                 + &item("libs\\$(Configuration)\\Shared.dll"),
             vec![uses("Debug"), uses("Release"), uses("Staging")],
         ),
+        // Nobody builds Release for x64, so what is missing there is no gap.
+        (
+            when("'$(Configuration)|$(Platform)' == 'Debug|x64'", "Dir", "Debug")
+                + &when("'$(Configuration)|$(Platform)' == 'Release|AnyCPU'", "Dir", "Release")
+                + &item("libs\\$(Dir)\\Shared.dll")
+                + "<Import Project=\"$(Dir).props\" Condition=\"'$(Dir)' != 'Debug' and '$(Dir)' != 'Release'\" />",
+            both.clone(),
+        ),
+        // But a value that cannot be evaluated is one.
+        (
+            when(debug, "Dir", "$([System.IO.Path]::GetTempPath())")
+                + &when("'$(Configuration)' == 'Release'", "Dir", "Release")
+                + &item("libs\\$(Dir)\\Shared.dll"),
+            vec![
+                "? unresolved_property: Shared; its path uses $(Dir)".into(),
+                uses("Release"),
+            ],
+        ),
+        (
+            when(debug, "Dir", "$([System.IO.Path]::GetTempPath())")
+                + &when("'$(Configuration)' == 'Special'", "Dir", "Debug")
+                + &item("libs\\$(Dir)\\Shared.dll"),
+            vec![
+                "? unresolved_property: Shared; its path uses $(Dir)".into(),
+                uses("Debug"),
+            ],
+        ),
         (choose(debug), both.clone()),
+        // A build can set another platform than the project.
+        (
+            "<PropertyGroup><Platform>AnyCPU</Platform></PropertyGroup>".to_owned()
+                + &choose("'$(Platform)' == 'x64'"),
+            both.clone(),
+        ),
         (choose("'$(Platform)' == 'ARM'"), both.clone()),
         // One target of several, or none of them.
         (
@@ -1181,6 +1214,7 @@ fn sql_that_packages_run_is_a_gap() {
         ("this.c?.Query<Order>(\"EXEC dbo.a\");", "Query"),
         // Dapper
         ("SqlMapper.Execute(c, \"EXEC dbo.a\");", "Execute"),
+        ("using var x = Some.Open(); x.Execute(\"EXEC dbo.a\");", "Execute"),
         ("c.Execute(new CommandDefinition(\"dbo.a\", commandType: CommandType.StoredProcedure));", "CommandDefinition"),
         ("CommandDefinition d = new(\"dbo.a\"); c.Query<Order>(d);", "CommandDefinition"),
         ("c.Execute(new CommandDefinition(parameters: null, commandText: p));", "CommandDefinition"),

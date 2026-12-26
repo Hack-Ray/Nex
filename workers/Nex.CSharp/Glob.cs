@@ -20,8 +20,7 @@ internal sealed class Glob
         foreach (var part in path[_prefix.Length..].Split('/'))
         {
             if (part != Folders || _parts is not [.., Folders])
-                // Like in MSBuild, `*.*` does not ask for a dot.
-                _parts.Add(part == "*.*" ? "*" : part);
+                _parts.Add(part);
         }
         // The last part names files.
         if (_parts[^1] == Folders)
