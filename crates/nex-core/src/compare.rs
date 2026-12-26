@@ -97,6 +97,30 @@ impl<'a> Files<'a> {
     }
 }
 
+/// File types of a snapshot. An analyzer that could not run may have declared fewer of them,
+/// so a file of another type was not necessarily missing.
+pub(crate) struct Types<'a> {
+    base: &'a Version,
+    known: HashSet<Option<String>>,
+}
+
+fn ending(file: &str) -> Option<String> {
+    file.rsplit_once('.').map(|(_, e)| e.to_lowercase())
+}
+
+impl<'a> Types<'a> {
+    pub fn new(base: &'a Version) -> Self {
+        let known = base.files.iter().map(|f| ending(&f.file)).collect();
+        Self { base, known }
+    }
+
+    /// Whether the snapshot would have the file if it had existed.
+    pub fn had(&self, file: &FileVersion) -> bool {
+        let identity = self.base.analyzers.get(&file.language);
+        identity.is_none_or(|i| i != UNAVAILABLE) || self.known.contains(&ending(&file.file))
+    }
+}
+
 /// The changed files of one source, in order.
 pub(crate) fn changes(
     source: &str,
@@ -125,13 +149,9 @@ pub(crate) fn changes(
             None => add(&old.file, FileState::Deleted),
         }
     }
-    let ending = |file: &str| file.rsplit_once('.').map(|(_, e)| e.to_lowercase());
-    let known: HashSet<_> = base.files.iter().map(|f| ending(&f.file)).collect();
+    let types = Types::new(base);
     for new in now.iter().filter(|f| f.source == source) {
-        let unavailable = base.analyzers.get(&new.language).map(String::as_str);
-        if before.get(source, &new.file).is_some()
-            || (unavailable == Some(UNAVAILABLE) && !known.contains(&ending(&new.file)))
-        {
+        if before.get(source, &new.file).is_some() || !types.had(new) {
             continue;
         }
         let state = match new.hash {

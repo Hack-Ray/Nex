@@ -15,7 +15,7 @@
 //! source or file cannot be read or analyzed, it is unconfirmed instead.
 
 use crate::analysis::Registry;
-use crate::compare::{self, FileChange, FileState, Files, Paths};
+use crate::compare::{self, FileChange, FileState, Files, Paths, Types};
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::scan::{collect, describe, Listed, UNAVAILABLE};
@@ -285,6 +285,8 @@ struct Comparison<'a> {
     new: Side<'a>,
     config: &'a Config,
     paths: &'a Paths,
+    /// File types of the snapshot.
+    types: Types<'a>,
     /// Languages whose results can differ although nothing in the files did, and why.
     unstable: BTreeMap<String, &'static str>,
     /// Files, by source and language, that are new or changed and not completely analyzed.
@@ -337,6 +339,7 @@ impl<'a> Comparison<'a> {
         }
         let renamed = renamed(&old, &new);
         Self {
+            types: Types::new(old.version),
             old,
             new,
             config,
@@ -709,6 +712,10 @@ impl<'a> Comparison<'a> {
     fn additional(&self, id: &str) -> Option<Finding> {
         let added = Some((Kind::Added, None, None));
         for d in self.new.of(id).iter().filter(|d| !d.partial) {
+            let now = self.new.files.get(&d.source, &d.file);
+            if now.is_some_and(|now| !self.types.had(now)) {
+                return None;
+            }
             let Some(before) = self.old.files.get(&d.source, &d.file) else {
                 if let Some(around) = self.old.files.closed_around(&d.source, &d.file) {
                     let detail = format!("the snapshot could not read {}", around.file);
@@ -716,7 +723,6 @@ impl<'a> Comparison<'a> {
                 }
                 continue;
             };
-            let now = self.new.files.get(&d.source, &d.file);
             let same = before.hash.is_some() && before.hash == now.and_then(|n| n.hash.clone());
             let unstable = self.unstable.contains_key(&self.language(d, &self.new));
             match before.problem.as_deref() {

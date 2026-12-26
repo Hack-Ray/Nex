@@ -53,7 +53,7 @@ pub struct FileVersion {
     pub problem: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct DefinedAt {
     pub object: String,
     pub source: String,

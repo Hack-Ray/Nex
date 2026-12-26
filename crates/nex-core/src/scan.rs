@@ -243,6 +243,8 @@ pub(crate) fn collect(
     }
     scan.flush()?;
     scan.link()?;
+    // Results that were used again came first.
+    scan.definitions.sort();
     let gaps = scan.graph.gaps.iter().map(|gap| Gap {
         from: gap.from.clone(),
         reference: format!("{}: {}", gap.code, gap.detail),

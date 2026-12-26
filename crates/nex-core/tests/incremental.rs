@@ -1,0 +1,412 @@
+//! A scan that uses earlier analyses must find the same as one that analyzes everything.
+
+mod common;
+
+use common::Sandbox;
+use nex_core::scan::{scan, ScanReport};
+use nex_core::status::{status, State};
+use nex_core::workspace::Workspace;
+use nex_store::{latest_version, Snapshot};
+use std::fs;
+
+fn last(sandbox: &Sandbox) -> Snapshot {
+    nex_store::snapshot(&sandbox.root(), None).unwrap().unwrap()
+}
+
+/// Everything of a report that must not depend on how the scan worked.
+fn found(report: &ScanReport) -> String {
+    let sources = &report.sources;
+    format!("{:?} {sources:?} {:?}", report.gaps, report.skipped)
+}
+
+/// Scan, then scan everything again. Returns what the first one analyzed.
+fn check(sandbox: &Sandbox, name: &str) -> Vec<String> {
+    sandbox.analyzed();
+    let report = sandbox.scan();
+    let analyzed = sandbox.analyzed();
+    let (quick, version) = (sandbox.graph(), last(sandbox).version.unwrap());
+    let complete = sandbox.scan_full();
+    assert!(!sandbox.analyzed().is_empty(), "{name}: not a full scan");
+    assert_eq!(quick, sandbox.graph(), "{name}");
+    assert_eq!(found(&report), found(&complete), "{name}");
+    let again = last(sandbox).version.unwrap();
+    assert!(version == again, "{name}:\n{version:?}\n{again:?}");
+    analyzed
+}
+
+type Step = (&'static str, fn(&mut Sandbox), &'static [&'static str]);
+
+/// All code of all sources, in the order of [`Sandbox::analyzed`].
+const CODE: &[&str] = &[
+    "app.project",
+    "lib.bin",
+    "main.code",
+    "orders.code",
+    "shop.project",
+];
+
+#[test]
+fn every_kind_of_change_gives_the_result_of_a_full_scan() {
+    let mut sandbox = Sandbox::shop("steps");
+    check(&sandbox, "first scan");
+    let steps: &[Step] = &[
+        ("nothing", |_| {}, &[]),
+        (
+            "same content, another time",
+            |s| s.write("db/save.sql", "proc Save\nuses Orders\n"),
+            &[],
+        ),
+        // Only the changed script is analyzed. No code is.
+        (
+            "changed procedure",
+            |s| s.write("db/save.sql", "proc Save\nuses Audit\n"),
+            &["save.sql"],
+        ),
+        (
+            "new procedure",
+            |s| s.write("db/new.sql", "proc New\nuses Save\n"),
+            &["new.sql"],
+        ),
+        ("deleted procedure", |s| s.delete("db/close.sql"), &[]),
+        (
+            "procedure is back",
+            |s| s.write("db/close.sql", "proc Close\n"),
+            &["close.sql"],
+        ),
+        (
+            "moved script",
+            |s| s.rename("db/new.sql", "db/procs/new.sql"),
+            &["procs/new.sql"],
+        ),
+        (
+            "broken script",
+            |s| s.write("db/new.sql", "???"),
+            &["new.sql"],
+        ),
+        (
+            "binding",
+            |s| drop(s.open().bind("local", "db").unwrap()),
+            &[],
+        ),
+        (
+            "no binding of the server",
+            |s| drop(s.open().bind("server", "local").unwrap()),
+            &[],
+        ),
+        (
+            "the binding is back",
+            |s| drop(s.open().bind("server", "db").unwrap()),
+            &[],
+        ),
+        // Files of a language that explain each other are analyzed together.
+        ("project", |s| s.write("server/shop.project", "Store"), CODE),
+        (
+            "project is back",
+            |s| s.write("server/shop.project", "Shop"),
+            CODE,
+        ),
+        ("library", |s| s.write("server/lib.bin", "other"), CODE),
+        (
+            "SQL in code",
+            |s| {
+                s.write(
+                    "server/orders.code",
+                    "fn Save\nsql Orders\nend\nfn Close\nsql Close\nend\n",
+                )
+            },
+            // The embedded statement for Orders is new, the one for Close is not.
+            &[
+                "app.project",
+                "lib.bin",
+                "main.code",
+                "orders.code",
+                "orders.code",
+                "shop.project",
+            ],
+        ),
+        (
+            "unreadable text",
+            |s| s.write("db/save.sql", [0xFF, 0]),
+            &[],
+        ),
+        (
+            "another SQL analyzer",
+            |s| s.sql = Some("2"),
+            &[
+                "close.sql",
+                "new.sql",
+                "orders.code",
+                "orders.code",
+                "procs/new.sql",
+                "tables.sql",
+            ],
+        ),
+        ("another code analyzer", |s| s.code = Some("2"), CODE),
+        ("no SQL analyzer", |s| s.sql = None, &[]),
+    ];
+    for (name, change, expected) in steps {
+        change(&mut sandbox);
+        let mut analyzed = check(&sandbox, name);
+        analyzed.sort();
+        assert_eq!(analyzed, *expected, "{name}");
+    }
+
+    // An analyzer that was missing leaves nothing that could be used as its answer.
+    sandbox.sql = Some("2");
+    let analyzed = check(&sandbox, "the SQL analyzer is back");
+    assert!(analyzed.contains(&"tables.sql".to_owned()), "{analyzed:?}");
+}
+
+#[test]
+fn moved_and_removed_sources_give_the_result_of_a_full_scan() {
+    let sandbox = Sandbox::shop("sources");
+    sandbox.scan();
+    fs::rename(sandbox.folder.join("server"), sandbox.folder.join("moved")).unwrap();
+    let workspace = sandbox.open();
+    let mut allow = |_: &std::path::Path| nex_core::workspace::Approval::Granted;
+    let to = sandbox.folder.join("moved");
+    workspace.relocate("server", &to, &mut allow).unwrap();
+    // Projects refer to each other by paths, so these count for code but not for SQL.
+    assert_eq!(check(&sandbox, "relocated"), CODE);
+    workspace.remove("server").unwrap();
+    assert_eq!(check(&sandbox, "removed"), ["app.project", "main.code"]);
+}
+
+#[test]
+fn analyses_of_an_analyzer_without_identity_are_not_used_again() {
+    let sandbox = Sandbox::shop("identity");
+    for _ in 0..2 {
+        scan(&sandbox.open(), &sandbox.forgetful()).unwrap();
+        assert_eq!(sandbox.analyzed().len(), 10);
+    }
+}
+
+/// Run SQL on the index.
+fn sqlite(sandbox: &Sandbox, sql: &str) {
+    let path = sandbox.root().join(".nex/index.db");
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+}
+
+#[test]
+fn damaged_analyses_are_made_again() {
+    let sandbox = Sandbox::shop("damaged");
+    sandbox.scan();
+    let expected = sandbox.graph();
+    sandbox.analyzed();
+    let empty = "UPDATE analyses SET value = replace(value, 'orders', 'other')";
+    for damage in [
+        empty,
+        "UPDATE analyses SET value = substr(value, 1, 20)",
+        "UPDATE analyses SET value = '{}'",
+        "UPDATE analyses SET digest = ''",
+        "UPDATE analyses SET value = x'FF00'",
+        "DELETE FROM analyses WHERE key = (SELECT max(key) FROM analyses)",
+        "DELETE FROM analyses",
+        "DROP TABLE analyses",
+    ] {
+        sqlite(&sandbox, damage);
+        let report = sandbox.scan();
+        assert!(!report.rebuilt, "{damage}");
+        assert_eq!(sandbox.graph(), expected, "{damage}");
+        if damage != empty {
+            assert!(!sandbox.analyzed().is_empty(), "{damage}");
+        }
+        sandbox.scan();
+        assert!(sandbox.analyzed().is_empty(), "not saved after {damage}");
+    }
+}
+
+#[test]
+fn a_broken_index_is_replaced_and_kept_aside() {
+    let sandbox = Sandbox::shop("broken");
+    sandbox.scan();
+    let expected = sandbox.graph();
+    let index = sandbox.root().join(".nex/index.db");
+    let intact = fs::read(&index).unwrap();
+    let mut garbage = intact.clone();
+    garbage[100..].fill(0xAB);
+    for broken in [
+        &intact[..intact.len() / 3],
+        b"not a database, but long enough",
+        &garbage,
+    ] {
+        for sidecar in ["index.db-wal", "index.db-shm"] {
+            let _ = fs::remove_file(index.with_file_name(sidecar));
+        }
+        fs::write(&index, broken).unwrap();
+        let error = status(&sandbox.open(), &sandbox.registry()).unwrap_err();
+        assert_eq!(error.code, "damaged_index", "{error}");
+        let report = sandbox.scan();
+        assert!(report.rebuilt);
+        assert_eq!(report.snapshot, 1);
+        assert_eq!(sandbox.graph(), expected);
+        assert!(index.with_file_name("index.db.damaged").exists());
+        assert!(!sandbox.scan().rebuilt);
+    }
+}
+
+/// The library changes while the analyzer reads it. The hash from before belongs to
+/// another file then.
+#[test]
+fn analyses_of_files_that_change_meanwhile_are_not_saved() {
+    use nex_core::analysis::{Analysis, Registry, SourceAnalyzer, Unit};
+    struct Racing(common::Log);
+    impl SourceAnalyzer for Racing {
+        fn language(&self) -> &str {
+            "racing"
+        }
+        fn extensions(&self) -> &[&str] {
+            &[".bin"]
+        }
+        fn binaries(&self) -> &[&str] {
+            &[".bin"]
+        }
+        fn needs_all_files(&self) -> bool {
+            true
+        }
+        fn database(&self) -> Option<&dyn nex_core::DatabaseRules> {
+            None
+        }
+        fn identity(&self) -> Option<String> {
+            Some("1".into())
+        }
+        fn analyze(&self, units: &[Unit]) -> nex_core::error::Result<Vec<Analysis>> {
+            let runs = self.0.borrow().len();
+            self.0.borrow_mut().push(String::new());
+            if runs == 0 {
+                fs::write(units[0].path.as_ref().unwrap(), "new").unwrap();
+            }
+            let language = "racing".to_owned();
+            Ok(vec![
+                Analysis {
+                    language,
+                    ..Analysis::default()
+                };
+                units.len()
+            ])
+        }
+    }
+    let sandbox = Sandbox::new("racing");
+    sandbox.write("app/a.bin", "old");
+    let log = common::Log::default();
+    let mut registry = Registry::default();
+    registry.register(Box::new(Racing(log.clone()))).unwrap();
+    for runs in [1, 2, 2] {
+        scan(&sandbox.open(), &registry).unwrap();
+        assert_eq!(log.borrow().len(), runs);
+        // Back to what the first scan saw before the analysis.
+        sandbox.write("app/a.bin", "old");
+    }
+}
+
+#[test]
+fn a_source_that_became_empty_is_only_scanned_on_purpose() {
+    let sandbox = Sandbox::shop("empty");
+    sandbox.scan();
+    let before = sandbox.graph();
+    fs::remove_dir_all(sandbox.folder.join("db")).unwrap();
+    fs::create_dir(sandbox.folder.join("db")).unwrap();
+    let error = scan(&sandbox.open(), &sandbox.registry()).unwrap_err();
+    assert_eq!(error.code, "empty_source");
+    assert_eq!(sandbox.graph(), before);
+    sandbox.scan_full();
+    assert_ne!(sandbox.graph(), before);
+    // Now it is known to be empty.
+    sandbox.scan();
+}
+
+#[test]
+fn scans_at_the_same_time_leave_a_complete_snapshot() {
+    let sandbox = Sandbox::shop("parallel");
+    sandbox.scan();
+    let expected = sandbox.graph();
+    let (root, expected) = (sandbox.root(), &expected);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                // The log of a sandbox stays in its thread.
+                let own = Sandbox::new("parallel-registry");
+                let workspace = Workspace::open(&root).unwrap();
+                for _ in 0..5 {
+                    scan(&workspace, &own.registry()).unwrap();
+                    let graph = nex_core::latest_graph(&root).unwrap();
+                    assert_eq!(&graph, expected);
+                }
+            });
+        }
+    });
+    let report = status(&sandbox.open(), &sandbox.registry()).unwrap();
+    assert_eq!(report.index, State::Current);
+    assert_eq!(report.snapshots.len(), 1, "all scans had the same result");
+}
+
+#[test]
+fn status_tells_what_a_scan_would_find() {
+    let mut sandbox = Sandbox::shop("status");
+    let state = |sandbox: &Sandbox| {
+        let report = status(&sandbox.open(), &sandbox.registry()).unwrap();
+        let sources: Vec<_> = report
+            .sources
+            .iter()
+            .map(|s| {
+                let files = s
+                    .changes
+                    .iter()
+                    .map(|c| format!("{:?} {}", c.change, c.file));
+                format!(
+                    "{} {:?} {}",
+                    s.alias,
+                    s.state,
+                    files.collect::<Vec<_>>().join(", ")
+                )
+            })
+            .collect();
+        (report.index, report.reasons, sources)
+    };
+    assert_eq!(state(&sandbox).0, State::NotScanned);
+    sandbox.scan();
+    sandbox.analyzed();
+    let current = ["local Current ", "server Current ", "db Current "].map(str::to_owned);
+    assert_eq!(state(&sandbox), (State::Current, vec![], current.to_vec()));
+
+    sandbox.write("db/new.sql", "proc New");
+    sandbox.write("db/save.sql", "proc Save # changed");
+    sandbox.delete("db/close.sql");
+    // Nobody analyzes this one.
+    sandbox.write("db/notes.txt", "text");
+    let (index, reasons, sources) = state(&sandbox);
+    assert_eq!((index, reasons), (State::Outdated, vec![]));
+    assert_eq!(
+        sources[2],
+        "db Outdated Deleted close.sql, Added new.sql, Modified save.sql"
+    );
+    sandbox.scan();
+    assert_eq!(state(&sandbox).0, State::Current);
+    sandbox.analyzed();
+
+    sandbox.sql = Some("2");
+    assert_eq!(state(&sandbox).1, ["analyzer_changed"]);
+    sandbox.sql = Some("1");
+    sandbox.open().bind("local", "db").unwrap();
+    assert_eq!(state(&sandbox).1, ["settings_changed"]);
+    sandbox.scan();
+
+    sandbox.rename("server", "away");
+    let (index, _, sources) = state(&sandbox);
+    assert_eq!(index, State::Offline);
+    assert_eq!(sources[1], "server Offline ");
+    sandbox.analyzed();
+    let info = latest_version(&sandbox.root()).unwrap().unwrap().0;
+    assert_eq!(
+        status(&sandbox.open(), &sandbox.registry())
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .id,
+        info.id
+    );
+    assert!(sandbox.analyzed().is_empty(), "status analyzes nothing");
+}

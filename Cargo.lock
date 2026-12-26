@@ -163,6 +163,7 @@ name = "nex-core"
 version = "0.1.0"
 dependencies = [
  "nex-store",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

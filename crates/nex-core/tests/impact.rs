@@ -1,0 +1,364 @@
+//! What `nex impact` reports for changes, and what it leaves unconfirmed.
+
+mod common;
+
+use common::Sandbox;
+use nex_core::impact::{impact, ImpactReport, Kind};
+use std::fs;
+
+fn compare(sandbox: &Sandbox) -> ImpactReport {
+    let before = fs::read(sandbox.root().join(".nex/index.db")).unwrap();
+    let report = impact(&sandbox.open(), &sandbox.registry(), None, usize::MAX).unwrap();
+    let after = fs::read(sandbox.root().join(".nex/index.db")).unwrap();
+    assert!(before == after, "impact changed the index");
+    report
+}
+
+/// `<change>[/reason] <name>: <distance> <graph> <dependent>, ...`
+fn changes(report: &ImpactReport) -> Vec<String> {
+    let one = |c: &nex_core::impact::Change| {
+        let reason = c.reason.iter().map(|r| format!("/{r}")).collect::<String>();
+        let users = c.dependents.iter();
+        let users = users.map(|d| format!("{} {:?} {}", d.distance(), d.graph, d.name));
+        let users = users.collect::<Vec<_>>().join(", ");
+        format!("{:?}{reason} {}: {users}", c.change, c.name)
+    };
+    report.changes.iter().map(one).collect()
+}
+
+/// `<source> <file> <code>`
+fn notes(report: &ImpactReport) -> Vec<String> {
+    let text = |t: &Option<String>| t.clone().unwrap_or_else(|| "-".into());
+    let all = report.unconfirmed.iter();
+    all.map(|n| format!("{} {} {}", text(&n.source), text(&n.file), n.code))
+        .collect()
+}
+
+const NOTHING: [&str; 0] = [];
+
+#[test]
+fn deleted_new_and_changed_procedures_use_the_right_graph() {
+    let sandbox = Sandbox::shop("graphs");
+    sandbox.scan();
+    let report = compare(&sandbox);
+    assert_eq!(changes(&report), NOTHING);
+    assert_eq!(notes(&report), NOTHING);
+
+    // Close is gone, but its caller still runs it. New has a caller only now. Save lost one
+    // caller, got another one and kept the third.
+    sandbox.write(
+        "db/other.sql",
+        "proc Keeps\nuses Save\nend\nproc Loses\nuses Save\n",
+    );
+    sandbox.scan();
+    sandbox.delete("db/close.sql");
+    sandbox.write("db/save.sql", "proc Save\nuses Audit\n");
+    sandbox.write("db/new.sql", "proc New\nuses Orders\n");
+    sandbox.write(
+        "db/other.sql",
+        "proc Keeps\nuses Save\nend\nproc Loses\nuses New\nend\nproc Gets\nuses Save\n",
+    );
+    let report = compare(&sandbox);
+    assert_eq!(
+        changes(&report),
+        [
+            "Deleted db::dbo.close: 1 Old server::Close, 2 Old local::Cancel",
+            "Modified/content db::dbo.loses: ",
+            "Modified/content db::dbo.save: 1 New db::dbo.gets, 1 Both db::dbo.keeps, \
+             1 Old db::dbo.loses, 1 Both server::Save, 2 Both local::Submit",
+            "Added db::dbo.gets: ",
+            "Added db::dbo.new: 1 New db::dbo.loses",
+        ]
+    );
+    // The evidence says where to look, in both versions.
+    let save = &report.changes[2];
+    let keeps = save
+        .dependents
+        .iter()
+        .find(|d| d.name.ends_with("keeps"))
+        .unwrap();
+    let place = |e: &Option<nex_core::impact::Evidence>| {
+        let place = &e.as_ref().unwrap().places[0];
+        (place.file.clone(), place.line)
+    };
+    assert_eq!(place(&keeps.old), ("other.sql".into(), 2));
+    assert_eq!(place(&keeps.new), ("other.sql".into(), 2));
+
+    let near = impact(&sandbox.open(), &sandbox.registry(), None, 1).unwrap();
+    assert_eq!(
+        changes(&near)[0],
+        "Deleted db::dbo.close: 1 Old server::Close"
+    );
+}
+
+#[test]
+fn an_earlier_snapshot_can_be_the_base_after_a_scan() {
+    let sandbox = Sandbox::shop("base");
+    let first = sandbox.scan().snapshot;
+    // Scans without a change keep the first ID usable.
+    sandbox.scan();
+    let second = sandbox.scan().snapshot;
+    sandbox.delete("db/close.sql");
+    let third = sandbox.scan().snapshot;
+    let registry = sandbox.registry();
+    let compare = |base| impact(&sandbox.open(), &registry, base, usize::MAX);
+    assert_eq!(changes(&compare(None).unwrap()), NOTHING);
+    assert_eq!(changes(&compare(Some(third)).unwrap()), NOTHING);
+    for base in first..=second {
+        let report = compare(Some(base)).unwrap();
+        assert_eq!(changes(&report).len(), 1);
+        assert_eq!((report.base.id, report.other_bases[0].id), (second, third));
+    }
+    let error = compare(Some(third + 1)).unwrap_err();
+    assert_eq!(error.code, "unknown_snapshot");
+    assert!(error.message.contains("use one of 3, 4"), "{error}");
+    let new = Sandbox::shop("unscanned");
+    let error = impact(&new.open(), &registry, None, 1).unwrap_err();
+    assert_eq!(error.code, "not_scanned");
+}
+
+#[test]
+fn an_offline_source_is_not_deleted_and_the_others_are_compared() {
+    for case in ["missing", "empty", "file"] {
+        let sandbox = Sandbox::shop(case);
+        sandbox.scan();
+        sandbox.rename("server", "away");
+        let folder = sandbox.folder.join("server");
+        let code = match case {
+            "missing" => "offline",
+            "empty" => {
+                fs::create_dir(folder).unwrap();
+                "empty_source"
+            }
+            _ => {
+                fs::write(folder, "").unwrap();
+                "offline"
+            }
+        };
+        sandbox.delete("db/close.sql");
+        sandbox.write("app/main.code", "fn Submit\ncall Shop/Save\nend\n");
+        let report = compare(&sandbox);
+        // Code of the server may explain that of the app, so Cancel is not certain.
+        assert_eq!(
+            changes(&report),
+            [
+                "Deleted db::dbo.close: 1 Old server::Close, 2 Old local::Cancel",
+                "Unconfirmed/missing_source local::Cancel: ",
+            ],
+            "{case}"
+        );
+        assert_eq!(notes(&report), [format!("server - {code}")], "{case}");
+        let server = &report.sources[1];
+        assert!(!server.compared && server.files.is_empty());
+        let json = serde_json::to_string(&report).unwrap();
+        let folder = sandbox.folder.file_name().unwrap().to_str().unwrap();
+        assert!(!json.contains(folder), "an absolute path is shown: {json}");
+
+        // It comes back unchanged.
+        let _ = fs::remove_dir(sandbox.folder.join("server"));
+        let _ = fs::remove_file(sandbox.folder.join("server"));
+        sandbox.rename("away", "server");
+        assert_eq!(compare(&sandbox).sources[1].files, []);
+    }
+}
+
+#[test]
+fn files_that_cannot_be_analyzed_leave_their_objects_unconfirmed() {
+    let sandbox = Sandbox::shop("files");
+    sandbox.scan();
+    let close = "Unconfirmed/{} db::dbo.close: 1 Old server::Close, 2 Old local::Cancel";
+    for (content, code) in [
+        (&[0xFF, 0xFE, 0x00][..], "unsupported_encoding"),
+        (b"???", "parse_error"),
+    ] {
+        sandbox.write("db/close.sql", content);
+        let report = compare(&sandbox);
+        assert_eq!(changes(&report), [close.replace("{}", code)]);
+        assert_eq!(notes(&report)[0], format!("db close.sql {code}"));
+    }
+    // The procedure may have moved into the file with the error.
+    sandbox.delete("db/close.sql");
+    sandbox.write("db/moved.sql", "???");
+    let report = compare(&sandbox);
+    assert_eq!(changes(&report), [close.replace("{}", "incomplete")]);
+    // An error that was there before says nothing about it.
+    sandbox.write("db/close.sql", "proc Close\nuses Orders\n");
+    sandbox.scan();
+    sandbox.delete("db/close.sql");
+    assert!(changes(&compare(&sandbox))[0].starts_with("Deleted db::dbo.close"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_became_a_broken_link_hides_its_files() {
+    let sandbox = Sandbox::shop("link");
+    sandbox.write("db/procs/new.sql", "proc New\n");
+    sandbox.scan();
+    fs::remove_dir_all(sandbox.folder.join("db/procs")).unwrap();
+    assert_eq!(changes(&compare(&sandbox)), ["Deleted db::dbo.new: "]);
+    // The name of a link alone does not say that it is a folder, so give it an extension.
+    sandbox.rename("db/save.sql", "db/x.sql/save.sql");
+    sandbox.scan();
+    fs::remove_dir_all(sandbox.folder.join("db/x.sql")).unwrap();
+    std::os::unix::fs::symlink("nowhere", sandbox.folder.join("db/x.sql")).unwrap();
+    let report = compare(&sandbox);
+    assert!(changes(&report)[0].starts_with("Unconfirmed/unreadable db::dbo.save"));
+}
+
+#[test]
+fn without_an_analyzer_only_changed_files_are_uncertain() {
+    let mut sandbox = Sandbox::shop("unavailable");
+    sandbox.scan();
+    sandbox.sql = None;
+    sandbox.code = None;
+    let report = compare(&sandbox);
+    assert_eq!(changes(&report), NOTHING);
+    assert_eq!(notes(&report), ["- - no_analyzer"; 2]);
+    assert!(report.sources.iter().all(|s| s.files.is_empty()));
+    sandbox.write("db/save.sql", "proc Save\n");
+    let report = compare(&sandbox);
+    assert_eq!(
+        changes(&report),
+        ["Unconfirmed/no_analyzer db::dbo.save: 1 Old server::Save, 2 Old local::Submit"]
+    );
+
+    // The other way round, nothing is new only because it is analyzed now.
+    sandbox.write("db/save.sql", "proc Save\nuses Orders\n");
+    sandbox.scan();
+    (sandbox.sql, sandbox.code) = (Some("1"), Some("1"));
+    let report = compare(&sandbox);
+    assert_eq!(changes(&report), NOTHING);
+    assert_eq!(notes(&report), ["- - not_analyzed_before"; 2]);
+    sandbox.write("db/new.sql", "proc New\n");
+    assert_eq!(changes(&compare(&sandbox)), ["Added db::dbo.new: "]);
+}
+
+#[test]
+fn only_real_changes_of_an_object_count() {
+    let mut sandbox = Sandbox::shop("text");
+    sandbox.scan();
+    // Comments, empty lines, line ends, and another place.
+    sandbox.write("db/save.sql", "# new\r\n\r\nproc Save\r\n  uses Orders\r\n");
+    sandbox.rename("db/close.sql", "db/procs/close.sql");
+    let report = compare(&sandbox);
+    assert_eq!(changes(&report), NOTHING);
+    assert_eq!(report.sources[2].files.len(), 3);
+
+    // Something else in the file may concern all of its objects.
+    sandbox.write(
+        "db/tables.sql",
+        "option x\ntable Orders\nend\ntable Audit\nend\n",
+    );
+    let report = compare(&sandbox);
+    let shown = changes(&report);
+    assert_eq!(shown.len(), 2);
+    assert_eq!(shown[0], "Modified/surroundings db::dbo.audit: ");
+    assert!(shown[1].starts_with("Modified/surroundings db::dbo.orders: 1 Both"));
+    assert_eq!(notes(&report), ["db tables.sql untraced"]);
+
+    // A new analyzer alone is no change of the code.
+    sandbox.scan();
+    (sandbox.sql, sandbox.code) = (Some("2"), Some("2"));
+    let report = compare(&sandbox);
+    assert_eq!(changes(&report), NOTHING);
+    assert_eq!(notes(&report), ["- - analyzer_changed"; 2]);
+}
+
+#[test]
+fn a_changed_library_and_package_are_changes() {
+    let sandbox = Sandbox::shop("library");
+    sandbox.scan();
+    sandbox.write("server/lib.bin", "two");
+    assert_eq!(
+        changes(&compare(&sandbox)),
+        ["Modified/content server::lib.bin: "]
+    );
+    sandbox.delete("server/lib.bin");
+    assert_eq!(changes(&compare(&sandbox)), ["Deleted server::lib.bin: "]);
+    sandbox.write("server/lib.bin", "one");
+    // The same functions belong to another package, and the callers still use the old one.
+    sandbox.write("server/shop.project", "Store");
+    assert_eq!(
+        changes(&compare(&sandbox)),
+        [
+            "Deleted/identity server::Close: 1 Old local::Cancel",
+            "Deleted/identity server::Save: 1 Old local::Submit",
+            "Added server::Close: ",
+            "Added server::Save: ",
+        ]
+    );
+}
+
+#[test]
+fn another_database_in_a_source_does_not_replace_its_objects() {
+    let sandbox = Sandbox::shop("databases");
+    sandbox.write(
+        "db/tables.sql",
+        "use Main\ntable Orders\nend\ntable Audit\nend\n",
+    );
+    sandbox.delete("db/save.sql");
+    sandbox.delete("db/close.sql");
+    sandbox.scan();
+    // Now nex needs the name of the database to tell the tables apart.
+    sandbox.write("db/log.sql", "use Archive\ntable Log\n");
+    let report = compare(&sandbox);
+    assert_eq!(changes(&report), ["Added db::dbo.log in archive: "]);
+}
+
+#[test]
+fn changed_settings_are_no_deletion() {
+    let sandbox = Sandbox::shop("settings");
+    sandbox.write("db2/save.sql", "proc Save\n");
+    sandbox.add("db2", "db2");
+    sandbox.scan();
+    sandbox.open().bind("server", "db2").unwrap();
+    let report = compare(&sandbox);
+    // The code is the same, but it runs another procedure now.
+    assert_eq!(
+        changes(&report),
+        [
+            "Modified/relations server::Close: 1 Both local::Cancel",
+            "Modified/relations server::Save: 1 Both local::Submit",
+        ]
+    );
+    assert_eq!(notes(&report), ["server - binding_changed"]);
+    sandbox.open().bind("server", "db").unwrap();
+
+    sandbox.open().remove("db2").unwrap();
+    sandbox.write("more/more.sql", "proc More\n");
+    sandbox.add("more", "more");
+    let report = compare(&sandbox);
+    assert_eq!(changes(&report), NOTHING);
+    assert_eq!(
+        notes(&report),
+        ["db2 - removed_source", "more - new_source"]
+    );
+
+    // The ID stays when the folder moves.
+    sandbox.scan();
+    sandbox.rename("server", "moved");
+    let mut allow = |_: &std::path::Path| nex_core::workspace::Approval::Granted;
+    let to = sandbox.folder.join("moved");
+    sandbox.open().relocate("server", &to, &mut allow).unwrap();
+    let report = compare(&sandbox);
+    assert_eq!(changes(&report), NOTHING);
+    assert_eq!(notes(&report), NOTHING);
+}
+
+#[test]
+fn a_deleted_file_with_an_error_elsewhere_in_code_stays_uncertain() {
+    let sandbox = Sandbox::shop("shared");
+    sandbox.write("server/more.code", "fn More\ncall Save\n");
+    sandbox.scan();
+    sandbox.write("server/orders.code", "fn Save\nsql Save\nend\n");
+    sandbox.write("server/more.code", "???");
+    let report = compare(&sandbox);
+    assert_eq!(
+        changes(&report),
+        [
+            "Unconfirmed/incomplete server::Close: 1 Old local::Cancel",
+            "Unconfirmed/parse_error server::More: ",
+        ]
+    );
+    assert!(report.changes.iter().all(|c| c.change == Kind::Unconfirmed));
+}

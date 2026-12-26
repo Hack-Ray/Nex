@@ -21,10 +21,11 @@ fn main() {
     if let Ok(mode) = env::var(MODE) {
         return behave(&mode);
     }
-    let tests: [(&str, fn()); 6] = [
+    let tests: [(&str, fn()); 7] = [
         ("healthy_worker_passes_the_contract", healthy),
         ("large_batches_do_not_block_the_pipes", large_batches),
         ("failures_keep_the_last_snapshot", failures),
+        ("unchanged_files_start_no_worker", unchanged_files),
         ("projects_come_with_their_places", projects),
         ("silent_worker_is_stopped", silent_worker_is_stopped),
         ("program_that_cannot_start_fails_the_scan", cannot_start),
@@ -257,6 +258,44 @@ fn failures() {
     fs::write(sandbox.0.join("b.sql"), "reads Orders\n").unwrap();
     let next = sandbox.scan(worker("healthy", LONG)).unwrap();
     assert_eq!((next.snapshot, next.edges), (report.snapshot + 1, 2));
+}
+
+fn unchanged_files() {
+    let sandbox = Sandbox::new("unchanged");
+    let started = sandbox.0.join("started");
+    let program = sandbox
+        .0
+        .join(format!("program{}", env::consts::EXE_SUFFIX));
+    fs::copy(env::current_exe().unwrap(), &program).unwrap();
+    let scan = || {
+        let _ = fs::remove_file(&started);
+        let worker = Worker::new(program.clone(), "tsql", &[".sql"], Some(&SqlServer), LONG);
+        let worker = worker.env(MODE, "healthy").env(STARTED, &started);
+        let report = sandbox.scan(worker).unwrap();
+        let usage = (report.analyzers[0].analyzed, report.analyzers[0].reused);
+        assert_eq!((usage.0 > 0, report.objects), (started.exists(), 3));
+        usage
+    };
+    assert_eq!(scan(), (2, 0));
+    assert_eq!(scan(), (0, 2));
+    fs::write(sandbox.0.join("b.sql"), "table Items\n\n").unwrap();
+    assert_eq!(scan(), (1, 1));
+    // Another version of the worker, of a library next to it, or of its settings.
+    let parts = ["parser.dll", "worker.runtimeconfig.json"];
+    for content in ["1", "2"] {
+        for part in parts {
+            fs::write(sandbox.0.join(part), content).unwrap();
+            assert_eq!(scan(), (2, 0), "{part}");
+            assert_eq!(scan(), (0, 2), "{part}");
+        }
+    }
+    let mut changed = fs::read(&program).unwrap();
+    changed.push(0);
+    fs::write(&program, changed).unwrap();
+    assert_eq!(scan(), (2, 0));
+    // Not a part of it.
+    fs::write(sandbox.0.join("notes.txt"), "text").unwrap();
+    assert_eq!(scan(), (0, 2));
 }
 
 /// One process gets the files of all sources, and reads what is not text on its own.
