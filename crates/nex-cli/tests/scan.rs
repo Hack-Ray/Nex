@@ -104,12 +104,20 @@ fn given_wrong_worker_path_then_scan_fails_and_keeps_the_snapshot() {
     let index = sandbox.0.join("Client/.nex/index.db");
     let before = fs::read(&index).unwrap();
     // A file that does not exist, and a folder.
-    for path in [sandbox.0.join("nowhere"), sandbox.0.clone()] {
-        let out = sandbox.run(&["scan", "--json"], path.to_str());
+    let paths = [sandbox.0.join("nowhere"), sandbox.0.clone()];
+    for (path, variable) in paths.iter().flat_map(|p| [(p, WORKER), (p, CSHARP_WORKER)]) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nex"));
+        command.env_remove(CSHARP_WORKER).env_remove(WORKER);
+        let out = command
+            .current_dir(sandbox.0.join("Client"))
+            .args(["scan", "--json"])
+            .env(variable, path)
+            .output()
+            .unwrap();
         assert!(!out.status.success());
         let error: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(error["error"], "worker_not_found");
-        assert!(error["message"].as_str().unwrap().contains(WORKER));
+        assert!(error["message"].as_str().unwrap().contains(variable));
         assert_eq!(fs::read(&index).unwrap(), before);
     }
 }
