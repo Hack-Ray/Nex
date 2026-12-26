@@ -1,6 +1,7 @@
 #!/bin/sh
-# Installs or updates nex in ~/.local/bin. No root needed.
+# Installs or updates nex, its workers and their .NET runtime for the current user. No root needed.
 #   curl -fsSL https://github.com/Hack-Ray/Nex/releases/latest/download/install.sh | sh
+# The files go to ~/.local/share/nex, and ~/.local/bin/nex is a link to them.
 # Optional environment variables:
 #   NEX_VERSION  install a specific release tag, for example v0.1.0
 #   NEX_DIST     install from a local directory holding the archive and SHA256SUMS
@@ -13,9 +14,12 @@ main() {
     fi
     archive=nex-x86_64-unknown-linux-musl.tar.gz
     install_dir=$HOME/.local/bin
-    staged=$install_dir/.nex.new.$$
+    root=$HOME/.local/share/nex
+    versions=$root/versions
+    link=$install_dir/.nex.new.$$
+    staged=
     work=$(mktemp -d)
-    trap 'rm -rf "$work"; rm -f "$staged"' EXIT
+    trap 'rm -rf "$work"; rm -f "$link"; if [ -n "$staged" ]; then rm -rf "$staged"; fi' EXIT
     trap 'exit 1' HUP INT TERM
 
     if [ -n "${NEX_DIST:-}" ]; then
@@ -42,18 +46,50 @@ main() {
             echo "nex: checksum mismatch for $archive; nothing was installed" >&2
             exit 1
         }
-        tar -xzf "$archive" nex
+        # Only plain files and directories, and none outside the target.
+        tar -tvzf "$archive" >list
+        if grep -Eq '^[^-d]|[ /]\.\.(/|$)| /' list; then
+            echo "nex: $archive has unexpected entries; nothing was installed" >&2
+            exit 1
+        fi
     )
 
-    mkdir -p "$install_dir"
+    mkdir -p "$install_dir" "$versions"
     if [ -d "$install_dir/nex" ]; then
         echo "nex: $install_dir/nex is a directory; move it away and retry" >&2
         exit 1
     fi
-    # Rename within one directory so an interrupted update keeps the old binary.
-    cp "$work/nex" "$staged"
+    # The system drops the lock when this script ends, however it ends.
+    exec 9>"$root/lock"
+    flock -n 9 || {
+        echo "nex: another install or uninstall is running; nothing was installed" >&2
+        exit 1
+    }
+    # Every install gets a new directory, so the present one stays complete until the end.
+    staged=$(mktemp -d "$versions/nex.XXXXXX")
+    tar -xozf "$work/$archive" -C "$staged"
+    for name in nex nex-sql-worker nex-csharp-worker; do
+        if [ ! -x "$staged/$name" ]; then
+            echo "nex: $archive has no $name; nothing was installed" >&2
+            exit 1
+        fi
+    done
     chmod 755 "$staged"
-    mv -f "$staged" "$install_dir/nex"
+
+    # Replacing the link switches nex and the workers in one step.
+    ln -s "$staged/nex" "$link"
+    installed=$staged
+    # From here on an interruption must not remove what the link may already point to.
+    staged=
+    mv -f "$link" "$install_dir/nex" || {
+        rm -rf "$installed"
+        exit 1
+    }
+    # What is left are older versions and remains of interrupted installs.
+    for old in "$versions"/*; do
+        [ "$old" = "$installed" ] || rm -rf "$old" || echo "nex: could not remove $old" >&2
+    done
+    rm -f "$install_dir"/.nex.new.*
 
     echo "Installed $install_dir/nex"
     case ":$PATH:" in
