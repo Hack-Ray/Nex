@@ -1,7 +1,7 @@
 mod graph;
 mod snapshot;
 
-pub use graph::{Edge, Gap, Graph};
+pub use graph::{DatabaseRules, Edge, Gap, Graph, Object};
 pub use snapshot::{latest, publish, read};
 
 use std::fs::{self, OpenOptions};

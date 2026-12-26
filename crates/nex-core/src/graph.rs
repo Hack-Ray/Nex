@@ -109,6 +109,7 @@ mod tests {
         let mut contains = edge("folder", "b", 5);
         contains.kind = "CONTAINS".into();
         let graph = Graph {
+            objects: vec![],
             edges: vec![
                 edge("a", "b", 1),
                 edge("b", "c", 2),
@@ -132,6 +133,7 @@ mod tests {
     #[test]
     fn tied_paths_and_repeated_evidence_are_independent_of_input_order() {
         let mut graph = Graph {
+            objects: vec![],
             edges: vec![
                 edge("a", "c", 1),
                 edge("c", "d", 2),

@@ -1,7 +1,7 @@
 mod graph;
 
 pub use graph::{Query, Step};
-pub use nex_store::{publish, read, Edge, Gap, Graph};
+pub use nex_store::{publish, read, DatabaseRules, Edge, Gap, Graph, Object};
 
 use std::fs;
 use std::io;

@@ -1,4 +1,4 @@
-use nex_store::{initialize, latest, publish, read, Edge, Gap, Graph};
+use nex_store::{initialize, latest, publish, read, Edge, Gap, Graph, Object};
 use std::{env, fs, process};
 
 #[test]
@@ -9,23 +9,27 @@ fn readers_only_observe_complete_snapshots() {
     assert!(latest(&root).is_err());
     assert!(!root.join(".nex/index.db").exists());
 
+    let a = Object::code("demo", "cs", "method", "a");
+    let b = Object::code("demo", "cs", "method", "b");
     let first = Graph {
         edges: vec![Edge {
-            from: "a".into(),
-            to: "b".into(),
+            from: a.id(),
+            to: b.id(),
             kind: "CALLS".into(),
             file: "Demo.cs".into(),
             line: 2,
         }],
         gaps: vec![Gap {
-            from: "b".into(),
+            from: b.id(),
             reference: "unknown'".into(),
             file: "Demo.cs".into(),
             line: 3,
         }],
+        objects: vec![a, b],
     };
     let old = publish(&root, &first, || false).unwrap().unwrap();
     let mut next = Graph {
+        objects: first.objects.clone(),
         edges: first.edges.clone(),
         gaps: vec![],
     };
@@ -35,7 +39,7 @@ fn readers_only_observe_complete_snapshots() {
     let mut checks = 0;
     let cancelled = publish(&root, &next, || {
         checks += 1;
-        if checks == 3 {
+        if checks == 5 {
             assert_eq!(latest(&root).unwrap().0, old);
             return true;
         }

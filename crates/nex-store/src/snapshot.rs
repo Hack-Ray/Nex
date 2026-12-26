@@ -1,4 +1,4 @@
-use crate::{Edge, Gap, Graph, STATE_DIR};
+use crate::{Edge, Gap, Graph, Object, STATE_DIR};
 use rusqlite::{params, Connection, Error, OpenFlags, Result};
 use std::path::Path;
 
@@ -31,24 +31,55 @@ pub fn publish(
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
     let mut db = connect(root, flags)?;
+    db.execute_batch("PRAGMA foreign_keys = ON;")?;
     let tx = db.transaction()?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY);
+         CREATE TABLE IF NOT EXISTS objects (
+             snapshot INTEGER NOT NULL REFERENCES snapshots(id),
+             id TEXT NOT NULL, source TEXT NOT NULL, language TEXT NOT NULL,
+             kind TEXT NOT NULL, database_kind TEXT NOT NULL, db_name TEXT NOT NULL,
+             schema_name TEXT NOT NULL, name TEXT NOT NULL,
+             PRIMARY KEY (snapshot, id)
+         );
          CREATE TABLE IF NOT EXISTS edges (
              snapshot INTEGER NOT NULL REFERENCES snapshots(id),
              src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL,
-             file TEXT NOT NULL, line INTEGER NOT NULL CHECK (line > 0)
+             file TEXT NOT NULL, line INTEGER NOT NULL CHECK (line > 0),
+             FOREIGN KEY (snapshot, src) REFERENCES objects(snapshot, id),
+             FOREIGN KEY (snapshot, dst) REFERENCES objects(snapshot, id)
          );
          CREATE INDEX IF NOT EXISTS edge_snap ON edges(snapshot);
          CREATE TABLE IF NOT EXISTS gaps (
              snapshot INTEGER NOT NULL REFERENCES snapshots(id),
              src TEXT NOT NULL, reference TEXT NOT NULL,
-             file TEXT NOT NULL, line INTEGER NOT NULL CHECK (line > 0)
+             file TEXT NOT NULL, line INTEGER NOT NULL CHECK (line > 0),
+             FOREIGN KEY (snapshot, src) REFERENCES objects(snapshot, id)
          );
          CREATE INDEX IF NOT EXISTS gap_snap ON gaps(snapshot);
          INSERT INTO snapshots DEFAULT VALUES;",
     )?;
     let id = tx.last_insert_rowid();
+    {
+        let sql = "INSERT INTO objects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        let mut insert = tx.prepare(sql)?;
+        for object in &graph.objects {
+            if cancelled() {
+                return Ok(None);
+            }
+            insert.execute(params![
+                id,
+                object.id(),
+                object.source,
+                object.language,
+                object.kind,
+                object.database_kind,
+                object.database,
+                object.schema,
+                object.name,
+            ])?;
+        }
+    }
     {
         let mut insert = tx.prepare("INSERT INTO edges VALUES (?, ?, ?, ?, ?, ?)")?;
         for e in &graph.edges {
@@ -74,7 +105,7 @@ pub fn publish(
     Ok(Some(id))
 }
 
-/// The ID pins both queries to the same committed version, even during publication.
+/// The ID pins all queries to the same committed version, even during publication.
 pub fn latest(root: &Path) -> Result<(i64, Graph)> {
     let db = connect(root, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let sql = "SELECT id FROM snapshots ORDER BY id DESC LIMIT 1";
@@ -89,6 +120,23 @@ pub fn read(root: &Path, id: i64) -> Result<Graph> {
 }
 
 fn load(db: &Connection, id: i64) -> Result<Graph> {
+    let mut objects = db.prepare(
+        "SELECT source, language, kind, database_kind, db_name, schema_name, name
+         FROM objects WHERE snapshot = ? ORDER BY id",
+    )?;
+    let objects = objects
+        .query_map([id], |r| {
+            Ok(Object {
+                source: r.get(0)?,
+                language: r.get(1)?,
+                kind: r.get(2)?,
+                database_kind: r.get(3)?,
+                database: r.get(4)?,
+                schema: r.get(5)?,
+                name: r.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>>>()?;
     let mut edges = db.prepare(
         "SELECT src, dst, kind, file, line FROM edges
          WHERE snapshot = ? ORDER BY src, dst, kind, file, line",
@@ -118,5 +166,9 @@ fn load(db: &Connection, id: i64) -> Result<Graph> {
             })
         })?
         .collect::<Result<Vec<_>>>()?;
-    Ok(Graph { edges, gaps })
+    Ok(Graph {
+        objects,
+        edges,
+        gaps,
+    })
 }

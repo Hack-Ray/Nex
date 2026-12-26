@@ -1,4 +1,4 @@
-use nex_core::{init, publish, Edge, Gap, Graph};
+use nex_core::{init, publish, Edge, Gap, Graph, Object};
 use std::process::{self, Command};
 use std::{env, fs};
 
@@ -18,41 +18,46 @@ fn given_published_graph_when_querying_from_child_then_show_only_resolved_eviden
             .unwrap()
     };
     assert!(!cli(&["deps", "a"]).status.success());
+    let a = Object::code("demo", "cs", "method", "a");
+    let b = Object::code("demo", "cs", "method", "b");
+    let c = Object::code("demo", "sql", "table", "c");
     let graph = Graph {
         edges: vec![
             Edge {
-                from: "a".into(),
-                to: "b".into(),
+                from: a.id(),
+                to: b.id(),
                 kind: "CALLS".into(),
                 file: "Demo.cs".into(),
                 line: 8,
             },
             Edge {
-                from: "b".into(),
-                to: "c".into(),
+                from: b.id(),
+                to: c.id(),
                 kind: "READS".into(),
                 file: "Demo.sql".into(),
                 line: 5,
             },
         ],
         gaps: vec![Gap {
-            from: "a".into(),
+            from: a.id(),
             reference: "unknown".into(),
             file: "Demo.cs".into(),
             line: 9,
         }],
+        objects: vec![a, b, c],
     };
     publish(&root, &graph, || false).unwrap().unwrap();
 
-    let first = "1\ta\tCALLS\tb\tDemo.cs:8\n";
-    let second = "2\tb\tREADS\tc\tDemo.sql:5\n";
+    let first = "1\tdemo:cs:method::::a\tCALLS\tdemo:cs:method::::b\tDemo.cs:8\n";
+    let second = "2\tdemo:cs:method::::b\tREADS\tdemo:sql:table::::c\tDemo.sql:5\n";
     assert_eq!(cli(&["deps", "a"]).stdout, first.as_bytes());
     let refs = cli(&["refs", "c", "--depth", "2"]);
     assert!(refs.status.success());
-    assert_eq!(
-        refs.stdout,
-        b"1\tb\tREADS\tc\tDemo.sql:5\n2\ta\tCALLS\tb\tDemo.cs:8\n"
+    let expected = concat!(
+        "1\tdemo:cs:method::::b\tREADS\tdemo:sql:table::::c\tDemo.sql:5\n",
+        "2\tdemo:cs:method::::a\tCALLS\tdemo:cs:method::::b\tDemo.cs:8\n"
     );
+    assert_eq!(refs.stdout, expected.as_bytes());
     for command in ["path", "explain"] {
         assert!(!cli(&[command, "a", "c", "--depth", "1"]).status.success());
         let out = cli(&[command, "a", "c"]);
