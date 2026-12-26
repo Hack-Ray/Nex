@@ -133,6 +133,11 @@ fn commits_and_uncommitted_files_are_told_for_the_folder_of_the_source() {
     );
     assert_eq!(changed(&folder.of("main/other")), ["b.sql"]);
 
+    // Nothing of the source itself is known to Git, here also in a folder of its own.
+    folder.write("main/lib/sql/c.sql", "c\n");
+    assert_eq!(changed(&folder.of("main/lib")), ["."]);
+    assert_eq!(changed(&folder.of("main/lib/sql")), ["."]);
+
     // A detached worktree, where `.git` is a file.
     folder.git(
         "main",

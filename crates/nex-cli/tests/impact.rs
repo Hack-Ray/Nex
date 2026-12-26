@@ -342,6 +342,34 @@ esac
     }
 }
 
+/// Git runs inside of each source, so a relative folder of PATH would lead to its files.
+#[cfg(unix)]
+#[test]
+fn a_source_cannot_supply_git_through_a_relative_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new(false);
+    for name in ["Client", "Server"] {
+        sandbox.write(&format!("{name}/git"), "#!/bin/sh\necho >\"$0.ran\"\n");
+        let program = sandbox.folder.join(name).join("git");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let commit = sandbox.commit("Server");
+    let path = env::var("PATH").unwrap();
+    for start in [".", ""] {
+        let out = Command::new(env!("CARGO_BIN_EXE_nex"))
+            .current_dir(sandbox.folder.join("Client"))
+            .arg("status")
+            .env("PATH", format!("{start}:{path}"))
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains(&commit[..12]), "{start}: {text}");
+        for name in ["Client", "Server"] {
+            assert!(!sandbox.folder.join(name).join("git.ran").exists());
+        }
+    }
+}
+
 #[test]
 fn wrong_options_and_missing_snapshots_are_errors() {
     let sandbox = Sandbox::new(false);

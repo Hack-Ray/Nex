@@ -6,10 +6,14 @@
 //! writes: `git status` would otherwise refresh the index of the repository.
 
 use serde::Serialize;
+use std::env::{self, consts::EXE_SUFFIX};
 use std::ffi::OsString;
-use std::path::Path;
-use std::process::{Command, Output, Stdio};
-use std::{env, io};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::channel;
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Revision {
@@ -19,7 +23,8 @@ pub struct Revision {
     pub reason: Option<&'static str>,
     /// `None` also before the first commit.
     pub commit: Option<String>,
-    /// Changed and untracked files, relative to the source. A new folder is one entry.
+    /// Changed and untracked files, relative to the source. A new folder is one entry, and
+    /// `.` when it is the source itself.
     pub uncommitted: Option<Vec<String>>,
 }
 
@@ -53,6 +58,10 @@ impl Revision {
         }
     }
 }
+
+/// For each command. Large repositories take seconds. Longer means that it is stuck, for
+/// example because a file that Git reads is a pipe.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 const FAILED: &str = "git cannot read this repository";
 
@@ -100,7 +109,10 @@ fn inspect(folder: &Path) -> Result<(Option<String>, Vec<String>), &'static str>
             "?" => Some(rest),
             _ => None,
         };
-        files.extend(path.map(|p| p.strip_prefix(&prefix).unwrap_or(p).to_owned()));
+        files.extend(path.map(|p| match p.strip_prefix(&prefix).unwrap_or(p) {
+            "" => ".".to_owned(),
+            file => file.to_owned(),
+        }));
     }
     // Data of nex itself is no change of the project.
     files.retain(|file| {
@@ -154,7 +166,7 @@ fn filters(folder: &Path) -> Result<Vec<String>, &'static str> {
 }
 
 fn git(folder: &Path, settings: &[String], args: &[&str]) -> Result<Output, &'static str> {
-    let mut command = Command::new("git");
+    let mut command = Command::new(find().ok_or("git is not installed")?);
     command.arg("--no-optional-locks").arg("--no-pager");
     for setting in ["core.fsmonitor=", "core.hooksPath=/dev/null"] {
         command.args(["-c", setting]);
@@ -185,10 +197,108 @@ fn git(folder: &Path, settings: &[String], args: &[&str]) -> Result<Output, &'st
         .env("LC_ALL", "C")
         .args(args)
         .current_dir(folder)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => "git is not installed",
-            _ => "git cannot be started",
+        .stdin(Stdio::null());
+    run(command, PATIENCE)
+}
+
+/// Only absolute folders of PATH count. The others would be searched inside of the source,
+/// where the command runs, and the source could then supply the program.
+fn find() -> Option<PathBuf> {
+    let is_program = |path: &PathBuf| {
+        #[cfg(unix)]
+        let can_run = |meta: std::fs::Metadata| {
+            use std::os::unix::fs::PermissionsExt;
+            meta.is_file() && meta.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let can_run = |meta: std::fs::Metadata| meta.is_file();
+        path.metadata().is_ok_and(can_run)
+    };
+    let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let folders = env::split_paths(&path).filter(|folder| folder.is_absolute());
+    let mut programs = folders.map(|folder| folder.join(format!("git{EXE_SUFFIX}")));
+    programs.find(is_program)
+}
+
+fn run(mut command: Command, patience: Duration) -> Result<Output, &'static str> {
+    const STUCK: &str = "git did not answer in time";
+    let start = Instant::now();
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = child.map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => "git is not installed",
+        _ => "git cannot be started",
+    })?;
+    // Read both at the same time, since a full pipe stops the program. The threads end with
+    // the pipes, and nobody waits for them after that.
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        let (sender, answer) = channel();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let result = pipe.map_or(Ok(0), |mut pipe| pipe.read_to_end(&mut bytes));
+            sender.send(result.map(|_| bytes))
+        });
+        answer
+    };
+    let stdout = read(child.stdout.take().map(|pipe| Box::new(pipe) as _));
+    let stderr = read(child.stderr.take().map(|pipe| Box::new(pipe) as _));
+    let left = || patience.saturating_sub(start.elapsed());
+    let mut finish = || -> Result<Output, &'static str> {
+        let stdout = stdout.recv_timeout(left()).map_err(|_| STUCK)?;
+        let stderr = stderr.recv_timeout(left()).map_err(|_| STUCK)?;
+        Ok(Output {
+            stdout: stdout.map_err(|_| FAILED)?,
+            stderr: stderr.map_err(|_| FAILED)?,
+            status: wait(&mut child, left()).ok_or(STUCK)?,
         })
+    };
+    let result = finish();
+    if result.is_err() {
+        // A program that cannot even be stopped must not stop nex.
+        let _ = child.kill();
+        wait(&mut child, Duration::from_secs(1));
+    }
+    result
+}
+
+fn wait(child: &mut Child, patience: Duration) -> Option<std::process::ExitStatus> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if start.elapsed() < patience => thread::sleep(Duration::from_millis(2)),
+            _ => return None,
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn a_stuck_program_is_stopped_and_long_answers_are_complete() {
+        let start = Instant::now();
+        for script in ["sleep 30", "exec sleep 30 >&- 2>&-", "echo x; sleep 30 &"] {
+            let result = run(shell(script), Duration::from_millis(200));
+            assert_eq!(result.unwrap_err(), "git did not answer in time");
+        }
+        assert!(start.elapsed() < Duration::from_secs(20));
+
+        let script = "head -c 300000 /dev/zero >&2; head -c 300000 /dev/zero; exit 3";
+        let output = run(shell(script), PATIENCE).unwrap();
+        assert_eq!(
+            (output.stdout.len(), output.stderr.len()),
+            (300_000, 300_000)
+        );
+        assert_eq!(output.status.code(), Some(3));
+    }
 }
