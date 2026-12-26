@@ -611,3 +611,94 @@ fn functions_named_like_xml_methods_are_not_dropped() {
         ),
     ]);
 }
+
+/// Names of the definitions whose hash differs, and `*` for the rest of the file.
+fn changed(before: &str, after: &str) -> Vec<String> {
+    let results = analyze(&[before, after]);
+    let [before, after] = results.as_slice() else {
+        panic!("two results")
+    };
+    let mut names = Vec::new();
+    assert_eq!(before.definitions.len(), after.definitions.len());
+    for (a, b) in before.definitions.iter().zip(&after.definitions) {
+        assert!(a.content.is_some() && a.name == b.name);
+        if a.content != b.content {
+            names.push(a.name.clone());
+        }
+    }
+    assert!(before.surroundings.is_some());
+    if before.surroundings != after.surroundings {
+        names.push("*".into());
+    }
+    names
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn hashes_tell_which_object_of_a_script_changed() {
+    let script = "SET ANSI_NULLS ON
+GO
+CREATE TABLE dbo.T (Id int, Name nvarchar(10))
+GO
+CREATE PROCEDURE dbo.P @a int AS
+BEGIN
+  -- why
+  SELECT Id FROM dbo.T WHERE Name = N'x  y'
+END
+GO
+ALTER TABLE dbo.T ADD Total money
+";
+    let none: [&str; 0] = [];
+    let to = |from: &str, to: &str| {
+        assert!(script.contains(from), "{from}");
+        changed(script, &script.replace(from, to))
+    };
+    assert_eq!(to("-- why", "/* because */"), none);
+    assert_eq!(to("  SELECT Id FROM", "SELECT\r\n\tId\r\nFROM"), none);
+    assert_eq!(to("\n", "\r\n"), none);
+    assert_eq!(to("GO\nALTER", "GO\n\nGO 2\n;ALTER"), none);
+    assert_eq!(to("SELECT Id", "SELECT Name"), ["P"]);
+    assert_eq!(to("@a int", "@a bigint"), ["P"]);
+    // White space in a text is part of it.
+    assert_eq!(to("x  y", "x y"), ["P"]);
+    assert_eq!(to("nvarchar(10)", "nvarchar(20)"), ["T"]);
+    assert_eq!(to("Total money", "Total int"), ["T"]);
+    assert_eq!(to("ANSI_NULLS ON", "ANSI_NULLS OFF"), ["*"]);
+    // What the parser cannot read is still text that changed.
+    let broken = format!("{script}GO\nCREATE PROCEDURE oops oops 1");
+    assert_eq!(changed(&broken, &broken.replace(" 1", " 2")), ["*"]);
+}
+
+/// A script with an error has to tell that something changed, wherever that was.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn hashes_cover_what_an_error_leaves_out() {
+    // Batches without their database, and statements that the parser gave up on.
+    let script = "CREATE TABLE dbo.T (Id int)
+GO
+USE $(Arch)
+GO
+CREATE TABLE dbo.Lost (Id int)
+GO
+CREATE TABLE Shop.dbo.Kept (Id int);
+GRANT SELECT ON dbo.T TO $(Reader);
+";
+    let to = |from: &str, to: &str| {
+        assert!(script.contains(from), "{from}");
+        changed(script, &script.replace(from, to))
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(to("GRANT", "-- why\r\nGRANT"), none);
+    assert_eq!(to("dbo.T (Id int)", "dbo.T (Id bigint)"), ["T"]);
+    assert_eq!(to("Kept (Id int)", "Kept (Id bigint)"), ["Kept"]);
+    assert_eq!(to("Lost (Id int)", "Lost (Id bigint)"), ["*"]);
+    assert_eq!(to("$(Arch)", "$(Other)"), ["*"]);
+    assert_eq!(to("$(Reader)", "$(Writer)"), ["*"]);
+
+    // Nothing was read, so only the hash of the whole file can tell.
+    for lost in ["CREATE TABLE dbo.T (Id int)\nGO\nSELECT 'open", "/* open"] {
+        let result = &analyze(&[lost])[0];
+        assert_eq!(result.findings[0].code, "parse_error");
+        assert!(result.definitions.is_empty() && result.surroundings.is_none());
+    }
+}

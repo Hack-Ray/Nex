@@ -37,7 +37,10 @@ internal static partial class TSqlAnalyzer
             walker.Report("unsupported_parameters", $"T-SQL has no parameters like {parameters}", 1);
         }
         return new Result("result", id, Language, DatabaseKind,
-            walker.Definitions, walker.References, walker.Findings, []);
+            walker.Definitions, walker.References, walker.Findings, [])
+        {
+            Surroundings = walker.Surroundings,
+        };
     }
 
     private static void Parse(string text, Walker walker)
@@ -46,7 +49,8 @@ internal static partial class TSqlAnalyzer
         text = RepeatedBatch().Replace(text, m => m.Groups[1].Value + new string(' ', m.Groups[2].Length));
         var parser = new TSql160Parser(initialQuotedIdentifiers: true);
         using var reader = new StringReader(text);
-        // An unterminated token prevents ScriptDom from parsing even earlier batches.
+        // An unterminated token prevents ScriptDom from parsing even earlier batches. Without
+        // hashes, the result stands for the whole file.
         // Neither lexer nor parser messages are safe to quote.
         var tokens = parser.GetTokenStream(reader, out var lexicalErrors);
         if (lexicalErrors.Count != 0)
@@ -65,6 +69,7 @@ internal static partial class TSqlAnalyzer
         if (errors.Count == 0)
         {
             script.Accept(walker);
+            walker.Hash(tokens);
             return;
         }
 
@@ -118,6 +123,8 @@ internal static partial class TSqlAnalyzer
             }
             useOffsets.Clear();
         }
+        // What was skipped belongs to no definition, so a change of it is one of the file.
+        walker.Hash(tokens);
     }
 
     private static bool HasSqlCmdSuffix(string text, Identifier name)
@@ -184,12 +191,47 @@ internal sealed class Walker : TSqlFragmentVisitor
     private bool _inModule;
     private Scope? _scope;
 
+    /// <summary>The statements that make the definitions, by the same index.</summary>
+    private readonly List<TSqlFragment> _statements = [];
+
+    public string? Surroundings { get; private set; }
     public List<Definition> Definitions { get; } = [];
     public List<Reference> References { get; } = [];
     public List<Finding> Findings { get; } = [];
 
     public void Report(string code, string detail, int line) =>
         Findings.Add(new Finding(_owner, code, detail, Math.Max(line, 1)));
+
+    /// <summary>Tell which part of a file belongs to which definition.</summary>
+    public void Hash(IList<TSqlParserToken> tokens)
+    {
+        // Separators of batches and statements come and go with the objects around them.
+        bool IsCode(TSqlParserToken token) => token.TokenType is not (TSqlTokenType.WhiteSpace
+            or TSqlTokenType.SingleLineComment or TSqlTokenType.MultilineComment
+            or TSqlTokenType.Go or TSqlTokenType.Semicolon or TSqlTokenType.EndOfFile);
+        using var hash = new Tokens();
+        var covered = new bool[tokens.Count];
+        for (var i = 0; i < Definitions.Count; i++)
+        {
+            var (first, last) = (_statements[i].FirstTokenIndex, _statements[i].LastTokenIndex);
+            // Without its place the definition stands for the whole file.
+            if (first < 0 || last >= tokens.Count)
+                continue;
+            for (var t = first; t <= last; t++)
+            {
+                covered[t] = true;
+                if (IsCode(tokens[t]))
+                    hash.Add(tokens[t].Text);
+            }
+            Definitions[i] = Definitions[i] with { Content = hash.Finish() };
+        }
+        for (var t = 0; t < tokens.Count; t++)
+        {
+            if (!covered[t] && IsCode(tokens[t]))
+                hash.Add(tokens[t].Text);
+        }
+        Surroundings = hash.Finish();
+    }
 
     // ---- Objects -------------------------------------------------------------------------
 
@@ -238,7 +280,7 @@ internal sealed class Walker : TSqlFragmentVisitor
         Action? before = null)
     {
         var saved = (_owner, _schemas, _inTrigger, _inModule);
-        _owner = Define(kind, name, schema) ?? _owner;
+        _owner = Define(node, kind, name, schema) ?? _owner;
         _schemas = schemas ?? [];
         _inModule = true;
         before?.Invoke();
@@ -258,7 +300,7 @@ internal sealed class Walker : TSqlFragmentVisitor
     public override void ExplicitVisit(CreateTableStatement node)
     {
         var saved = _owner;
-        _owner = Define("table", node.SchemaObjectName) ?? _owner;
+        _owner = Define(node, "table", node.SchemaObjectName) ?? _owner;
         node.AcceptChildren(this);
         _owner = saved;
     }
@@ -266,13 +308,13 @@ internal sealed class Walker : TSqlFragmentVisitor
     public override void ExplicitVisit(AlterTableAddTableElementStatement node)
     {
         var saved = _owner;
-        _owner = Define("table", node.SchemaObjectName, partial: true) ?? _owner;
+        _owner = Define(node, "table", node.SchemaObjectName, partial: true) ?? _owner;
         node.AcceptChildren(this);
         _owner = saved;
     }
 
     public override void Visit(AlterTableStatement node) =>
-        Define("table", node.SchemaObjectName, partial: true);
+        Define(node, "table", node.SchemaObjectName, partial: true);
 
     public override void Visit(AlterTableSwitchStatement node) =>
         Refer("WRITES", Tables, node.TargetTable, node.TargetTable.StartLine);
@@ -283,7 +325,7 @@ internal sealed class Walker : TSqlFragmentVisitor
     public override void ExplicitVisit(CreateSynonymStatement node)
     {
         var saved = _owner;
-        _owner = Define("synonym", node.Name) ?? _owner;
+        _owner = Define(node, "synonym", node.Name) ?? _owner;
         Refer("REFERENCES", AllKinds, node.ForName, node.ForName.StartLine);
         _owner = saved;
     }
@@ -321,13 +363,14 @@ internal sealed class Walker : TSqlFragmentVisitor
         return true;
     }
 
-    private int? Define(string kind, SchemaObjectName name, string? schema = null, bool partial = false)
+    private int? Define(TSqlFragment node, string kind, SchemaObjectName name, string? schema = null, bool partial = false)
     {
         var database = Text(name.DatabaseIdentifier);
         if (IsTemporary(name) || UnknownDatabase(database, name.StartLine))
             return null;
         Definitions.Add(new Definition(partial ? _owner : null, kind, database ?? _database,
             Schema(name) ?? schema ?? _newSchema, name.BaseIdentifier.Value, name.StartLine, partial));
+        _statements.Add(node);
         return Definitions.Count - 1;
     }
 

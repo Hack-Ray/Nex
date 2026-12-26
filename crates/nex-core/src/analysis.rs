@@ -14,6 +14,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+/// Codes of findings after which definitions of the file can be missing. An object that is
+/// not found then may still exist.
+pub const INCOMPLETE: [&str; 4] = [
+    "parse_error",
+    "analysis_failed",
+    "conditional_code",
+    "not_compiled",
+];
+
+/// Those of [`INCOMPLETE`] after which only the code that was left out is not known. What was
+/// found, in this file and in all others, is as certain as without them.
+pub const LEFT_OUT: [&str; 2] = ["conditional_code", "not_compiled"];
+
 /// Longest detail of a finding, in characters. The core cuts longer ones.
 pub const MAX_DETAIL: usize = 300;
 
@@ -37,6 +50,13 @@ pub trait SourceAnalyzer {
     /// unit has only a [`Unit::path`].
     fn binaries(&self) -> &[&str] {
         &[]
+    }
+
+    /// Everything besides the units that a result depends on, for example the version of a
+    /// parser. Results are used again as long as it stays the same. `None` means that this
+    /// is not known, and that nothing is used again.
+    fn identity(&self) -> Option<String> {
+        None
     }
 
     /// Return one result per unit, in the same order. An error means that the analyzer
@@ -71,6 +91,11 @@ pub struct Analysis {
     pub references: Vec<Reference>,
     pub findings: Vec<Finding>,
     pub fragments: Vec<Fragment>,
+    /// Hash of the code outside of all definitions, which may still change what they mean.
+    /// Comments and white space do not count. Without such code it is the SHA-256 of an
+    /// empty text. `None` stands for the whole file.
+    #[serde(default)]
+    pub surroundings: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +117,10 @@ pub struct Definition {
     pub line: u32,
     /// The text only changes an object that must be defined elsewhere.
     pub partial: bool,
+    /// Hash of the definition with its body, without comments and white space. `None`
+    /// stands for the whole file.
+    #[serde(default)]
+    pub content: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

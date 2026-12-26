@@ -3,20 +3,38 @@
 //! Analyzers report names. This module decides what they mean, in two steps: first all
 //! definitions are collected, then references are resolved with the rules of
 //! [`crate::resolve`]. A reference with no confirmed object becomes a gap.
+//!
+//! Only analyses are used again, and only for exactly the same input. The second step always
+//! runs on all of them, so the result is the same as that of a complete scan.
 
 use crate::analysis::{
-    validate, Analysis, Definition, Fragment, Reference, Registry, Unit, MAX_DETAIL,
+    validate, Analysis, Definition, Fragment, Reference, Registry, Unit, INCOMPLETE, MAX_DETAIL,
 };
+use crate::compare;
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::fingerprint::{self, Fingerprint};
+use crate::repository::Revision;
 use crate::resolve::{qualify, quote, resolve_with_rules, Candidate, Resolution};
 use crate::workspace::Workspace;
 use crate::{files, DatabaseRules, Edge, Gap, Graph, Object};
-use serde::Serialize;
+use nex_store::{Analyses, DefinedAt, FileVersion, Publication, Saved, SourceVersion, Version};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 
 /// Text held in memory before it is handed to an analyzer.
 const BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Change it when saved analyses of this nex must not be used by the next one.
+const SAVED_FORMAT: &str = "nex analysis 2";
+
+/// What the user can do when nex cannot tell whether the index is broken.
+pub(crate) const REPAIR: &str =
+    "\n  fix: if this stays, delete .nex/index.db and run `nex scan`; its snapshots are lost then";
+
+/// Stands for the identity of an analyzer that cannot run.
+pub(crate) const UNAVAILABLE: &str = "unavailable";
 
 #[derive(Debug, Serialize)]
 pub struct ScanReport {
@@ -28,6 +46,8 @@ pub struct ScanReport {
     pub gaps: Vec<GapInfo>,
     /// Files whose type no analyzer declares, counted by extension.
     pub skipped: BTreeMap<String, usize>,
+    /// The index was damaged. This snapshot is the first one of a new index.
+    pub rebuilt: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -42,6 +62,10 @@ pub struct AnalyzerInfo {
     pub database_kind: String,
     pub available: bool,
     pub reason: Option<String>,
+    /// Files and SQL texts in programs that the analyzer processed in this scan.
+    pub analyzed: usize,
+    /// Those whose last result was used again.
+    pub reused: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -56,8 +80,18 @@ pub struct GapInfo {
     pub from: String,
 }
 
-/// The last snapshot stays the current one unless this returns a report.
+/// The last snapshot stays the current one unless this returns a report. Analyses of
+/// unchanged input are used again.
 pub fn scan(workspace: &Workspace, registry: &Registry) -> Result<ScanReport> {
+    run(workspace, registry, false)
+}
+
+/// Like [`scan`], but analyze everything again.
+pub fn scan_full(workspace: &Workspace, registry: &Registry) -> Result<ScanReport> {
+    run(workspace, registry, true)
+}
+
+fn run(workspace: &Workspace, registry: &Registry, full: bool) -> Result<ScanReport> {
     let config = workspace.config()?;
     // A graph without one of its sources would look complete, so do not publish it.
     if let Some(issue) = workspace.doctor()?.issues.into_iter().next() {
@@ -69,54 +103,314 @@ pub fn scan(workspace: &Workspace, registry: &Registry) -> Result<ScanReport> {
             ),
         ));
     }
-    let mut scan = Scan {
-        config: &config,
-        registry,
-        pending: BTreeMap::new(),
-        parsed: Vec::new(),
-        graph: Collected::default(),
-    };
     let roots = workspace.roots(&config)?;
     let paths: Vec<_> = roots.iter().map(|(_, path)| path.clone()).collect();
-    let mut skipped = BTreeMap::new();
-    let mut sources = Vec::new();
-    for (id, root) in &roots {
-        let alias = config.name(id).to_owned();
-        let entries = files::walk(root, &paths).map_err(|error| {
+    let mut listed = Vec::new();
+    for (id, root) in roots {
+        let source = Listed::new(id, root, &paths).map_err(|(id, error)| {
+            let alias = config.name(&id);
             Error::new(
                 "unreadable_source",
                 format!("{alias} cannot be read: {error}; nothing was published"),
             )
         })?;
-        let mut files = 0;
-        for entry in entries {
-            files += usize::from(scan.file(id, entry, &mut skipped)?);
-        }
-        sources.push(ScannedSource { alias, files });
+        listed.push(source);
     }
-    scan.flush()?;
-    let (graph, gaps) = scan.link()?;
-    let snapshot = crate::publish(workspace.root(), &graph, || false)
-        .map_err(|e| Error::new("publish_failed", format!("nothing was published: {e}")))?
-        .ok_or_else(|| Error::new("cancelled", "nothing was published"))?;
+    // A folder where nothing is mounted looks like one whose files were all deleted.
+    let last = nex_store::latest_version(workspace.root()).ok().flatten();
+    let last = last.and_then(|(_, version)| version).filter(|_| !full);
+    if let Some(empty) = last.and_then(|last| listed.iter().find(|l| compare::emptied(&last, l))) {
+        let alias = config.name(&empty.id);
+        return Err(Error::new(
+            "empty_source",
+            format!(
+                "{alias} had files in the last snapshot and is an empty folder now; nothing was scanned\n  fix: make its files available, or run `nex scan --full` if it is empty on purpose"
+            ),
+        ));
+    }
+    let saved = match full {
+        true => Analyses::none(),
+        false => Analyses::open(workspace.root()),
+    };
+    let found = collect(&config, registry, listed, &saved)?;
+    drop(saved);
+    let publication = Publication {
+        graph: &found.graph,
+        version: Some(&found.version),
+        reused: &found.reused,
+        analyses: &found.analyses,
+    };
+    let publish = || nex_store::publish_version(workspace.root(), &publication, || false);
+    let failed = |e: &nex_store::StoreError| {
+        let hint = if nex_store::is_temporary(e) {
+            ""
+        } else {
+            REPAIR
+        };
+        Error::new(
+            "publish_failed",
+            format!("nothing was published: {e}{hint}"),
+        )
+    };
+    let mut rebuilt = false;
+    let snapshot = match publish() {
+        Err(error) if nex_store::is_damaged(&error) => {
+            rebuilt = nex_store::set_aside(workspace.root())
+                .map_err(|e| Error::new("publish_failed", format!("nothing was published: {e}")))?;
+            publish()
+        }
+        result => result,
+    }
+    .map_err(|e| failed(&e))?
+    .ok_or_else(|| Error::new("cancelled", "nothing was published"))?;
+    let usage = |i: usize| found.usage.get(&i).copied().unwrap_or_default();
+    let analyzers = registry.entries.iter().enumerate();
     Ok(ScanReport {
         snapshot,
-        sources,
-        analyzers: registry
-            .entries
-            .iter()
-            .map(|e| AnalyzerInfo {
+        sources: found.sources,
+        analyzers: analyzers
+            .map(|(i, e)| AnalyzerInfo {
                 language: e.language.clone(),
                 database_kind: e.database_kind.clone(),
                 available: e.analyzer.is_ok(),
                 reason: e.analyzer.as_ref().err().cloned(),
+                analyzed: usage(i).0,
+                reused: usage(i).1,
             })
             .collect(),
-        objects: graph.objects.len(),
-        edges: graph.edges.len(),
-        gaps,
-        skipped,
+        objects: found.graph.objects.len(),
+        edges: found.graph.edges.len(),
+        gaps: found.gaps,
+        skipped: found.skipped,
+        rebuilt,
     })
+}
+
+/// The files of a source that can be read.
+pub(crate) struct Listed {
+    pub id: String,
+    pub root: PathBuf,
+    pub entries: Vec<files::Entry>,
+}
+
+impl Listed {
+    /// `roots` holds the paths of all sources. An error comes with the ID.
+    pub fn new(
+        id: String,
+        root: PathBuf,
+        roots: &[PathBuf],
+    ) -> std::result::Result<Self, (String, std::io::Error)> {
+        match files::walk(&root, roots) {
+            Ok(entries) => Ok(Self { id, root, entries }),
+            Err(error) => Err((id, error)),
+        }
+    }
+}
+
+/// Everything that a scan finds, before it is published.
+pub(crate) struct Collection {
+    pub graph: Graph,
+    pub version: Version,
+    sources: Vec<ScannedSource>,
+    gaps: Vec<GapInfo>,
+    skipped: BTreeMap<String, usize>,
+    /// Analyzed and reused units, by index in the registry.
+    usage: BTreeMap<usize, (usize, usize)>,
+    reused: Vec<String>,
+    analyses: Vec<Saved>,
+}
+
+/// Read and analyze the listed sources, without storing anything.
+pub(crate) fn collect(
+    config: &Config,
+    registry: &Registry,
+    listed: Vec<Listed>,
+    saved: &Analyses,
+) -> Result<Collection> {
+    let mut scan = Scan {
+        config,
+        registry,
+        saved,
+        identities: identities(registry),
+        pending: BTreeMap::new(),
+        parsed: Vec::new(),
+        graph: Collected::default(),
+        files: Vec::new(),
+        definitions: Vec::new(),
+        usage: BTreeMap::new(),
+        reused: Vec::new(),
+        analyses: Vec::new(),
+    };
+    let mut skipped = BTreeMap::new();
+    let mut sources = Vec::new();
+    let mut versions = Vec::new();
+    for Listed { id, root, entries } in listed {
+        versions.push(source_version(config, &id, &root, Revision::of(&root)));
+        let mut files = 0;
+        for entry in entries {
+            files += usize::from(scan.file(&id, entry, &mut skipped)?);
+        }
+        let alias = config.name(&id).to_owned();
+        sources.push(ScannedSource { alias, files });
+    }
+    scan.flush()?;
+    scan.link()?;
+    // Results that were used again came first.
+    scan.definitions.sort();
+    let gaps = scan.graph.gaps.iter().map(|gap| Gap {
+        from: gap.from.clone(),
+        reference: format!("{}: {}", gap.code, gap.detail),
+        file: gap.file.clone(),
+        line: gap.line,
+    });
+    let graph = Graph {
+        gaps: gaps.collect(),
+        objects: scan.graph.objects.into_values().collect(),
+        edges: scan.graph.edges.into_iter().collect(),
+    };
+    let languages = registry.entries.iter().map(|e| e.language.clone());
+    let mut version = Version {
+        fingerprint: String::new(),
+        analyzers: languages.zip(scan.identities.iter().map(shown)).collect(),
+        sources: versions,
+        files: scan.files,
+        definitions: scan.definitions,
+    };
+    version.fingerprint = summarize(&graph, &version);
+    Ok(Collection {
+        graph,
+        version,
+        sources,
+        gaps: scan.graph.gaps.into_iter().collect(),
+        skipped,
+        usage: scan.usage,
+        reused: scan.reused,
+        analyses: scan.analyses,
+    })
+}
+
+/// The outer `None` stands for an analyzer that cannot run, the inner one for an unknown
+/// identity.
+type Identity = Option<Option<String>>;
+
+fn identities(registry: &Registry) -> Vec<Identity> {
+    let entries = registry.entries.iter();
+    entries
+        .map(|e| e.analyzer.as_ref().ok().map(|a| a.identity()))
+        .collect()
+}
+
+fn shown(identity: &Identity) -> String {
+    match identity {
+        None => UNAVAILABLE.to_owned(),
+        Some(known) => known.clone().unwrap_or_else(|| "unknown".into()),
+    }
+}
+
+/// The identity of every analyzer by its language, as a snapshot stores it.
+pub(crate) fn analyzers(registry: &Registry) -> BTreeMap<String, String> {
+    let languages = registry.entries.iter().map(|e| e.language.clone());
+    languages
+        .zip(identities(registry).iter().map(shown))
+        .collect()
+}
+
+pub(crate) fn source_version(
+    config: &Config,
+    id: &str,
+    root: &Path,
+    revision: Revision,
+) -> SourceVersion {
+    SourceVersion {
+        id: id.to_owned(),
+        alias: config.name(id).to_owned(),
+        location: location(root),
+        database: config.database_of(id).map(str::to_owned),
+        repository: revision.repository.to_owned(),
+        commit: revision.commit,
+        uncommitted: revision.uncommitted.map(|files| files.len()),
+    }
+}
+
+fn location(root: &Path) -> String {
+    let path = root.as_os_str().as_encoded_bytes();
+    Fingerprint::new("location").with(path).finish()
+}
+
+fn summarize(graph: &Graph, version: &Version) -> String {
+    let mut sum = Fingerprint::new("snapshot");
+    for (language, identity) in &version.analyzers {
+        sum.add(language);
+        sum.add(identity);
+    }
+    for s in &version.sources {
+        sum.add_all([&s.id, &s.alias, &s.location]);
+        sum.add_option(s.database.as_deref());
+    }
+    for f in &version.files {
+        sum.add_all([&f.source, &f.file, &f.language]);
+        for part in [&f.hash, &f.surroundings, &f.problem] {
+            sum.add_option(part.as_deref());
+        }
+    }
+    for d in &version.definitions {
+        sum.add_all([&d.object, &d.source, &d.file]);
+        sum.add(d.line.to_le_bytes());
+        sum.add([u8::from(d.partial)]);
+        sum.add_option(d.content.as_deref());
+    }
+    for object in &graph.objects {
+        sum.add(object.id());
+    }
+    for e in &graph.edges {
+        sum.add_all([&e.from, &e.to, &e.kind, &e.file]);
+        sum.add(e.line.to_le_bytes());
+    }
+    for g in &graph.gaps {
+        sum.add_all([&g.from, &g.reference, &g.file]);
+        sum.add(g.line.to_le_bytes());
+    }
+    sum.finish()
+}
+
+/// What a file is to nex.
+pub(crate) enum Claim<'a> {
+    /// No analyzer declares its type. The value is that type.
+    Skipped(String),
+    /// A folder or link that cannot be entered, or a file whose name cannot be used.
+    Problem(&'static str, String),
+    /// More than one analyzer declares it.
+    Unclear(String),
+    One(usize, &'a crate::analysis::Entry),
+}
+
+pub(crate) fn claim<'a>(registry: &'a Registry, entry: &files::Entry) -> (String, Claim<'a>) {
+    let name = entry.file.rsplit('/').next().unwrap_or_default();
+    let claims = registry.for_file(name);
+    let language = match claims.as_slice() {
+        [index] => registry.entries[*index].language.clone(),
+        _ => String::new(),
+    };
+    if let Some((code, detail)) = &entry.problem {
+        if !claims.is_empty() || entry.path.is_dir() {
+            return (language, Claim::Problem(code, detail.clone()));
+        }
+    }
+    let claim = match claims.as_slice() {
+        [] => Claim::Skipped(match name.rsplit_once('.') {
+            Some((_, extension)) => format!(".{}", extension.to_lowercase()),
+            None => "(none)".to_owned(),
+        }),
+        [index] => Claim::One(*index, &registry.entries[*index]),
+        several => {
+            let entries = several.iter().map(|&i| &registry.entries[i]);
+            let kinds: Vec<_> = entries
+                .map(|e| format!("{}/{}", e.language, e.database_kind))
+                .collect();
+            Claim::Unclear(format!("the file may be {}", kinds.join(" or ")))
+        }
+    };
+    (language, claim)
 }
 
 /// Where a unit came from.
@@ -124,6 +418,8 @@ struct Origin {
     /// Source ID.
     source: String,
     file: String,
+    /// Position in [`Scan::files`].
+    index: usize,
     /// For SQL inside a program: the object that contains it and its source lines.
     embedded: Option<(Object, Vec<u32>)>,
 }
@@ -161,13 +457,53 @@ impl Collected {
     }
 }
 
+/// An analysis as it is saved. SQL in a program can contain passwords, so its text is left
+/// out: only as many empty lines remain. The result for it is saved on its own.
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    analysis: Analysis,
+    /// Hash of the text of every fragment, to find that result again.
+    texts: Vec<String>,
+}
+
+impl Stored {
+    fn new(analysis: &Analysis) -> Self {
+        let mut analysis = analysis.clone();
+        let hide = |fragment: &mut Fragment| {
+            let empty = "\n".repeat(fragment.lines.len().saturating_sub(1));
+            fingerprint::of_bytes(std::mem::replace(&mut fragment.text, empty).as_bytes())
+        };
+        let texts = analysis.fragments.iter_mut().map(hide).collect();
+        Self { analysis, texts }
+    }
+}
+
+/// A saved result, with those for its fragments. `None` stands for a fragment that no
+/// analyzer can process now.
+struct Recalled {
+    key: String,
+    analysis: Analysis,
+    fragments: Vec<Option<Recalled>>,
+}
+
+/// Units and their total size. With each comes the key of its result, if it can be saved.
+type Batch = (usize, Vec<(Origin, Unit, Option<String>)>);
+
 struct Scan<'a> {
     config: &'a Config,
     registry: &'a Registry,
-    /// Units and their total size, by index in the registry.
-    pending: BTreeMap<usize, (usize, Vec<(Origin, Unit)>)>,
+    saved: &'a Analyses,
+    /// By index in the registry.
+    identities: Vec<Identity>,
+    pending: BTreeMap<usize, Batch>,
     parsed: Vec<Parsed>,
     graph: Collected,
+    files: Vec<FileVersion>,
+    definitions: Vec<DefinedAt>,
+    usage: BTreeMap<usize, (usize, usize)>,
+    /// Keys of the results that were used again.
+    reused: Vec<String>,
+    analyses: Vec<Saved>,
 }
 
 impl Scan<'_> {
@@ -178,59 +514,66 @@ impl Scan<'_> {
         entry: files::Entry,
         skipped: &mut BTreeMap<String, usize>,
     ) -> Result<bool> {
-        let name = entry.file.rsplit('/').next().unwrap_or_default();
-        let claims = self.registry.for_file(name);
-        let language = match claims.as_slice() {
-            [index] => self.registry.entries[*index].language.as_str(),
-            _ => "",
-        };
-        let object = Object::code(source, language, "file", &entry.file);
-        if let Some((code, detail)) = entry.problem {
-            if !claims.is_empty() || entry.path.is_dir() {
-                self.gap(&object, code, detail, &entry.file, 1);
-                return Ok(false);
-            }
-        }
-        let index = match claims.as_slice() {
-            [] => {
-                let extension = match name.rsplit_once('.') {
-                    Some((_, extension)) => format!(".{}", extension.to_lowercase()),
-                    None => "(none)".to_owned(),
-                };
-                *skipped.entry(extension).or_default() += 1;
-                return Ok(false);
-            }
-            [index] => *index,
-            several => {
-                let kinds: Vec<_> = several
-                    .iter()
-                    .map(|&i| &self.registry.entries[i])
-                    .map(|e| format!("{}/{}", e.language, e.database_kind))
-                    .collect();
-                let detail = format!("the file may be {}", kinds.join(" or "));
-                self.gap(&object, "unknown_database_kind", detail, &entry.file, 1);
-                return Ok(false);
-            }
-        };
-        if let Err(reason) = &self.registry.entries[index].analyzer {
-            self.gap(&object, "no_analyzer", reason.clone(), &entry.file, 1);
+        let (language, claim) = claim(self.registry, &entry);
+        let object = Object::code(source, &language, "file", &entry.file);
+        if let Claim::Skipped(extension) = claim {
+            *skipped.entry(extension).or_default() += 1;
             return Ok(false);
         }
-        let analyzer = self.registry.entries[index].analyzer.as_ref();
-        let ends = |e: &&str| name.to_lowercase().ends_with(*e);
-        let binary = analyzer.is_ok_and(|a| a.binaries().iter().any(ends));
-        let shared = analyzer.is_ok_and(|a| a.needs_all_files());
-        let text = match files::read(&entry.path) {
-            _ if binary => String::new(),
+        self.files.push(FileVersion {
+            source: source.to_owned(),
+            file: entry.file.clone(),
+            language,
+            ..FileVersion::default()
+        });
+        let position = self.files.len() - 1;
+        let version = &mut self.files[position];
+        let mut problem = |code: &str, hash| {
+            version.hash = hash;
+            version.problem = Some(code.to_owned());
+        };
+        let hash = |path: &Path| fingerprint::of_file(path).ok();
+        let (index, analyzer) = match claim {
+            Claim::Problem(code, detail) => {
+                problem(code, None);
+                self.gap(&object, code, detail, &entry.file, 1);
+                return Ok(false);
+            }
+            Claim::Unclear(detail) => {
+                let code = "unknown_database_kind";
+                problem(code, hash(&entry.path));
+                self.gap(&object, code, detail, &entry.file, 1);
+                return Ok(false);
+            }
+            Claim::One(index, claimed) => match &claimed.analyzer {
+                Ok(analyzer) => (index, analyzer),
+                Err(reason) => {
+                    problem("no_analyzer", hash(&entry.path));
+                    self.gap(&object, "no_analyzer", reason.clone(), &entry.file, 1);
+                    return Ok(false);
+                }
+            },
+            Claim::Skipped(_) => unreachable!("handled above"),
+        };
+        let name = entry.file.to_lowercase();
+        let binary = analyzer.binaries().iter().any(|e| name.ends_with(e));
+        let (hash, text) = match binary {
+            true => (hash(&entry.path), Ok(String::new())),
+            false => files::read(&entry.path),
+        };
+        let text = match text {
             Ok(text) => text,
             Err((code, detail)) => {
+                problem(code, hash);
                 self.gap(&object, code, detail, &entry.file, 1);
                 return Ok(false);
             }
         };
+        version.hash = hash;
         let origin = Origin {
             source: source.to_owned(),
             file: entry.file.clone(),
+            index: position,
             embedded: None,
         };
         let mut unit = Unit {
@@ -238,7 +581,7 @@ impl Scan<'_> {
             text,
             ..Unit::default()
         };
-        if shared {
+        if analyzer.needs_all_files() {
             unit.source = source.to_owned();
             unit.path = Some(entry.path);
         }
@@ -247,14 +590,123 @@ impl Scan<'_> {
     }
 
     fn queue(&mut self, index: usize, origin: Origin, unit: Unit) -> Result<()> {
+        let registry = self.registry;
+        let Ok(analyzer) = &registry.entries[index].analyzer else {
+            return Ok(());
+        };
+        // Files that explain each other only have a common key, once all of them are known.
+        let shared = analyzer.needs_all_files();
+        let mut key = None;
+        if !shared {
+            key = self.unit_key(index, &unit, &fingerprint::of_bytes(unit.text.as_bytes()));
+            if let Some(one) = key
+                .as_ref()
+                .and_then(|key| self.recall_one(index, &unit, key))
+            {
+                return self.reuse(index, origin, one);
+            }
+        }
         let batch = self.pending.entry(index).or_default();
         batch.0 += unit.text.len();
-        batch.1.push((origin, unit));
-        let analyzer = self.registry.entries[index].analyzer.as_ref();
-        if batch.0 >= BATCH_BYTES && !analyzer.is_ok_and(|a| a.needs_all_files()) {
+        batch.1.push((origin, unit, key));
+        if batch.0 >= BATCH_BYTES && !shared {
             self.analyze(index)?;
         }
         Ok(())
+    }
+
+    /// The start of every key of an analyzer, or `None` when nothing can be saved for it.
+    fn key(&self, index: usize) -> Option<Fingerprint> {
+        let entry = &self.registry.entries[index];
+        let identity = self.identities[index].as_ref()?.as_ref()?;
+        let key = Fingerprint::new(SAVED_FORMAT).with(identity);
+        Some(key.with(&entry.language).with(&entry.database_kind))
+    }
+
+    /// The key of a unit whose result depends on nothing else. `text` is the hash of its text.
+    fn unit_key(&self, index: usize, unit: &Unit, text: &String) -> Option<String> {
+        let mut key = self.key(index)?;
+        key.add_all([&unit.file, &unit.parameters, text]);
+        Some(key.finish())
+    }
+
+    /// One key for each unit. It depends on all of them.
+    fn shared_keys(&self, index: usize, batch: &[(Origin, Unit, Option<String>)]) -> Vec<String> {
+        let Some(mut all) = self.key(index) else {
+            return Vec::new();
+        };
+        for (origin, unit, _) in batch {
+            // What cannot be read now can be readable for the analyzer, a moment later.
+            let Some(hash) = &self.files[origin.index].hash else {
+                return Vec::new();
+            };
+            all.add_all([&unit.source, &unit.file, &unit.parameters, hash]);
+            let path = unit.path.as_ref().map(|p| p.as_os_str().as_encoded_bytes());
+            all.add(path.unwrap_or_default());
+        }
+        let all = all.finish();
+        let keys = (0..batch.len()).map(|i| Fingerprint::new(&all).with(i.to_string()).finish());
+        keys.collect()
+    }
+
+    /// A damaged result is like none. So is one with a fragment whose own result is missing,
+    /// for example after an update of its analyzer: only the program has the text.
+    fn recall(&self, file: &str, key: &str) -> Option<Recalled> {
+        let saved = self.saved.get(key)?;
+        if saved.digest != digest(key, &saved.value) {
+            return None;
+        }
+        let Stored { analysis, texts } = serde_json::from_str(&saved.value).ok()?;
+        if texts.len() != analysis.fragments.len() {
+            return None;
+        }
+        let one = |(fragment, text): (&Fragment, &String)| {
+            let Some(index) = self.for_fragment(fragment) else {
+                return Some(None);
+            };
+            let unit = Unit {
+                file: file.to_owned(),
+                text: fragment.text.clone(),
+                parameters: fragment.parameters.clone(),
+                ..Unit::default()
+            };
+            let key = self.unit_key(index, &unit, text)?;
+            self.recall_one(index, &unit, &key).map(Some)
+        };
+        let fragments = analysis.fragments.iter().zip(&texts).map(one);
+        Some(Recalled {
+            fragments: fragments.collect::<Option<_>>()?,
+            key: key.to_owned(),
+            analysis,
+        })
+    }
+
+    /// For a unit that does not depend on others. Of its text only the lines count.
+    fn recall_one(&self, index: usize, unit: &Unit, key: &str) -> Option<Recalled> {
+        let analyzer = self.registry.entries[index].analyzer.as_ref().ok()?;
+        let one = self.recall(&unit.file, key)?;
+        let units = std::slice::from_ref(unit);
+        let valid = validate(
+            analyzer.as_ref(),
+            units,
+            std::slice::from_ref(&one.analysis),
+        );
+        valid.ok().map(|()| one)
+    }
+
+    fn reuse(&mut self, index: usize, origin: Origin, one: Recalled) -> Result<()> {
+        self.reused.push(one.key);
+        self.usage.entry(index).or_default().1 += 1;
+        self.accept(index, origin, one.analysis, Some(one.fragments))
+    }
+
+    /// The analyzer that can process the SQL now.
+    fn for_fragment(&self, fragment: &Fragment) -> Option<usize> {
+        let index = self
+            .registry
+            .for_database(fragment.database_kind.as_deref()?)?;
+        let entry = &self.registry.entries[index];
+        entry.analyzer.is_ok().then_some(index)
     }
 
     /// Analyzing a program can queue SQL, but SQL never queues anything.
@@ -266,39 +718,149 @@ impl Scan<'_> {
     }
 
     fn analyze(&mut self, index: usize) -> Result<()> {
-        let (origins, units): (Vec<_>, Vec<_>) = self
-            .pending
-            .remove(&index)
-            .unwrap_or_default()
-            .1
-            .into_iter()
-            .unzip();
+        let mut batch = self.pending.remove(&index).unwrap_or_default().1;
         let registry = self.registry;
-        let entry = &registry.entries[index];
-        let Ok(analyzer) = &entry.analyzer else {
+        let Ok(analyzer) = &registry.entries[index].analyzer else {
             return Ok(());
         };
+        if analyzer.needs_all_files() {
+            let keys = self.shared_keys(index, &batch);
+            for ((_, _, slot), key) in batch.iter_mut().zip(keys) {
+                *slot = Some(key);
+            }
+        }
+        let mut origins = Vec::new();
+        let mut units = Vec::new();
+        let mut keys = Vec::new();
+        for (origin, unit, key) in batch {
+            origins.push(origin);
+            units.push(unit);
+            keys.push(key);
+        }
+        if analyzer.needs_all_files() {
+            // The files explain each other: use the results for all of them or for none.
+            let all = units.iter().zip(&keys);
+            let all = all.map(|(unit, key)| self.recall(&unit.file, key.as_ref()?));
+            if let Some(all) = all.collect::<Option<Vec<_>>>() {
+                let (kept, results): (Vec<_>, Vec<_>) = all
+                    .into_iter()
+                    .map(|one| ((one.key, one.fragments), one.analysis))
+                    .unzip();
+                if validate(analyzer.as_ref(), &units, &results).is_ok() {
+                    let all = kept.into_iter().zip(results).zip(origins);
+                    for (((key, fragments), analysis), origin) in all {
+                        let one = Recalled {
+                            key,
+                            analysis,
+                            fragments,
+                        };
+                        self.reuse(index, origin, one)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let results = analyzer.analyze(&units)?;
         validate(analyzer.as_ref(), &units, &results)?;
-        for (origin, mut analysis) in origins.into_iter().zip(results) {
-            for fragment in std::mem::take(&mut analysis.fragments) {
-                let owner = match fragment.from {
-                    Some(i) => code(&origin.source, &entry.language, &analysis.definitions[i]),
-                    None => Object::code(&origin.source, &entry.language, "file", &origin.file),
-                };
-                self.fragment(&origin, owner, fragment)?;
-            }
-            self.parsed.push(Parsed {
-                origin,
-                analyzer: index,
-                analysis,
-            });
+        self.usage.entry(index).or_default().0 += units.len();
+        self.save(index, &origins, &units, keys, &results)?;
+        for (origin, analysis) in origins.into_iter().zip(results) {
+            self.accept(index, origin, analysis, None)?;
         }
         Ok(())
     }
 
-    /// Send SQL inside a program to the analyzer of its database.
-    fn fragment(&mut self, origin: &Origin, owner: Object, fragment: Fragment) -> Result<()> {
+    fn save(
+        &mut self,
+        index: usize,
+        origins: &[Origin],
+        units: &[Unit],
+        keys: Vec<Option<String>>,
+        results: &[Analysis],
+    ) -> Result<()> {
+        let Ok(analyzer) = &self.registry.entries[index].analyzer else {
+            return Ok(());
+        };
+        // The analyzer reads binary files on its own. Save nothing if one of them, or the
+        // analyzer itself, may have been another one by then.
+        let is_binary = |unit: &Unit| {
+            let name = unit.file.to_lowercase();
+            analyzer.binaries().iter().any(|e| name.ends_with(e))
+        };
+        let same = |((origin, unit), result): ((&Origin, &Unit), &Analysis)| {
+            let hash = unit.path.as_ref().map(|p| fingerprint::of_file(p).ok());
+            hash == Some(self.files[origin.index].hash.clone())
+                && result.findings.iter().all(|f| f.code != "analysis_failed")
+        };
+        let mut binaries = origins.iter().zip(units).zip(results);
+        if self.identities[index] != Some(analyzer.identity())
+            || !binaries.all(|one| !is_binary(one.0 .1) || same(one))
+        {
+            return Ok(());
+        }
+        for (key, result) in keys.into_iter().zip(results) {
+            let Some(key) = key else { continue };
+            let value =
+                serde_json::to_string(&Stored::new(result)).map_err(std::io::Error::from)?;
+            let digest = digest(&key, &value);
+            self.analyses.push(Saved { key, digest, value });
+        }
+        Ok(())
+    }
+
+    /// `known` has the results for the fragments when these no longer have their text.
+    fn accept(
+        &mut self,
+        index: usize,
+        origin: Origin,
+        mut analysis: Analysis,
+        known: Option<Vec<Option<Recalled>>>,
+    ) -> Result<()> {
+        let language = &self.registry.entries[index].language;
+        let is_known = known.is_some();
+        let mut known = known.into_iter().flatten();
+        for fragment in std::mem::take(&mut analysis.fragments) {
+            let owner = match fragment.from {
+                Some(i) => code(&origin.source, language, &analysis.definitions[i]),
+                None => Object::code(&origin.source, language, "file", &origin.file),
+            };
+            let found = self.fragment(&origin, owner, &fragment);
+            match (found, known.next().flatten()) {
+                (Some((index, origin)), Some(one)) => self.reuse(index, origin, one)?,
+                (Some((index, origin)), None) if !is_known => {
+                    let unit = Unit {
+                        file: origin.file.clone(),
+                        text: fragment.text,
+                        parameters: fragment.parameters,
+                        ..Unit::default()
+                    };
+                    self.queue(index, origin, unit)?;
+                }
+                _ => {}
+            }
+        }
+        if origin.embedded.is_none() {
+            let version = &mut self.files[origin.index];
+            version.surroundings = analysis.surroundings.take();
+            let codes = analysis.findings.iter().map(|f| &f.code);
+            let mut codes = codes.filter(|code| INCOMPLETE.contains(&code.as_str()));
+            version.problem = codes.next().cloned();
+        }
+        self.parsed.push(Parsed {
+            origin,
+            analyzer: index,
+            analysis,
+        });
+        Ok(())
+    }
+
+    /// The analyzer for SQL inside a program and its place, or a gap when there is none.
+    fn fragment(
+        &mut self,
+        origin: &Origin,
+        owner: Object,
+        fragment: &Fragment,
+    ) -> Option<(usize, Origin)> {
         let kind = fragment.database_kind.as_deref();
         let index = kind.and_then(|kind| self.registry.for_database(kind));
         let problem = match (kind, index.map(|i| &self.registry.entries[i].analyzer)) {
@@ -313,21 +875,13 @@ impl Scan<'_> {
         if let Some((code, detail)) = problem {
             self.gap(&owner, code, detail, &origin.file, fragment.lines[0]);
         }
-        let Some(index) = index.filter(|&i| self.registry.entries[i].analyzer.is_ok()) else {
-            return Ok(());
-        };
         let origin = Origin {
             source: origin.source.clone(),
             file: origin.file.clone(),
-            embedded: Some((owner, fragment.lines)),
+            index: origin.index,
+            embedded: Some((owner, fragment.lines.clone())),
         };
-        let unit = Unit {
-            file: origin.file.clone(),
-            text: fragment.text,
-            parameters: fragment.parameters,
-            ..Unit::default()
-        };
-        self.queue(index, origin, unit)
+        self.for_fragment(fragment).map(|index| (index, origin))
     }
 
     fn gap(&mut self, from: &Object, code: &str, mut detail: String, file: &str, line: u32) {
@@ -357,24 +911,13 @@ impl Scan<'_> {
         self.graph.edges.insert(edge);
     }
 
-    fn link(mut self) -> Result<(Graph, Vec<GapInfo>)> {
+    fn link(&mut self) -> Result<()> {
         let parsed = std::mem::take(&mut self.parsed);
         let index = Index::new(self.registry, &parsed);
         for item in &parsed {
             self.link_one(&index, item)?;
         }
-        let gaps = self.graph.gaps.iter().map(|gap| Gap {
-            from: gap.from.clone(),
-            reference: format!("{}: {}", gap.code, gap.detail),
-            file: gap.file.clone(),
-            line: gap.line,
-        });
-        let graph = Graph {
-            gaps: gaps.collect(),
-            objects: self.graph.objects.into_values().collect(),
-            edges: self.graph.edges.into_iter().collect(),
-        };
-        Ok((graph, self.graph.gaps.into_iter().collect()))
+        Ok(())
     }
 
     fn link_one(&mut self, index: &Index, item: &Parsed) -> Result<()> {
@@ -390,7 +933,7 @@ impl Scan<'_> {
         let mut owners: Vec<Option<Object>> = Vec::new();
         for d in &analysis.definitions {
             let line = origin.line(d.line);
-            let outer = d.from.and_then(|i| owners[i].clone());
+            let outer: Option<Object> = d.from.and_then(|i| owners[i].clone());
             let owner = match rules {
                 None => Some(code(&origin.source, &entry.language, d)),
                 Some(rules) if d.partial => {
@@ -408,7 +951,7 @@ impl Scan<'_> {
                         }
                         Found::Missing(code, detail) => {
                             self.gap(from, code, detail, file, line);
-                            outer
+                            outer.clone()
                         }
                     }
                 }
@@ -420,8 +963,20 @@ impl Scan<'_> {
                 }
                 Some(rules) => Some(index.object(&origin.source, rules, d)),
             };
+            // What only changes an object, but not one that was found, leaves the outer one.
+            let is_defined = !d.partial || owner != outer;
             if let Some(object) = &owner {
-                self.graph.add(object);
+                let id = self.graph.add(object);
+                if origin.embedded.is_none() && is_defined {
+                    self.definitions.push(DefinedAt {
+                        object: id,
+                        source: origin.source.clone(),
+                        file: file.clone(),
+                        line,
+                        content: d.content.clone(),
+                        partial: d.partial,
+                    });
+                }
             }
             owners.push(owner);
         }
@@ -745,7 +1300,11 @@ impl Index {
     }
 }
 
-fn describe(config: &Config, object: &Object) -> String {
+fn digest(key: &str, value: &str) -> String {
+    Fingerprint::new("saved").with(key).with(value).finish()
+}
+
+pub(crate) fn describe(config: &Config, object: &Object) -> String {
     let name = qualify(config, &object.source, &object.schema, &object.name);
     match object.database.as_str() {
         "" => name,

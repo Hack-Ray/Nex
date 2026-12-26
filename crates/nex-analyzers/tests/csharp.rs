@@ -1354,3 +1354,103 @@ async void Wait() { await new Job(); }
         ],
     );
 }
+
+/// Names of the definitions of the first file whose hash differs after an edit of any file,
+/// and `*` for the rest of the first file.
+fn changed(files: &[(&str, &str)], from: &str, to: &str) -> Vec<String> {
+    let edited: Vec<_> = files
+        .iter()
+        .map(|(path, text)| (*path, text.replace(from, to)))
+        .collect();
+    let edited: Vec<_> = edited.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    assert_ne!(files, edited, "{from}");
+    let (before, after) = (&analyze(files)[0], &analyze(&edited)[0]);
+    assert_eq!(before.definitions.len(), after.definitions.len());
+    let mut names = Vec::new();
+    for (a, b) in before.definitions.iter().zip(&after.definitions) {
+        assert!(a.content.is_some() && a.name == b.name, "{}", a.name);
+        if a.content != b.content {
+            names.push(a.name.clone());
+        }
+    }
+    if before.surroundings != after.surroundings {
+        names.push("*".into());
+    }
+    names
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn hashes_tell_which_member_of_a_file_changed() {
+    let code = "using System;
+class A
+{
+    const string Proc = \"dbo.One\";
+    int Plain { get; set; }
+    object field = Make();
+    static object Make() => null;
+    // why
+    void Save(int id)
+    {
+        Console.WriteLine(\"a  b\");
+#if DEBUG
+        Console.WriteLine(1);
+#endif
+    }
+}
+";
+    let files = [("s/A.cs", code), SHOP];
+    let none: [&str; 0] = [];
+    let to = |from: &str, to: &str| changed(&files, from, to);
+    assert_eq!(to("// why", "/// <summary>because</summary>"), none);
+    assert_eq!(to("    ", "\t"), none);
+    assert_eq!(to("\n", "\r\n"), none);
+    assert_eq!(to("    // why", "#region x\n#endregion"), none);
+    assert_eq!(to("a  b", "a b"), ["A.Save(System.Int32)"]);
+    // Code for other symbols is compiled somewhere.
+    assert_eq!(to("WriteLine(1)", "WriteLine(2)"), ["A.Save(System.Int32)"]);
+    assert_eq!(to("=> null", "=> 1"), ["A.Make"]);
+    assert_eq!(to("= Make()", "= Make() ?? 1"), ["A.field"]);
+    for outside in ["dbo.One", "Plain", "using System;"] {
+        let other = outside
+            .replace("dbo.One", "dbo.Two")
+            .replace("Plain", "Other");
+        let other = other.replace("using System;", "using System; using System.IO;");
+        assert_eq!(to(outside, &other), ["*"], "{outside}");
+    }
+    assert_eq!(to("class A\n", "class A : IDisposable\n"), ["*"]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn the_hash_of_a_project_has_all_files_that_it_imports() {
+    let import = "<Project Sdk=\"Microsoft.NET.Sdk\"><Import Project=\"../more.props\" Condition=\"'$(Configuration)' == 'Debug'\"/><!-- x --></Project>";
+    let props = "<Project><PropertyGroup><One>1</One></PropertyGroup></Project>";
+    let files = [
+        ("s/a/A.csproj", import),
+        ("s/Directory.Build.props", props),
+        (
+            "s/more.props",
+            "<Project><PropertyGroup><Two>2</Two></PropertyGroup></Project>",
+        ),
+        (
+            "s/other.props",
+            "<Project><PropertyGroup><Three>3</Three></PropertyGroup></Project>",
+        ),
+    ];
+    let none: [&str; 0] = [];
+    let to = |from: &str, to: &str| {
+        // Nothing but the project defines something here, so only its hash counts.
+        let mut names = changed(&files, from, to);
+        names.retain(|name| name != "*");
+        names
+    };
+    assert_eq!(to("<One>1", "<One>5"), ["a/A.csproj"]);
+    assert_eq!(to("<Two>2", "<Two>5"), ["a/A.csproj"]);
+    assert_eq!(
+        to("Microsoft.NET.Sdk", "Microsoft.NET.Sdk.Web"),
+        ["a/A.csproj"]
+    );
+    assert_eq!(to("<Three>3", "<Three>5"), none);
+    assert_eq!(to("<!-- x -->", "\n  <!-- y -->\n"), none);
+}
