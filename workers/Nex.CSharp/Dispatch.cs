@@ -16,8 +16,13 @@ internal sealed class Dispatch(Solution solution, Results results)
     {
         foreach (var unit in solution.Units)
         {
-            foreach (var type in Types(unit.Compilation.Assembly.GlobalNamespace))
-                Analyze(unit, type);
+            var types = new List<INamedTypeSymbol>();
+            results.Try(Solution.Owner(unit), () => types.AddRange(Types(unit.Compilation.Assembly.GlobalNamespace)));
+            foreach (var type in types)
+            {
+                var file = type.DeclaringSyntaxReferences is [var first, ..] ? solution.File(first.SyntaxTree) : null;
+                results.Try(file ?? Solution.Owner(unit), () => Analyze(unit, type));
+            }
         }
     }
 

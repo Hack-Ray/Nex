@@ -11,25 +11,31 @@ internal sealed class Condition
     /// <param name="Unknown">Uses something that has several values or cannot be evaluated.</param>
     public readonly record struct Operand(string Text, bool Undefined, bool Unknown);
 
+    private const int MaxDepth = 100;
+
     private readonly List<string> _tokens;
     private readonly Func<string, Operand> _expand;
     private readonly Func<string, bool?> _exists;
+    private readonly Action<string, string> _compared;
     private int _next;
+    private int _depth;
 
-    private Condition(List<string> tokens, Func<string, Operand> expand, Func<string, bool?> exists)
+    private Condition(List<string> tokens, Func<string, Operand> expand, Func<string, bool?> exists, Action<string, string> compared)
     {
+        _compared = compared;
         _tokens = tokens;
         _expand = expand;
         _exists = exists;
     }
 
-    public static bool? Evaluate(string? text, Func<string, Operand> expand, Func<string, bool?> exists)
+    /// <param name="compared">Gets both sides of each comparison as they are written.</param>
+    public static bool? Evaluate(string? text, Func<string, Operand> expand, Func<string, bool?> exists, Action<string, string> compared)
     {
         if (string.IsNullOrWhiteSpace(text))
             return true;
         if (Tokens(text) is not { } tokens)
             return null;
-        var condition = new Condition(tokens, expand, exists);
+        var condition = new Condition(tokens, expand, exists, compared);
         try
         {
             var result = condition.Or();
@@ -105,19 +111,28 @@ internal sealed class Condition
 
     private bool? And()
     {
+        if (++_depth > MaxDepth)
+            throw new LimitException("a condition is nested too deeply");
         var result = Not();
         while (Take("and"))
         {
             var other = Not();
             result = result == false || other == false ? false : result == true && other == true ? true : null;
         }
+        _depth--;
         return result;
     }
 
     private bool? Not()
     {
-        if (Take("!"))
-            return !Not();
+        var isNot = false;
+        while (Take("!"))
+            isNot = !isNot;
+        return isNot ? !Term() : Term();
+    }
+
+    private bool? Term()
+    {
         if (Take("("))
         {
             var inner = Or();
@@ -137,6 +152,8 @@ internal sealed class Condition
         if (operation is not ("==" or "!=" or "<" or ">" or "<=" or ">="))
             return left is { Undefined: false, Unknown: false } && bool.TryParse(left.Text, out var value) ? value : null;
         _next++;
+        if (_next < _tokens.Count)
+            _compared(_tokens[_next - 2].Trim('\''), _tokens[_next].Trim('\''));
         var right = Value();
         if (left.Unknown || right.Unknown || operation is not ("==" or "!="))
             return null;

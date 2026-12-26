@@ -49,7 +49,7 @@ internal sealed partial class Solution
     private readonly Dictionary<string, List<Unit>> _byAssembly = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<Unit>> _byPackage = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<SourceFile, string?> _identities = [];
-    private readonly Dictionary<SourceFile, MetadataReference> _libraries = [];
+    private readonly Dictionary<SourceFile, MetadataReference?> _libraries = [];
     private readonly Dictionary<Compilation, Unit> _byCompilation = [];
     private readonly Dictionary<SyntaxTree, (Unit Unit, SourceFile File)> _byTree = [];
     private readonly ConcurrentDictionary<SyntaxTree, SemanticModel> _models = [];
@@ -61,10 +61,10 @@ internal sealed partial class Solution
         _results = results;
         Units = CreateUnits();
         foreach (var unit in Units.Where(u => u.Project is not null))
-            Link(unit, unit.Project!);
+            results.Try(unit.Project!.File, () => Link(unit, unit.Project));
         var used = Units.SelectMany(u => u.Libraries).ToHashSet();
         foreach (var library in files.All.Where(f => f.Is(".dll")))
-            LinkLibrary(library, used.Contains(library));
+            results.Try(library, () => LinkLibrary(library, used.Contains(library)));
         foreach (var unit in Units)
             Confirm(unit);
         Parse();
@@ -74,11 +74,17 @@ internal sealed partial class Solution
         foreach (var unit in Units)
         {
             // These apply to every file of the project.
-            unit.IsIncomplete = unit.IsIncomplete || unit.Compilation.SyntaxTrees
-                .Where(t => t.GetCompilationUnitRoot().Usings.Any(u => u.GlobalKeyword != default))
-                .Any(t => HasUnknownUsing(unit, unit.Compilation.GetSemanticModel(t)));
+            foreach (var tree in unit.Compilation.SyntaxTrees.Where(t => !unit.IsIncomplete
+                && t.GetCompilationUnitRoot().Usings.Any(u => u.GlobalKeyword != default)))
+            {
+                if (!results.Try(File(tree) ?? Owner(unit), () => unit.IsIncomplete = HasUnknownUsing(unit, unit.Compilation.GetSemanticModel(tree))))
+                    unit.IsIncomplete = true;
+            }
         }
     }
+
+    /// <summary>The file that gets the gaps of a whole unit.</summary>
+    public static SourceFile Owner(Unit unit) => unit.Project?.File ?? unit.Files[0];
 
     public Members Members { get; }
 
@@ -122,7 +128,7 @@ internal sealed partial class Solution
 
     private List<Unit> CreateUnits()
     {
-        var reader = new ProjectReader(_files, (file, code, detail, line) => _results[file].Report(null, code, detail, line));
+        var reader = new ProjectReader(_files, _results);
         var projects = _files.All.Where(f => f.Is(".csproj")).Select(reader.Read).ToList();
         // Assembly names ignore case, but nex compares packages exactly.
         var spelling = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -342,7 +348,8 @@ internal sealed partial class Solution
         Parallel.Run(work.Count, i =>
         {
             var (unit, file) = work[i];
-            trees[i] = CSharpSyntaxTree.ParseText(SourceText.From(file.Text), options[unit], file.FullPath);
+            if (!_results.Try(file, () => trees[i] = CSharpSyntaxTree.ParseText(SourceText.From(file.Text), options[unit], file.FullPath)))
+                trees[i] = CSharpSyntaxTree.ParseText("", options[unit], file.FullPath);
             foreach (var node in trees[i].GetRoot().DescendantNodes(n => n is not StatementSyntax and not ExpressionSyntax))
             {
                 switch (node)
@@ -410,10 +417,10 @@ internal sealed partial class Solution
         return [];
     }
 
-    [GeneratedRegex(@"^net(\d{1,2})\.(\d{1,2})", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^net([0-9]{1,2})\.([0-9]{1,2})", RegexOptions.IgnoreCase)]
     private static partial Regex NetVersion();
 
-    [GeneratedRegex(@"^(netstandard|netcoreapp)(\d)\.(\d{1,2})$")]
+    [GeneratedRegex(@"^(netstandard|netcoreapp)([0-9])\.([0-9]{1,2})$")]
     private static partial Regex OldVersion();
 
     private void Compile(Unit unit, HashSet<Unit> active)
@@ -436,7 +443,12 @@ internal sealed partial class Solution
                 if (Identity(library) is not { } name)
                     unit.IsIncomplete = true;
                 else if (!Platform.Has(name) && names.Add(name))
-                    references.Add(Library(library));
+                {
+                    if (Library(library) is { } reference)
+                        references.Add(reference);
+                    else
+                        unit.IsIncomplete = true;
+                }
             }
             foreach (var (target, _) in next.Units)
             {
@@ -448,6 +460,8 @@ internal sealed partial class Solution
                     unit.IsIncomplete = true;
                     continue;
                 }
+                // Its code is there, but not under a name that anything could use.
+                unit.IsIncomplete |= target.Project!.AssemblyName is null;
                 if (target.Project!.AssemblyName is { } name && names.Add(name))
                 {
                     Compile(target, active);
@@ -459,23 +473,33 @@ internal sealed partial class Solution
         active.Remove(unit);
 
         var trees = unit.Files.Select(f => unit.Trees[f]).ToList();
-        if (unit.Project is { GlobalUsings.Count: > 0 } project)
+        if (unit.Project is { } project && project.GlobalUsings.Count + project.Friends.Count > 0)
         {
-            var usings = string.Concat(project.GlobalUsings.Select(u => $"global using {u};\n"));
-            trees.Add(CSharpSyntaxTree.ParseText(usings, Options(unit)));
+            // The SDK writes both into files of its own.
+            var usings = project.GlobalUsings.Select(u => $"global using {u};\n");
+            var friends = project.Friends.Select(f =>
+                $"[assembly: System.Runtime.CompilerServices.InternalsVisibleTo({SymbolDisplay.FormatLiteral(f, quote: true)})]\n");
+            trees.Add(CSharpSyntaxTree.ParseText(string.Concat(usings.Concat(friends)), Options(unit)));
         }
-        unit.Compilation = CSharpCompilation.Create(
-            unit.Project?.AssemblyName ?? $"nex.code.{_byCompilation.Count}",
-            trees,
-            references,
+        var other = $"nex.code.{_byCompilation.Count}";
+        CSharpCompilation Create(string name, IEnumerable<SyntaxTree> code) => CSharpCompilation.Create(name, code, references,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true, concurrentBuild: false));
-        _byCompilation[unit.Compilation] = unit;
+        if (!_results.Try(Owner(unit), () => unit.Compilation = Create(unit.Project?.AssemblyName ?? other, trees)))
+        {
+            unit.Compilation = Create(other, []);
+            unit.IsIncomplete = true;
+        }
+        _byCompilation[unit.Compilation!] = unit;
     }
 
-    private MetadataReference Library(SourceFile file)
+    /// <summary>Null when the file cannot be opened, for example because a build replaces it.</summary>
+    private MetadataReference? Library(SourceFile file)
     {
         if (!_libraries.TryGetValue(file, out var reference))
-            _libraries[file] = reference = MetadataReference.CreateFromFile(file.RealPath!);
+        {
+            _results.Try(file, () => reference = MetadataReference.CreateFromFile(file.RealPath!));
+            _libraries[file] = reference;
+        }
         return reference;
     }
 }

@@ -39,27 +39,23 @@ internal static class CSharpAnalyzer
     private static void Analyze(Solution solution, SourceFile file, IReadOnlyList<Unit> units, Results results)
     {
         var result = results[file];
-        try
+        // What was found before a failure is not complete.
+        if (!results.Try(file, () => Walk(solution, file, units, result)))
+            result.Keep("analysis_failed");
+    }
+
+    private static void Walk(Solution solution, SourceFile file, IReadOnlyList<Unit> units, FileResult result)
+    {
+        if (SyntaxError(file, units[0].Trees[file]) is { } error)
         {
-            if (SyntaxError(file, units[0].Trees[file]) is { } error)
-            {
-                // Roslyn continues after an error, but may then put methods into the wrong
-                // class. Its messages quote the file, so only the number is kept.
-                result.Report(null, "parse_error", $"syntax error {error.Id}; this file is not analyzed", file.LineAt(error.Location.SourceSpan.Start));
-                return;
-            }
-            Conditional(file, units, result);
-            foreach (var unit in units)
-                new CodeWalker(solution, unit, file, result).Run();
+            // Roslyn continues after an error, but may then put methods into the wrong
+            // class. Its messages quote the file, so only the number is kept.
+            result.Report(null, "parse_error", $"syntax error {error.Id}; this file is not analyzed", file.LineAt(error.Location.SourceSpan.Start));
+            return;
         }
-        catch (Exception error) when (error is not OutOfMemoryException)
-        {
-            // A defect that one file triggers must not hide all others.
-            // The message of the exception could quote the file.
-            Console.Error.WriteLine($"nex-csharp-worker: file {file.Id}: {error.GetType()}\n{error.StackTrace}");
-            result.Clear();
-            result.Report(null, "analysis_failed", "the C# analyzer cannot process this file", 1);
-        }
+        Conditional(file, units, result);
+        foreach (var unit in units)
+            new CodeWalker(solution, unit, file, result).Run();
     }
 
     /// <summary>`#error` only says that nex does not know the right symbols.</summary>

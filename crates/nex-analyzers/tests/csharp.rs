@@ -776,3 +776,366 @@ fn projects_are_build_candidates_of_what_they_use() {
         [format!("6 src/Old/Old.csproj BUILD_CANDIDATE {shared}")]
     );
 }
+
+/// `<file> <line> <owner> <code>` of all gaps.
+fn gaps<'a>(files: &[(&'a str, &str)]) -> Vec<(&'a str, String)> {
+    let results = analyze(files);
+    let gaps = files.iter().zip(&results).flat_map(|((file, _), result)| {
+        let lines = describe(result).into_iter();
+        lines.filter(|l| l.contains(" ? ")).map(|l| (*file, l))
+    });
+    gaps.collect()
+}
+
+/// The paths only exist in the request, so no system limits their length.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn wildcards_work_in_long_paths() {
+    let folder = format!(
+        "s/{}/App",
+        ["A long folder (name) + more"; 20].join("/deeper/")
+    );
+    assert!(folder.len() > 600);
+    let names = [
+        "src/One.cs",
+        "src/Two.CS",
+        "src/sub/Three.cs",
+        "src/sub/deep/Four.cs",
+        "src/sub/deep/x.Designer.cs",
+        "Migrations/Archive/2020/Old.cs",
+        "Root.cs",
+        "../Next/Shared.cs",
+    ];
+    let paths = names.map(|n| match n.strip_prefix("../") {
+        Some(next) => format!("{}/{next}", folder.rsplit_once('/').unwrap().0),
+        None => format!("{folder}/{n}"),
+    });
+    let long = "*a".repeat(3000);
+    let cases: [(&str, &[usize]); 20] = [
+        ("**\\*.cs", &[0, 1, 2, 3, 4, 5, 6]),
+        ("**/*", &[0, 1, 2, 3, 4, 5, 6]),
+        ("src/**", &[0, 1, 2, 3, 4]),
+        ("SRC\\*.cs", &[0, 1]),
+        ("src/**/*.cs", &[0, 1, 2, 3, 4]),
+        ("src\\**/deep\\**\\*.cs", &[3, 4]),
+        ("**/sub/**/Four.cs", &[3]),
+        ("**/**/sub/*.cs", &[2]),
+        ("src/*/*.cs", &[2]),
+        ("src/???.cs", &[0, 1]),
+        ("src/?.cs", &[]),
+        ("**/*.*.cs", &[4]),
+        ("*.*", &[6]),
+        ("src/**/*e*e*.cs", &[2, 4]),
+        ("src\\..\\**\\Old.cs", &[5]),
+        ("..\\**\\S*.cs", &[7]),
+        ("..\\Next\\*.cs", &[7]),
+        ("**/Archive/**/20?0/*.cs", &[5]),
+        ("**/One.cs/**", &[]),
+        (&long, &[]),
+    ];
+    for (pattern, expected) in cases {
+        let text = format!("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><EnableDefaultItems>false</EnableDefaultItems></PropertyGroup><ItemGroup><Compile Include=\"{pattern}\"/></ItemGroup></Project>");
+        let project = format!("{folder}/App.csproj");
+        let mut files: Vec<_> = paths.iter().map(|p| (&**p, "class A { }")).collect();
+        files.push((&project, &text));
+        let results = analyze(&files);
+        assert_eq!(describe(&results[names.len()]), [""; 0], "{pattern}");
+        // Code that no project has around it is analyzed on its own.
+        let found: Vec<_> = (0..names.len())
+            .filter(|i| results[*i].definitions.iter().any(|d| d.package.is_some()))
+            .collect();
+        assert_eq!(found, expected, "{pattern}");
+    }
+
+    // What the project removes is not compiled, the rest is.
+    let project = "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Remove=\"Migrations\\Archive\\**\\*.cs\" /></ItemGroup></Project>";
+    let file = format!("{folder}/App.csproj");
+    let files = [
+        (&*paths[0], "class A { }"),
+        (&paths[5], "class B { }"),
+        (&file, project),
+    ];
+    let left_out = "1 - ? not_compiled: no project compiles this file; it is not analyzed";
+    assert_eq!(gaps(&files), [(&*paths[5], left_out.to_owned())]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn a_broken_project_only_affects_itself() {
+    let sdk = |text: &str| format!("<Project Sdk=\"Microsoft.NET.Sdk\">{text}</Project>");
+    let group = |text: &str| sdk(&format!("<PropertyGroup>{text}</PropertyGroup>"));
+    let work = "analysis_failed: the properties and items of the project are too large";
+    let depth = "analysis_failed: a condition is nested too deeply";
+    let condition = |open: &str, close: &str| {
+        let (open, close) = (open.repeat(100_000), close.repeat(100_000));
+        sdk(&format!(
+            "<PropertyGroup Condition=\"{open}'a'=='a'{close}\"/>"
+        ))
+    };
+    let cases = [
+        (
+            group(&format!(
+                "<A>nex_secret</A>{}",
+                "<A>$(A)$(A)</A>".repeat(60)
+            )),
+            Some(work),
+        ),
+        (
+            group(&format!(
+                "<A>{}</A>{}",
+                "x".repeat(50_000),
+                "<B>$(A)</B>".repeat(50_000)
+            )),
+            Some(work),
+        ),
+        (condition("(", ")"), Some(depth)),
+        (condition("!(", ")"), Some(depth)),
+        (condition("!", ""), None),
+        (
+            sdk(&format!(
+                "{}{}",
+                "<Choose><When>".repeat(50_000),
+                "</When></Choose>".repeat(50_000)
+            )),
+            Some("analysis_failed: the project file is nested too deeply"),
+        ),
+        (
+            sdk(&format!("<!--{}-->", "x".repeat(5_000_000))),
+            Some("analysis_failed: the project file is too large"),
+        ),
+        // Neither makes the comparison with a pattern slow.
+        (group(&format!("<A>{}</A>", "$(x(".repeat(200_000))), None),
+        (
+            sdk(&format!(
+                "<ItemGroup><Compile Include=\"{}x.cs\"/></ItemGroup>",
+                "**/*/".repeat(20_000)
+            )),
+            None,
+        ),
+        // Digits, but not those of a version.
+        (
+            group("<TargetFramework>net\u{ff18}.0</TargetFramework>"),
+            None,
+        ),
+        (group("<AssemblyName>a/b\\%00,x=\"</AssemblyName>"), None),
+    ];
+    let paths: Vec<_> = (0..cases.len())
+        .map(|i| [format!("s/P{i}/P{i}.csproj"), format!("s/P{i}/A.cs")])
+        .collect();
+    let code: Vec<_> = (0..cases.len())
+        .map(|i| format!("class A{i} {{ void M() {{ M(); }} }}"))
+        .collect();
+    let user = project("<PackageReference Include=\"Some.Package\"/><ProjectReference Include=\"../P0/P0.csproj\"/><ProjectReference Include=\"../Lib/Lib.csproj\"/>");
+    let mut files: Vec<_> = paths
+        .iter()
+        .zip(cases.iter().zip(&code))
+        .flat_map(|(p, ((text, _), code))| [(&*p[0], &**text), (&*p[1], &**code)])
+        .collect();
+    // Imported by a project: only the import is broken.
+    let import = sdk("<Import Project=\"../deep.props\"/>");
+    files.extend([
+        ("s/User/User.csproj", &*user),
+        (
+            "s/User/User.cs",
+            "class User { void M() { new Lib().M(); new Lost().M(); } }",
+        ),
+        ("s/Lib/Lib.csproj", &*import),
+        ("s/Lib/Lib.cs", "public class Lib { public void M() { } }"),
+        ("s/deep.props", &*cases[5].0),
+    ]);
+    let results = analyze(&files);
+    for (i, (_, gap)) in cases.iter().enumerate() {
+        let expected: Vec<_> = gap.iter().map(|g| format!("1 - ? {g}")).collect();
+        assert_eq!(describe(&results[2 * i]), expected, "project {i}");
+        let calls = describe(&results[2 * i + 1]);
+        assert!(matches!(&calls[..], [one] if one.contains("CALLS")), "{i}");
+    }
+    let rest: Vec<_> = results[2 * cases.len()..].iter().map(describe).collect();
+    assert_eq!(rest[0].len(), 2, "both references: {:?}", rest[0]);
+    assert_eq!(
+        rest[1],
+        [
+            "1 User/User.M ? unresolved_call: nothing shows what Lost.M, Lost mean",
+            "1 User/User.M CALLS s:Lib/Lib.#ctor",
+            "1 User/User.M CALLS s:Lib/Lib.M",
+        ]
+    );
+    let deep = "1 - ? analysis_failed: the project file is nested too deeply";
+    assert_eq!(rest[4], [deep]);
+}
+
+/// Every configuration that a project knows can use a library.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn references_of_every_configuration_count() {
+    let uses = |library: &str| format!("BUILD_CANDIDATE s:libs/{library}/Shared.dll");
+    let when = |condition: &str, name: &str, value: &str| {
+        format!("<PropertyGroup Condition=\"{condition}\"><{name}>{value}</{name}></PropertyGroup>")
+    };
+    let choose = |condition: &str| {
+        let item = |path: &str| format!("<ItemGroup>{}</ItemGroup>", hint(path));
+        format!(
+            "<Choose><When Condition=\"{condition}\">{}</When><Otherwise>{}</Otherwise></Choose>",
+            item("libs\\Debug\\Shared.dll"),
+            item("libs\\Release\\Shared.dll")
+        )
+    };
+    let item = |path: &str| format!("<ItemGroup>{}</ItemGroup>", hint(path));
+    let debug = "'$(Configuration)' == 'Debug'";
+    let both = vec![uses("Debug"), uses("Release")];
+    let cases = [
+        // A variable that only some configurations define, or define differently.
+        (
+            when(debug, "Dir", "Debug")
+                + &when("'$(Configuration)' != 'Debug'", "Dir", "Release")
+                + &item("libs\\$(Dir)\\Shared.dll"),
+            both.clone(),
+        ),
+        (
+            when(debug, "UseIt", "true")
+                + &item("libs\\Debug\\Shared.dll").replace(
+                    "<Reference",
+                    "<Reference Condition=\"'$(UseIt)' == 'true'\"",
+                ),
+            vec![uses("Debug")],
+        ),
+        (
+            when("'$(Configuration)|$(Platform)' == 'Special|x64'", "Dir", "Debug")
+                + &when("'$(Dir)' == ''", "Dir", "Release")
+                + &item("libs\\$(Dir)\\Shared.dll"),
+            both.clone(),
+        ),
+        (
+            "<PropertyGroup><Configurations>Release;Staging</Configurations></PropertyGroup>"
+                .to_owned()
+                + &item("libs\\$(Configuration)\\Shared.dll"),
+            vec![uses("Debug"), uses("Release"), uses("Staging")],
+        ),
+        (choose(debug), both.clone()),
+        (choose("'$(Platform)' == 'ARM'"), both.clone()),
+        // One target of several, or none of them.
+        (
+            "<PropertyGroup><TargetFrameworks>net8.0;net48</TargetFrameworks></PropertyGroup>"
+                .to_owned()
+                + &choose("'$(TargetFramework)' == 'net48'"),
+            both.clone(),
+        ),
+        (
+            "<PropertyGroup><TargetFrameworks>net8.0;net48</TargetFrameworks></PropertyGroup>"
+                .to_owned()
+                + &choose("'$(TargetFramework)' == 'net6.0'"),
+            vec![uses("Release")],
+        ),
+        // Only one configuration removes it.
+        (
+            item("libs\\Debug\\Shared.dll")
+                + "<ItemGroup><Reference Remove=\"Shared\" Condition=\"'$(Configuration)' == 'Release'\" /></ItemGroup>",
+            vec![uses("Debug")],
+        ),
+        // Nothing tells the position of this switch.
+        (
+            choose("'$(Switch)' == 'on'"),
+            vec![
+                "? conditional_reference: Shared is only used under a condition that nex cannot evaluate".into(),
+                both[0].clone(),
+                both[1].clone(),
+            ],
+        ),
+        (
+            (0..70)
+                .map(|i| when(&format!("'$(Configuration)' == 'C{i}'"), "Dir", "Debug"))
+                .collect(),
+            vec!["? conditional_reference: the project has too many configurations to read its references for all".into()],
+        ),
+    ];
+    for (body, expected) in cases {
+        let text = format!("<Project Sdk=\"Microsoft.NET.Sdk\">{body}</Project>");
+        let results = analyze(&[
+            ("s/P.csproj", &text),
+            ("s/libs/Debug/Shared.dll", ""),
+            ("s/libs/Release/Shared.dll", ""),
+            ("s/libs/Staging/Shared.dll", ""),
+        ]);
+        let mut found: Vec<_> = describe(&results[0])
+            .iter()
+            .map(|l| l.splitn(3, ' ').last().unwrap().to_owned())
+            .collect();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn conditions_use_the_first_target() {
+    // The file around comes first and already needs the target.
+    let props = "<Project><PropertyGroup Condition=\"'$(TargetFramework)' == 'net48'\"><DefineConstants>$(DefineConstants);OLD</DefineConstants></PropertyGroup><PropertyGroup Condition=\"$(TargetFramework) == 'net8.0'\"><DefineConstants>$(DefineConstants);NEW</DefineConstants></PropertyGroup></Project>";
+    let project = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFrameworks>net8.0;net48</TargetFrameworks></PropertyGroup><ItemGroup Condition=\"'$(TargetFramework)' == 'net48'\"><Compile Remove=\"New.cs\" /></ItemGroup><Import Project=\"$(TargetFramework).props\" /></Project>";
+    let code =
+        "class A { void M() {\n#if NEW\nNew.Go();\n#elif OLD || !NEW\nM();\n#endif\n#if OLD\nM();\n#endif\n} }";
+    let results = analyze(&[
+        ("s/A.cs", code),
+        ("s/New.cs", "class New { public static void Go() { } }"),
+        ("s/Shop.csproj", project),
+        ("s/Directory.Build.props", props),
+        ("s/net8.0.props", "<Project/>"),
+    ]);
+    let other = "conditional_code: this code needs other #if symbols; it is not analyzed";
+    assert_eq!(
+        describe(&results[0]),
+        [
+            "3 Shop/A.M CALLS s:Shop/New.Go".to_owned(),
+            format!("5 - ? {other}"),
+            format!("8 - ? {other}"),
+        ]
+    );
+    assert_eq!(describe(&results[1]), [""; 0]);
+    // The other target needs a file that is not here.
+    assert_eq!(
+        describe(&results[2]),
+        ["1 - ? not_found: an imported project file is not in any source"]
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn friends_of_a_project_see_what_is_internal() {
+    let library =
+        "public class T { internal static void Go(int x) { } public static void Go(object x) { } }";
+    let user = project("<ProjectReference Include=\"../Lib/Lib.csproj\"/>");
+    let attribute =
+        "[assembly: System.Runtime.CompilerServices.InternalsVisibleTo(\"User\")]\n".to_owned();
+    let cases = [
+        (String::new(), "", "Object"),
+        (attribute + library, "", "Int32"),
+        (String::new(), "<InternalsVisibleTo Include=\"Other;User\" />", "Int32"),
+        (String::new(), "<InternalsVisibleTo Include=\"Us$(End)\" Key=\"0024\" />", "Int32"),
+        (
+            String::new(),
+            "<AssemblyAttribute Include=\"System.Runtime.CompilerServices.InternalsVisibleTo\"><_Parameter1>User</_Parameter1></AssemblyAttribute>",
+            "Int32",
+        ),
+        (String::new(), "<InternalsVisibleTo Include=\"$(AssemblyName).Tests\" />", "Object"),
+    ];
+    for (code, items, expected) in cases {
+        let code = if code.is_empty() { library } else { &code };
+        let text = format!("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><End>er</End></PropertyGroup><ItemGroup>{items}</ItemGroup></Project>");
+        expect(
+            &[
+                ("s/User/A.cs", "class A { void M() { T.Go(1); } }"),
+                ("s/User/User.csproj", &user),
+                ("s/Lib/T.cs", code),
+                ("s/Lib/Lib.csproj", &text),
+            ],
+            &[&format!("1 User/A.M CALLS s:Lib/T.Go(System.{expected})")],
+        );
+    }
+    let unknown = project("<InternalsVisibleTo Include=\"$(Unknown).Tests\" />");
+    assert_eq!(
+        gaps(&[("s/Lib/Lib.csproj", &unknown)]),
+        [(
+            "s/Lib/Lib.csproj",
+            "3 - ? unresolved_property: the name of a friend assembly uses $(Unknown)".to_owned()
+        )]
+    );
+}

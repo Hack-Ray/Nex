@@ -141,7 +141,7 @@ internal sealed class FileTable
         }
     }
 
-    public IEnumerable<SourceFile> Match(string path) => path.IndexOfAny(['*', '?']) < 0
-        ? Find(path)
-        : All.Where(new Glob(path).IsMatch);
+    public IEnumerable<SourceFile> Match(string path) => Glob.IsPattern(path)
+        ? All.Where(new Glob(path).IsMatch)
+        : Find(path);
 }

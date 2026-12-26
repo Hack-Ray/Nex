@@ -44,13 +44,14 @@ internal sealed class FileResult(SourceFile file)
     public void Embed(int? from, string sql, string? database, string parameters, IReadOnlyList<int> lines) =>
         _fragments.Add(new Fragment(from, sql, database, parameters, lines));
 
-    public void Clear()
+    /// <summary>Forget all but the findings of one kind.</summary>
+    public void Keep(string code)
     {
         _index.Clear();
         _definitions.Clear();
         _seen.Clear();
         _references.Clear();
-        _findings.Clear();
+        _findings.RemoveWhere(f => f.Code != code);
         _fragments.Clear();
     }
 
@@ -61,10 +62,35 @@ internal sealed class FileResult(SourceFile file)
         _fragments);
 }
 
+/// <summary>A file needs more time or memory than any real one.</summary>
+/// <param name="reason">For people. It quotes nothing.</param>
+internal sealed class LimitException(string reason) : Exception(reason);
+
 /// <summary>One result per file, also for files in which nothing was found.</summary>
 internal sealed class Results(IReadOnlyList<SourceFile> files)
 {
     private readonly Dictionary<SourceFile, FileResult> _all = files.ToDictionary(f => f, f => new FileResult(f));
 
     public FileResult this[SourceFile file] => _all[file];
+
+    /// <summary>
+    /// Do one step for one file. A defect that this file triggers must not hide all others.
+    /// </summary>
+    public bool Try(SourceFile file, Action step)
+    {
+        try
+        {
+            step();
+            return true;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            // The message of the exception could quote the file.
+            if (error is not LimitException)
+                Console.Error.WriteLine($"nex-csharp-worker: file {file.Id}: {error.GetType()}\n{error.StackTrace}");
+            this[file].Report(null, "analysis_failed",
+                (error as LimitException)?.Message ?? "the C# analyzer cannot process this file", 1);
+            return false;
+        }
+    }
 }

@@ -1,42 +1,71 @@
-using System.Text;
-using System.Text.RegularExpressions;
-
 namespace Nex.CSharp;
 
-/// <summary>A path of a project with `*`, `?` and `**`.</summary>
+/// <summary>
+/// A path of a project with `*`, `?` and `**`. It is compared part by part, so neither a long
+/// path nor many wildcards make it slow or impossible.
+/// </summary>
 internal sealed class Glob
 {
-    private readonly Regex _regex;
+    /// <summary>Any number of folders.</summary>
+    private const string Folders = "**";
+
+    private readonly string _prefix;
+    private readonly List<string> _parts = [];
+
+    public static bool IsPattern(string path) => path.IndexOfAny(['*', '?']) >= 0;
 
     public Glob(string path)
     {
-        var pattern = new StringBuilder("^");
-        for (var i = 0; i < path.Length; i++)
+        _prefix = path[..(path.LastIndexOf('/', path.IndexOfAny(['*', '?'])) + 1)];
+        foreach (var part in path[_prefix.Length..].Split('/'))
         {
-            if (string.CompareOrdinal(path, i, "**/", 0, 3) == 0)
+            if (part != Folders || _parts is not [.., Folders])
+                // Like in MSBuild, `*.*` does not ask for a dot.
+                _parts.Add(part == "*.*" ? "*" : part);
+        }
+        // The last part names files.
+        if (_parts[^1] == Folders)
+            _parts.Add("*");
+    }
+
+    public bool IsMatch(SourceFile file) => file.FullPath.StartsWith(_prefix, StringComparison.OrdinalIgnoreCase)
+        && IsMatch(_parts, file.FullPath[_prefix.Length..].Split('/'), p => p == Folders, IsPartMatch);
+
+    private static bool IsPartMatch(string pattern, string text) =>
+        IsMatch(pattern.ToCharArray(), text.ToCharArray(), c => c == '*',
+            (p, c) => p == '?' || p == c || char.ToUpperInvariant(p) == char.ToUpperInvariant(c));
+
+    /// <summary>
+    /// Only the last `many` ever needs another try: the ones before it already took as little
+    /// as possible. So the time never explodes.
+    /// </summary>
+    private static bool IsMatch<T>(IReadOnlyList<T> pattern, IReadOnlyList<T> text, Func<T, bool> isMany, Func<T, T, bool> fits)
+    {
+        var (next, position) = (0, 0);
+        var (many, taken) = (-1, 0);
+        while (position < text.Count)
+        {
+            if (next < pattern.Count && isMany(pattern[next]))
             {
-                pattern.Append("(?:[^/]+/)*");
-                i += 2;
+                (many, taken) = (next++, position);
             }
-            else if (string.CompareOrdinal(path, i, "**", 0, 2) == 0)
+            else if (next < pattern.Count && fits(pattern[next], text[position]))
             {
-                pattern.Append(".*");
-                i++;
+                next++;
+                position++;
+            }
+            else if (many >= 0)
+            {
+                next = many + 1;
+                position = ++taken;
             }
             else
             {
-                pattern.Append(path[i] switch
-                {
-                    '*' => "[^/]*",
-                    '?' => "[^/]",
-                    var c => Regex.Escape(c.ToString()),
-                });
+                return false;
             }
         }
-        // No backtracking: the text of a project decides about the pattern.
-        _regex = new Regex(pattern.Append('$').ToString(),
-            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+        while (next < pattern.Count && isMany(pattern[next]))
+            next++;
+        return next == pattern.Count;
     }
-
-    public bool IsMatch(SourceFile file) => _regex.IsMatch(file.FullPath);
 }
