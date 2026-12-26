@@ -16,15 +16,17 @@ use std::{env, fs, process, thread};
 
 const MODE: &str = "NEX_TEST_WORKER_MODE";
 const STARTED: &str = "NEX_TEST_WORKER_STARTED";
+const RELEASE: &str = "NEX_TEST_WORKER_RELEASE";
 
 fn main() {
     if let Ok(mode) = env::var(MODE) {
         return behave(&mode);
     }
-    let tests: [(&str, fn()); 6] = [
+    let tests: [(&str, fn()); 7] = [
         ("healthy_worker_passes_the_contract", healthy),
         ("large_batches_do_not_block_the_pipes", large_batches),
         ("failures_keep_the_last_snapshot", failures),
+        ("worker_of_another_release_is_rejected", other_release),
         ("projects_come_with_their_places", projects),
         ("silent_worker_is_stopped", silent_worker_is_stopped),
         ("program_that_cannot_start_fails_the_scan", cannot_start),
@@ -88,7 +90,7 @@ fn behave(mode: &str) {
         "banner" => say("Welcome to a program that is not a worker"),
         "exit_at_once" => process::exit(3),
         _ => say(&json!({
-            "type": "hello", "protocol": protocol,
+            "type": "hello", "protocol": protocol, "version": env::var(RELEASE).ok(),
             "analyzers": [{"language": offered, "database_kind": "sqlserver"}]
         })
         .to_string()),
@@ -256,6 +258,27 @@ fn failures() {
     // The next healthy scan works as usual.
     fs::write(sandbox.0.join("b.sql"), "reads Orders\n").unwrap();
     let next = sandbox.scan(worker("healthy", LONG)).unwrap();
+    assert_eq!((next.snapshot, next.edges), (report.snapshot + 1, 2));
+}
+
+/// The protocol can stay the same while the meaning of the results changes.
+fn other_release() {
+    let sandbox = Sandbox::new("release");
+    let mine = || worker("healthy", LONG).release("1.2.3");
+    let report = sandbox.scan(mine().env(RELEASE, "1.2.3")).unwrap();
+    let before = latest_graph(&sandbox.0).unwrap();
+    fs::write(sandbox.0.join("b.sql"), "reads Orders\n").unwrap();
+    for (worker, reason) in [
+        (mine().env(RELEASE, "1.2.4"), "is version 1.2.4"),
+        (mine(), "does not tell its version"),
+    ] {
+        let error = sandbox.scan(worker).unwrap_err();
+        assert_eq!(error.code, "worker_failed");
+        assert!(error.message.contains(reason), "{error}");
+        assert!(error.message.contains("nex 1.2.3"), "{error}");
+        assert_eq!(latest_graph(&sandbox.0).unwrap(), before);
+    }
+    let next = sandbox.scan(mine().env(RELEASE, "1.2.3")).unwrap();
     assert_eq!((next.snapshot, next.edges), (report.snapshot + 1, 2));
 }
 

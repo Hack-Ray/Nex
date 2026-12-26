@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 
@@ -7,6 +8,10 @@ namespace Nex.Worker;
 internal static class Host
 {
     private const int Protocol = 1;
+
+    /// <summary>The version of nex that this worker belongs to, from Cargo.toml.</summary>
+    private static readonly string Version = typeof(Host).Assembly
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
 
     /// <summary>Parsers are recursive, so long expressions need far more than 1 MiB.</summary>
     public const int StackBytes = 256 * 1024 * 1024;
@@ -77,7 +82,7 @@ internal static class Host
 
         var hello = Next();
         // Answer even another version, so that nex can tell the user what to install.
-        Send(new Hello("hello", Protocol, [analyzer]));
+        Send(new Hello("hello", Protocol, Version, [analyzer]));
         if (hello.Type != "hello" || hello.Protocol != Protocol)
             throw new InvalidDataException($"this worker needs protocol {Protocol}");
         var sent = 0;

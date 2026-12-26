@@ -1,3 +1,7 @@
 [workspace]
 members = ["crates/nex-analyzers", "crates/nex-cli", "crates/nex-core", "crates/nex-store"]
 resolver = "2"
+
+# The version of nex and its workers. A release changes only this line.
+[workspace.package]
+version = "0.1.0"

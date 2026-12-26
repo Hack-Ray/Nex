@@ -1,5 +1,4 @@
 using System.Collections.Immutable;
-using System.Runtime.InteropServices;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 
@@ -73,11 +72,13 @@ internal static class Platform
 
     private static List<MetadataReference> LoadFramework()
     {
-        var folder = Paths.Normalize(RuntimeEnvironment.GetRuntimeDirectory());
-        // The list has this worker's own libraries too, but no native ones.
         var all = (string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") ?? "";
+        // The list has this worker's own libraries too. With its own copy of .NET they are in
+        // the same folder, so only their names tell them apart.
+        string[] own = [.. new[] { typeof(Platform), typeof(Compilation), typeof(CSharpCompilation) }
+            .Select(type => type.Assembly.GetName().Name!)];
         var found = all.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-            .Where(path => Paths.Parent(Paths.Normalize(path)).Equals(folder, StringComparison.OrdinalIgnoreCase))
+            .Where(path => !own.Contains(Paths.WithoutExtension(path)))
             .Order(StringComparer.Ordinal)
             .Select(path => (MetadataReference)MetadataReference.CreateFromFile(path))
             .ToList();

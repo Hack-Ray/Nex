@@ -1,0 +1,10 @@
+<Project>
+  <PropertyGroup>
+    <!-- nex only accepts workers of its own version, so there is one place for it. -->
+    <NexManifest>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../Cargo.toml'))</NexManifest>
+    <Version>$([System.Text.RegularExpressions.Regex]::Match($(NexManifest), '(?m)^version = "([^"]+)"').Groups[1].Value)</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <!-- DOTNET_STARTUP_HOOKS would load a library from elsewhere into the worker. -->
+    <StartupHookSupport>false</StartupHookSupport>
+  </PropertyGroup>
+</Project>
