@@ -1265,6 +1265,63 @@ fn sql_that_packages_run_is_a_gap() {
 
 #[test]
 #[ignore = "needs the .NET worker"]
+fn missing_database_packages_are_gaps_even_with_local_namesakes() {
+    // Given missing packages and local methods with exactly the same names.
+    let own = "class Repo {
+public object GetStoredProcCommand(string s) => null;
+public void Execute(string s) { }
+public void ExecuteCommand(string s) { }
+public void ExecuteQuery(string s) { }
+public void CreateSQLQuery(string s) { }
+}";
+    // When the calls target a package, our own code, or an unrelated API.
+    let code = r#"using Dapper;
+using Microsoft.Practices.EnterpriseLibrary.Data;
+using System.Data.Linq;
+using NHibernate;
+class A {
+Database db; FbConnection c; DataContext ctx; ISession session; Other.Tool tool;
+void M(Repo r) {
+var cmd = db.GetStoredProcCommand("dbo.p");
+db.ExecuteNonQuery(cmd);
+c.Execute("EXEC dbo.p");
+ctx.ExecuteCommand("EXEC dbo.p");
+ctx.ExecuteQuery<int>("EXEC dbo.p");
+session.CreateSQLQuery("EXEC dbo.p");
+r.GetStoredProcCommand("a");
+r.Execute("b");
+r.ExecuteCommand("c");
+r.ExecuteQuery("d");
+r.CreateSQLQuery("e");
+tool.GetStoredProcCommand("a"); tool.Execute("b");
+tool.ExecuteCommand("c"); tool.ExecuteQuery<int>("d"); tool.CreateSQLQuery("e");
+} }"#;
+
+    // Then only the database APIs produce gaps. Never guess an EXECUTES target.
+    let names = [
+        "GetStoredProcCommand",
+        "Execute",
+        "ExecuteCommand",
+        "ExecuteQuery",
+        "CreateSQLQuery",
+    ];
+    let mut expected = Vec::new();
+    for (line, name) in [8, 10, 11, 12, 13].into_iter().zip(names) {
+        expected.push(format!(
+            "{line} Shop/A.M(Repo) ? unsupported_database_call: {name} runs SQL in code that is not analyzed"
+        ));
+    }
+    for (line, name) in (14..).zip(names) {
+        expected.push(format!(
+            "{line} Shop/A.M(Repo) CALLS s:Shop/Repo.{name}(System.String)"
+        ));
+    }
+    let results = analyze(&[("s/A.cs", code), ("s/Repo.cs", own), SHOP]);
+    assert_eq!(describe(&results[0]), expected);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
 fn own_methods_with_names_of_packages_are_calls() {
     let own = "using System.Data;
 static class SqlHelper { public static void ExecuteNonQuery(string c, CommandType t, string s) { } public static void ExecuteNonQuery(string c, string s) { } }
