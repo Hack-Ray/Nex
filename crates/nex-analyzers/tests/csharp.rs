@@ -1218,6 +1218,9 @@ fn sql_that_packages_run_is_a_gap() {
         ("c.Execute(new CommandDefinition(\"dbo.a\", commandType: CommandType.StoredProcedure));", "CommandDefinition"),
         ("CommandDefinition d = new(\"dbo.a\"); c.Query<Order>(d);", "CommandDefinition"),
         ("c.Execute(new CommandDefinition(parameters: null, commandText: p));", "CommandDefinition"),
+        // Factory methods instead of explicit receiver types or namespace imports.
+        ("var x = DatabaseFactory.CreateDatabase(); var cmd = x.GetStoredProcCommand(p); x.ExecuteNonQuery(cmd);", "GetStoredProcCommand"),
+        ("var x = factory.OpenSession(); x?.CreateSQLQuery(p);", "CreateSQLQuery"),
         // Helpers of a package, without any type of a database.
         ("SqlHelper.ExecuteNonQuery(\"connection\", \"dbo.a\", 1);", "ExecuteNonQuery"),
         ("SqlHelper.ExecuteDataset(Settings.Text, Names.Save, 1);", "ExecuteDataset"),
@@ -1267,7 +1270,13 @@ fn sql_that_packages_run_is_a_gap() {
 #[ignore = "needs the .NET worker"]
 fn missing_database_packages_are_gaps_even_with_local_namesakes() {
     // Given missing packages and local methods with exactly the same names.
-    let own = "class Repo {
+    let packages = project(
+        r#"<PackageReference Include="Dapper"/>
+<PackageReference Include="NHibernate"/>
+<PackageReference Include="EnterpriseLibrary.Data"/>"#,
+    );
+    let own = "class Generated : System.Data.Linq.DataContext { }
+class Repo {
 public object GetStoredProcCommand(string s) => null;
 public void Execute(string s) { }
 public void ExecuteCommand(string s) { }
@@ -1280,7 +1289,7 @@ using Microsoft.Practices.EnterpriseLibrary.Data;
 using System.Data.Linq;
 using NHibernate;
 class A {
-Database db; FbConnection c; DataContext ctx; ISession session; Other.Tool tool;
+Database db; FbConnection c; DataContext ctx; ISession session; Other.Tool tool; Generated derived;
 void M(Repo r) {
 var cmd = db.GetStoredProcCommand("dbo.p");
 db.ExecuteNonQuery(cmd);
@@ -1295,6 +1304,7 @@ r.ExecuteQuery("d");
 r.CreateSQLQuery("e");
 tool.GetStoredProcCommand("a"); tool.Execute("b");
 tool.ExecuteCommand("c"); tool.ExecuteQuery<int>("d"); tool.CreateSQLQuery("e");
+derived.ExecuteQuery<int>("EXEC dbo.p");
 } }"#;
 
     // Then only the database APIs produce gaps. Never guess an EXECUTES target.
@@ -1316,7 +1326,15 @@ tool.ExecuteCommand("c"); tool.ExecuteQuery<int>("d"); tool.CreateSQLQuery("e");
             "{line} Shop/A.M(Repo) CALLS s:Shop/Repo.{name}(System.String)"
         ));
     }
-    let results = analyze(&[("s/A.cs", code), ("s/Repo.cs", own), SHOP]);
+    expected.push(
+        "21 Shop/A.M(Repo) ? unsupported_database_call: ExecuteQuery runs SQL in code that is not analyzed"
+            .into(),
+    );
+    let results = analyze(&[
+        ("s/A.cs", code),
+        ("s/Repo.cs", own),
+        ("s/Shop.csproj", &packages),
+    ]);
     assert_eq!(describe(&results[0]), expected);
 }
 
