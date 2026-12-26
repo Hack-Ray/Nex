@@ -46,7 +46,8 @@
 
         New-Item -ItemType Directory -Path $installDir, $versions -Force | Out-Null
         # The system drops the lock when this process ends, however it ends.
-        try { $lock = New-Object IO.FileStream((Join-Path $root 'install.lock'), 'OpenOrCreate', 'ReadWrite', 'None', 1, [IO.FileOptions]::DeleteOnClose) }
+        # PowerShell 5.1 needs the types: .NET Framework has another constructor with six arguments.
+        try { $lock = New-Object IO.FileStream((Join-Path $root 'install.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose) }
         catch { throw "Another install or uninstall of nex is running. Nothing was installed. $_" }
 
         $id = [Guid]::NewGuid().ToString('N')

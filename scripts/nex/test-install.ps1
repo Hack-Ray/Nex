@@ -180,7 +180,7 @@ foreach ($name in "versions\$version\coreclr.dll", 'bin\nex.exe') {
     }
     finally { $open.Dispose() }
 }
-$open = New-Object IO.FileStream((Join-Path $root 'install.lock'), 'OpenOrCreate', 'ReadWrite', 'None', 1, [IO.FileOptions]::DeleteOnClose)
+$open = New-Object IO.FileStream((Join-Path $root 'install.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
 try {
     foreach ($name in 'install.ps1', 'uninstall.ps1') {
         $message = ''

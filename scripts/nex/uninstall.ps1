@@ -8,7 +8,7 @@
     $lock = $null
     try {
         if (Test-Path -LiteralPath $root) {
-            try { $lock = New-Object IO.FileStream((Join-Path $root 'install.lock'), 'OpenOrCreate', 'ReadWrite', 'None', 1, [IO.FileOptions]::DeleteOnClose) }
+            try { $lock = New-Object IO.FileStream((Join-Path $root 'install.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose) }
             catch { throw "Another install or uninstall of nex is running. Nothing was removed. $_" }
         }
         foreach ($name in 'bin\nex.exe', 'bin\nex.exe.new', 'versions') {
