@@ -119,7 +119,7 @@ fn given_control_characters_in_names_then_only_json_keeps_them() {
     let sandbox = Sandbox::new();
     let name = "Client/a\nb\u{1b}[2K.sql";
     fs::write(sandbox.0.join(name), b"\xFF").unwrap();
-    let link = sandbox.0.join("Client/x\nlocal  y.sql:1  fake: gap");
+    let link = sandbox.0.join("Client/x\nlocal  y\u{1b}[2K.sql");
     std::os::unix::fs::symlink("nowhere", link).unwrap();
     let json = sandbox.ok(&["scan", "--json"], None);
     let report: Value = serde_json::from_str(&json).unwrap();
@@ -130,7 +130,8 @@ fn given_control_characters_in_names_then_only_json_keeps_them() {
         !text.contains(|c: char| c.is_control() && c != '\n'),
         "{text:?}"
     );
-    assert!(!text.lines().any(|l| l.starts_with("local  y")), "{text}");
+    let gap = r"  local  x\nlocal  y\u{1b}[2K.sql:1  link_not_followed: ";
+    assert!(text.lines().any(|line| line.starts_with(gap)), "{text}");
 }
 
 #[test]
