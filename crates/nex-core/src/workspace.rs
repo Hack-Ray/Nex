@@ -113,6 +113,20 @@ impl Workspace {
         Ok(roots)
     }
 
+    /// Like [`Self::roots`], for sources that may be offline.
+    pub(crate) fn reach(&self, config: &Config) -> Vec<(String, io::Result<PathBuf>)> {
+        let mut roots = vec![(LOCAL.to_owned(), Ok(self.root.clone()))];
+        for source in &config.sources {
+            let path = canonical(&self.absolute(&source.path)).and_then(|path| {
+                let real = path.is_dir();
+                real.then_some(path)
+                    .ok_or_else(|| io::ErrorKind::NotADirectory.into())
+            });
+            roots.push((source.id.clone(), path));
+        }
+        roots
+    }
+
     pub fn sources(&self) -> Result<SourceList> {
         let config = self.config()?;
         let ids = std::iter::once(LOCAL).chain(config.sources.iter().map(|s| s.id.as_str()));

@@ -1,5 +1,6 @@
 //! Find and read the files of a source without leaving it.
 
+use crate::fingerprint;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -78,17 +79,29 @@ pub(crate) fn walk(root: &Path, roots: &[PathBuf]) -> io::Result<Vec<Entry>> {
     Ok(found)
 }
 
-/// Read text as UTF-8, or as UTF-16 when a byte order mark says so.
-pub(crate) fn read(path: &Path) -> Result<String, (&'static str, String)> {
-    let unreadable = |error: io::Error| ("unreadable", error.kind().to_string());
-    if fs::metadata(path).map_err(unreadable)?.len() > MAX_BYTES {
+/// Read text as UTF-8, or as UTF-16 when a byte order mark says so. The first value is the
+/// hash of all bytes, also of a file that is not such text.
+pub(crate) fn read(path: &Path) -> (Option<String>, Result<String, (&'static str, String)>) {
+    let unreadable = |error: io::Error| (None, Err(("unreadable", error.kind().to_string())));
+    let size = match fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        Err(error) => return unreadable(error),
+    };
+    if size > MAX_BYTES {
         let limit = MAX_BYTES / 1024 / 1024;
-        return Err(("too_large", format!("the file is larger than {limit} MiB")));
+        let detail = format!("the file is larger than {limit} MiB");
+        return (fingerprint::of_file(path).ok(), Err(("too_large", detail)));
     }
-    decode(fs::read(path).map_err(unreadable)?).ok_or_else(|| {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => return unreadable(error),
+    };
+    let hash = fingerprint::of_bytes(&bytes);
+    let text = decode(bytes).ok_or_else(|| {
         let detail = "the file is not UTF-8, nor UTF-16 with a byte order mark";
         ("unsupported_encoding", detail.into())
-    })
+    });
+    (Some(hash), text)
 }
 
 fn decode(bytes: Vec<u8>) -> Option<String> {

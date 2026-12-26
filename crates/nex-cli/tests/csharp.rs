@@ -427,6 +427,7 @@ class Orders
         new SqlCommand(@"SELECT 'nex_secret'
             FROM FROM", c);
     }
+    void Unterminated() { new SqlCommand("SELECT 'nex_secret", c); }
     // new SqlCommand("dbo.SaveOrder", c)
     string text = "new SqlCommand(\"dbo.SaveOrder\", c)";
     void Save(int id) { Save("dbo.SaveOrder"); }
@@ -442,6 +443,10 @@ namespace Other { class SqlCommand { public SqlCommand(string s) { } } class A {
     );
     let gap = |line: u32, rest: &str| format!("local Data/Orders.cs:{line} {rest}");
     let dynamic = gap(8, "dynamic_sql: the text of SqlCommand is not constant");
+    let unterminated = gap(
+        15,
+        "parse_error: syntax error 46030; this SQL input is not analyzed",
+    );
     let broken = gap(
         13,
         "parse_error: syntax error 46010; this part is not analyzed",
@@ -454,6 +459,7 @@ namespace Other { class SqlCommand { public SqlCommand(string s) { } } class A {
             dynamic.clone(),
             gap(9, "not_found: dbo.Order"),
             broken.clone(),
+            unterminated.clone(),
         ]
     );
     assert_eq!(trace(&sandbox), TRACE);
@@ -461,7 +467,12 @@ namespace Other { class SqlCommand { public SqlCommand(string s) { } } class A {
     sandbox.ok(&["bind", "local", "db"]);
     assert_eq!(
         sandbox.scan(),
-        [dynamic, gap(9, "not_found: dbo.Order"), broken]
+        [
+            dynamic,
+            gap(9, "not_found: dbo.Order"),
+            broken,
+            unterminated
+        ]
     );
     assert_eq!(
         trace(&sandbox),

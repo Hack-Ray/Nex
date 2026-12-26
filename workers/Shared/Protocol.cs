@@ -34,12 +34,19 @@ internal sealed record Result(
     IReadOnlyList<Definition> Definitions,
     IReadOnlyList<Reference> References,
     IReadOnlyList<Finding> Findings,
-    IReadOnlyList<Fragment> Fragments);
+    IReadOnlyList<Fragment> Fragments)
+{
+    /// <summary>Hash of the code outside of all definitions, made by <see cref="Tokens"/>.</summary>
+    public string? Surroundings { get; init; }
+}
 
 internal sealed record Definition(
     int? From, string Kind, string? Database, string? Schema, string Name, int Line, bool Partial)
 {
     public string? Package { get; init; }
+
+    /// <summary>Hash of the definition with its body. Null stands for the whole file.</summary>
+    public string? Content { get; init; }
 }
 
 internal sealed record Reference(

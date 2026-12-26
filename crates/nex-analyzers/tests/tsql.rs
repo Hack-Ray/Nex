@@ -352,6 +352,109 @@ fn batches_and_errors_keep_the_rest_and_the_lines() {
 
 #[test]
 #[ignore = "needs the .NET worker"]
+fn given_a_failed_use_then_only_explicit_databases_are_known_until_the_next_use() {
+    let script = "USE Shop
+GO
+CREATE TABLE dbo.Orders(i int)
+GO
+CREATE TABLE dbo.Partial(i int); uSe /* comment */ $(Arch)
+GO
+CREATE TABLE dbo.Log(i int)
+GO
+SELECT * FROM dbo.Orders
+GO
+CREATE TABLE Archive.dbo.Audit(i int)
+GO
+SELECT * FROM Shop.dbo.Orders
+GO
+USE Archive
+GO
+CREATE TABLE dbo.Events(i int)";
+    expect(&[(
+        script,
+        &[
+            "3 define table Shop/dbo.Orders",
+            "5 - ? parse_error: syntax error 46010; this part is not analyzed",
+            "7 - ? unknown_database: the current database is unknown after a skipped batch with USE",
+            "9 - ? unknown_database: the current database is unknown after a skipped batch with USE",
+            "11 define table Archive/dbo.Audit",
+            "13 - READS Shop/dbo.Orders",
+            "17 define table Archive/dbo.Events",
+        ],
+    )]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn given_a_sqlcmd_suffix_then_the_partial_database_name_is_not_used() {
+    let script = "USE Shop\nGO\nUSE Shop_$(Env)\nGO\nCREATE TABLE dbo.Orders(i int)";
+    let result = &analyze(&[script])[0];
+    assert!(result.definitions.is_empty());
+    assert!(result
+        .findings
+        .iter()
+        .any(|finding| finding.code == "parse_error" && finding.line == 3));
+    assert!(result
+        .findings
+        .iter()
+        .any(|finding| finding.code == "unknown_database" && finding.line == 5));
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn missing_go_retains_the_parser_error_location() {
+    let script = "USE Shop\nGO\nCREATE TABLE dbo.K(i int)\nGO\nSET NOCOUNT ON\nCREATE PROC dbo.P AS SELECT * FROM dbo.K";
+    let result = &analyze(&[script])[0];
+    assert!(result.findings.iter().any(|finding| {
+        finding.code == "parse_error"
+            && finding.line == 6
+            && finding.detail == "syntax error 46010; this SQL input is not analyzed"
+    }));
+    assert!(result.definitions.is_empty());
+    assert!(result.references.is_empty());
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn unrelated_parse_error_preserves_statements_in_the_same_batch() {
+    let script = "USE Shop
+CREATE TABLE dbo.A(i int);
+CREATE TABLE dbo.B(i int);
+INSERT dbo.A SELECT * FROM dbo.B;
+GRANT SELECT ON dbo.A TO $(AppUser);
+INSERT dbo.B SELECT * FROM dbo.A;";
+    let result = &analyze(&[script])[0];
+    assert_eq!(result.definitions.len(), 2);
+    assert_eq!(result.references.len(), 4);
+    assert!(result
+        .definitions
+        .iter()
+        .all(|definition| definition.database.as_deref() == Some("Shop")));
+    assert_eq!(result.findings.len(), 1);
+    assert_eq!(result.findings[0].code, "parse_error");
+    assert_eq!(result.findings[0].line, 5);
+    let detail = &result.findings[0].detail;
+    assert!(detail
+        .strip_prefix("syntax error ")
+        .and_then(|detail| detail.strip_suffix("; only parsed statements are analyzed"))
+        .is_some_and(|number| number.parse::<u32>().is_ok()));
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn given_use_only_in_comments_or_literals_then_an_error_keeps_the_database() {
+    let script = "USE Shop\nGO\nSELECT 'USE', [USE] FROM /* USE */\nGO\nSELECT * FROM dbo.Orders";
+    expect(&[(
+        script,
+        &[
+            "4 - ? parse_error: syntax error 46010; this part is not analyzed",
+            "5 - READS Shop/dbo.Orders",
+        ],
+    )]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
 fn parameters_of_other_drivers_are_reported() {
     let unit = |parameters: &str| Unit {
         file: "Shop.cs".into(),
@@ -399,21 +502,25 @@ fn syntax_errors_never_quote_the_script() {
         "SELECT 1\nEXEC dbo.Login N'password={}",
         "x".repeat(100_000)
     );
-    let texts = [
-        script.as_str(),
-        "SELECT 1 FROM secret_word secret_word secret_word",
-        "SELECT ' secret_word",
-        "SELECT [secret_word",
-        "/* secret_word",
+    let file = "; this SQL input is not analyzed";
+    let cases = [
+        (script.as_str(), file),
+        ("CREATE TABLE dbo.T(i int)\nGO\nSELECT 'secret_word", file),
+        ("SELECT * FROM dbo.T\nGO\nSELECT [secret_word", file),
+        ("SELECT * FROM dbo.T\nGO\nSELECT \"secret_word", file),
+        ("SELECT * FROM dbo.T\nGO\n/* secret_word", file),
     ];
-    for (text, result) in texts.iter().zip(analyze(&texts)) {
+    let texts: Vec<_> = cases.iter().map(|(text, _)| *text).collect();
+    for ((text, scope), result) in cases.into_iter().zip(analyze(&texts)) {
+        assert!(result.definitions.is_empty());
+        assert!(result.references.is_empty());
         assert!(!result.findings.is_empty(), "{:.60}", text);
         for finding in &result.findings {
             assert_eq!(finding.code, "parse_error");
             let detail = &finding.detail;
             let number = detail
                 .strip_prefix("syntax error ")
-                .and_then(|d| d.strip_suffix("; this part is not analyzed"));
+                .and_then(|d| d.strip_suffix(scope));
             assert!(
                 number.is_some_and(|n| n.parse::<u32>().is_ok()),
                 "{detail:.200}"
@@ -503,4 +610,95 @@ fn functions_named_like_xml_methods_are_not_dropped() {
             ],
         ),
     ]);
+}
+
+/// Names of the definitions whose hash differs, and `*` for the rest of the file.
+fn changed(before: &str, after: &str) -> Vec<String> {
+    let results = analyze(&[before, after]);
+    let [before, after] = results.as_slice() else {
+        panic!("two results")
+    };
+    let mut names = Vec::new();
+    assert_eq!(before.definitions.len(), after.definitions.len());
+    for (a, b) in before.definitions.iter().zip(&after.definitions) {
+        assert!(a.content.is_some() && a.name == b.name);
+        if a.content != b.content {
+            names.push(a.name.clone());
+        }
+    }
+    assert!(before.surroundings.is_some());
+    if before.surroundings != after.surroundings {
+        names.push("*".into());
+    }
+    names
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn hashes_tell_which_object_of_a_script_changed() {
+    let script = "SET ANSI_NULLS ON
+GO
+CREATE TABLE dbo.T (Id int, Name nvarchar(10))
+GO
+CREATE PROCEDURE dbo.P @a int AS
+BEGIN
+  -- why
+  SELECT Id FROM dbo.T WHERE Name = N'x  y'
+END
+GO
+ALTER TABLE dbo.T ADD Total money
+";
+    let none: [&str; 0] = [];
+    let to = |from: &str, to: &str| {
+        assert!(script.contains(from), "{from}");
+        changed(script, &script.replace(from, to))
+    };
+    assert_eq!(to("-- why", "/* because */"), none);
+    assert_eq!(to("  SELECT Id FROM", "SELECT\r\n\tId\r\nFROM"), none);
+    assert_eq!(to("\n", "\r\n"), none);
+    assert_eq!(to("GO\nALTER", "GO\n\nGO 2\n;ALTER"), none);
+    assert_eq!(to("SELECT Id", "SELECT Name"), ["P"]);
+    assert_eq!(to("@a int", "@a bigint"), ["P"]);
+    // White space in a text is part of it.
+    assert_eq!(to("x  y", "x y"), ["P"]);
+    assert_eq!(to("nvarchar(10)", "nvarchar(20)"), ["T"]);
+    assert_eq!(to("Total money", "Total int"), ["T"]);
+    assert_eq!(to("ANSI_NULLS ON", "ANSI_NULLS OFF"), ["*"]);
+    // What the parser cannot read is still text that changed.
+    let broken = format!("{script}GO\nCREATE PROCEDURE oops oops 1");
+    assert_eq!(changed(&broken, &broken.replace(" 1", " 2")), ["*"]);
+}
+
+/// A script with an error has to tell that something changed, wherever that was.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn hashes_cover_what_an_error_leaves_out() {
+    // Batches without their database, and statements that the parser gave up on.
+    let script = "CREATE TABLE dbo.T (Id int)
+GO
+USE $(Arch)
+GO
+CREATE TABLE dbo.Lost (Id int)
+GO
+CREATE TABLE Shop.dbo.Kept (Id int);
+GRANT SELECT ON dbo.T TO $(Reader);
+";
+    let to = |from: &str, to: &str| {
+        assert!(script.contains(from), "{from}");
+        changed(script, &script.replace(from, to))
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(to("GRANT", "-- why\r\nGRANT"), none);
+    assert_eq!(to("dbo.T (Id int)", "dbo.T (Id bigint)"), ["T"]);
+    assert_eq!(to("Kept (Id int)", "Kept (Id bigint)"), ["Kept"]);
+    assert_eq!(to("Lost (Id int)", "Lost (Id bigint)"), ["*"]);
+    assert_eq!(to("$(Arch)", "$(Other)"), ["*"]);
+    assert_eq!(to("$(Reader)", "$(Writer)"), ["*"]);
+
+    // Nothing was read, so only the hash of the whole file can tell.
+    for lost in ["CREATE TABLE dbo.T (Id int)\nGO\nSELECT 'open", "/* open"] {
+        let result = &analyze(&[lost])[0];
+        assert_eq!(result.findings[0].code, "parse_error");
+        assert!(result.definitions.is_empty() && result.surroundings.is_none());
+    }
 }

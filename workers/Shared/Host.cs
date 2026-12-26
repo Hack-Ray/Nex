@@ -7,7 +7,7 @@ namespace Nex.Worker;
 /// <summary>Speaks the protocol with nex on stdin and stdout.</summary>
 internal static class Host
 {
-    private const int Protocol = 1;
+    private const int Protocol = 2;
 
     /// <summary>The version of nex that this worker belongs to, from Cargo.toml.</summary>
     private static readonly string Version = typeof(Host).Assembly

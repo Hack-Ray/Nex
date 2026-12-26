@@ -193,6 +193,8 @@ internal sealed partial class Solution
     {
         var file = _results[project.File];
         var self = file.Define("project", null, project.File.Name, 1);
+        if (project.Content is { } content)
+            file.Contains(self, content);
         foreach (var link in project.Links)
         {
             // Relations are reported for the project, at the line that declares them.

@@ -6,7 +6,7 @@ Nex 是從 XScanner 2.0 延伸的本機依賴分析工具。第一個目標是�
 
 ## Nex 開發計畫
 
-Rust 版尚未發布，現有使用者請繼續使用 `xscanner` 和 `.xscanner/`。從原始碼建置後，目前可以設定來源、掃描 SQL Server 腳本與 C# 專案，並查詢依賴。增量更新和 MCP 仍是預定介面。
+Rust 版尚未發布，現有使用者請繼續使用 `xscanner` 和 `.xscanner/`。從原始碼建置後，目前可以設定來源、掃描 SQL Server 腳本與 C# 專案、查詢依賴，並找出修改會影響的程式。`--jobs` 和 MCP 仍是預定介面。
 
 ### 設定來源（已可使用）
 
@@ -98,7 +98,7 @@ Unconfirmed:
 - **資料庫名稱** `Demo.dbo.Orders` 只對應以 `USE Demo` 或 `CREATE TABLE Demo.dbo.Orders` 等寫法確認建立在 `Demo` 的物件，否則列為缺口。同一來源的物件最好全部都寫同一個 `USE`，或全部不寫，兩者都視為同一個資料庫。寫法混合或有多個資料庫時，同名物件會分開記錄。沒寫資料庫的引用只對應同樣沒寫資料庫的物件，其他資料庫也有同名物件時列為缺口。
 - **略過** 不讀取 `.git`、`.nex`、`.xscanner`、`bin`、`obj` 與 `node_modules`，也不跟隨連結。來源包含另一個來源時，每個檔案只分析一次。
 - **檔案** 支援 UTF-8，以及有 BOM 的 UTF-16。其他編碼與超過 32 MiB 的檔案會列為缺口。
-- **失敗** 來源遺失、設定損壞或 worker 中斷時不發布，上一份快照仍可查詢。沒有設定也找不到 worker 時仍會發布，該語言的檔案全部列為缺口。`NEX_SQL_WORKER` 或 `NEX_CSHARP_WORKER` 指向不存在的檔案時直接失敗。
+- **失敗** 來源遺失、設定損壞或 worker 中斷時不發布，上一份快照仍可查詢。`.nex/index.db` 損壞時會另建新的索引，舊檔改名為 `index.db.damaged`，原有快照無法再用。無法判斷是否損壞時會停止並提示處理方式。索引被鎖定、磁碟已滿或權限不足不算損壞，排除後再掃描即可。沒有設定也找不到 worker 時仍會發布，該語言的檔案全部列為缺口。`NEX_SQL_WORKER` 或 `NEX_CSHARP_WORKER` 指向不存在的檔案時直接失敗。
 - **名稱寫法** 資料庫物件的查詢接受 `Orders`、`dbo.Orders`、`[dbo].[Orders]` 與 `db::dbo.Orders`。名稱含有 `.` 時要加方括號，例如 `dbo.[Order.Lines]`。名稱中的換行等控制字元在終端顯示為 `\n`、`\u{1b}`，JSON 保留原值。
 
 #### C# 專案
@@ -138,6 +138,73 @@ nex refs server::libs/Shared.dll --depth 9
 
 `nex deps`、`nex refs`、`nex path`、`nex explain` 只讀取最近一次發布的快照。
 
+### 重新掃描與索引狀態（已可使用）
+
+修改檔案後再執行一次 `nex scan`。檔案、設定與分析器都沒有變動時沿用上次的分析，不啟動 worker，也不建立 Compilation。
+
+- **SQL Server** 只重新分析內容不同的腳本。
+- **C#** 檔案會互相影響，因此任何 C# 檔案、專案檔或 DLL 變動時，所有來源的 C# 都重新分析。只改 `.sql` 時不會。
+- **關係** 每次都用全部分析結果重新對應，結果與完整掃描相同。
+- **判斷方式** 比對檔案內容，不看修改時間。更新 worker 或 .NET 執行環境後會全部重新分析。
+- **完整掃描** `nex scan --full` 不使用保存的分析。原本有檔案的來源變成空資料夾時，`nex scan` 會停止，確定要清空才用 `--full`。
+- **保存的內容** `.nex/index.db` 保存物件名稱、關係、相對路徑、行號、缺口說明與內容的雜湊，不保存腳本或程式的原文。C# 內的 SQL 也只保存分析結果與雜湊，因此更新 SQL worker 後會連同 C# 重新分析一次。雜湊無法還原內容，但拿到索引又知道檔案其他內容的人，可以逐一試出其中的簡短密碼。請像原始碼一樣保管 `.nex`，不要提交或分享。
+
+`nex status` 不分析程式，只比對目前的檔案與最近的快照。輸出（合成範例）
+
+```text
+Snapshot 2 (2026-01-05T02:10:16Z): outdated; run `nex scan`
+local  current  commit 1a0609ecd149
+server  current  commit fe4f7c76c8c8
+db  outdated  commit ffff3bd48bc5, 3 uncommitted
+  added  procs/ArchiveOrder.sql
+  deleted  procs/CloseOrder.sql
+  modified  procs/SaveOrder.sql
+```
+
+- **狀態** `current` 表示索引與檔案一致，`outdated` 表示需要重新掃描，`offline` 表示資料夾打不開或變成空的，`not scanned` 表示快照中沒有這個來源。
+- **未提交** 包含已修改、已刪除與未追蹤的檔案，清單在 `nex status --json`。只有提交而內容相同時，索引仍是 `current`。
+- **Git** 不是必要條件。沒有 repository、沒有安裝 Git，Git 因擁有者不同而拒絕讀取，或超過 60 秒沒有回應時，仍以檔案內容判斷。只使用 `PATH` 中絕對路徑的 `git`。nex 不寫入來源的 repository，也不執行其中設定的 hook、filter 或 fsmonitor。使用 Git LFS 等 filter 的檔案可能多列為未提交。
+
+### 修改會影響誰（已可使用）
+
+`nex impact` 比對最近的快照與目前的檔案，包含未提交的修改。它不會發布新的快照，所以可以邊改邊執行。以上面的修改為例（合成範例）
+
+```text
+Compared with snapshot 2 (2026-01-05T02:10:16Z)
+local  no changed files
+server  no changed files
+db  3 changed files
+  added  procs/ArchiveOrder.sql
+  deleted  procs/CloseOrder.sql
+  modified  procs/SaveOrder.sql
+deleted  db::dbo.closeorder  procs/CloseOrder.sql:1
+  1  old  server::Shop.OrderService.Close(System.Int32)  EXECUTES db::dbo.closeorder  OrderService.cs:16
+  2  old  local::Web.Checkout.Cancel(System.Int32)  CALLS server::Shop.OrderService.Close(System.Int32)  Web/Checkout.cs:6
+modified  db::dbo.saveorder  procs/SaveOrder.sql:1
+  1  both  server::Shop.OrderService.Save(System.Int32)  EXECUTES db::dbo.saveorder  OrderService.cs:9
+  2  both  local::Web.Checkout.Submit(System.Int32)  CALLS server::Shop.OrderService.Save(System.Int32)  Web/Checkout.cs:5
+added  db::dbo.archiveorder  procs/ArchiveOrder.sql:1
+```
+
+每個物件下方依序是距離、來自哪一張圖、依賴者、關係、被依賴者與位置。
+
+`--json` 列出全部。`changes` 是變更的物件，`dependents` 是所有變更共用的依賴者，每個關係只列一次，並附上兩張圖各自的距離（到最近的變更）與位置。要找某個變更影響誰，從它的 `object` 開始，找出 `uses` 相同的項目，再用這些項目的 `object` 繼續找。變更的 `old` 有位置時走有 `old` 的項目，`new` 有位置時走有 `new` 的項目。
+
+| 變動 | 呼叫端的來源 |
+| --- | --- |
+| `deleted` | 快照中的舊圖 |
+| `added` | 目前檔案的新圖 |
+| `modified` | 兩張圖的聯集，以 `old`、`new`、`both` 標明 |
+| `unconfirmed` | 物件所在的圖。無法確認是否已刪除或變動，並附上原因 |
+
+- **修改** 物件的內容不同就算修改，只有註解、空白或位置不同則不算。檔案中不屬於任何物件的內容改變時，例如 `using` 或常數，該檔案的物件都列為可能受影響（`surroundings`）。內容相同但使用的物件不同時也算（`relations`），例如改了綁定。
+- **簽章** 方法改名或改參數後是另一個物件，舊的列為 `deleted`，新的列為 `added`。
+- **選項** `--base <快照>` 指定較早的快照，`--depth <n>` 限制距離，預設不限。重新掃描後最近的快照已包含修改，要改用 `--base`。可用的編號列在 `nex status`。
+- **保留數量** 保留最近 10 份不同的快照。沒有變動的掃描只更新編號，不佔用名額，舊編號仍可用於 `--base`。舊版 nex 建立的快照可以查詢，但不能當作基準，請先重新掃描。
+- **不算刪除** 來源離線、從設定移除、檔案無法讀取、語法錯誤或缺少 worker 時，相關物件不會列為 `deleted`，原因列在 `Unconfirmed`。離線來源的呼叫端仍從舊圖列出，標為 `old`。方法移進停用的 `#if` 時也列為 `unconfirmed`，因為 nex 沒有分析那一段。資料夾改成獨立來源而檔案仍在時列為 `moved_source`。
+- **無法比對** C# 檔案互相影響。有檔案不能分析，或來源離線、新加入時，使用的物件因此不同的方法列為 `unconfirmed`，不直接算修改。含有停用的 `#if` 或沒有專案編譯的檔案不影響其他內容的比對。只要有無法確認的部分，就不會顯示 `No object changed`，JSON 的 `complete` 為 `false`。
+- **查不到的使用者** 常數與型別不是圖中的物件。它們改變時會列為 `untraced`，請另外確認其他檔案是否使用。
+
 ### 從一張表追到呼叫端
 
 `nex refs db::dbo.Orders --depth 3` 的結果整理如下（合成範例）
@@ -148,16 +215,17 @@ nex refs server::libs/Shared.dll --depth 9
 | 2 | server · OrderService.Save | 執行 dbo.SaveOrder | src/OrderService.cs:14 |
 | 3 | local · Checkout.Submit | 呼叫 OrderService.Save | Web/Checkout.cs:9 |
 
-同名資料庫物件會列出候選。動態 SQL 等無法確認的引用會標記為分析缺口。查不到呼叫端時，請先確認來源是否齊全、索引是否過期。
+同名資料庫物件會列出候選。動態 SQL 等無法確認的引用會標記為分析缺口。查不到呼叫端時，請先確認來源是否齊全，並用 `nex status` 確認索引是否過期。
 
 ### 日常工作
 
-| 預定指令 | 用途 |
+| 指令 | 用途 |
 | --- | --- |
-| `nex status` | 查看工作區、各來源版本及索引狀態 |
-| `nex scan --jobs 2` | 限制並行分析數，只更新有變動的部分 |
-| `nex impact` | 比對基準與工作樹，從舊快照追查已刪除物件 |
-| `nex mcp --stdio --workspace .` | 讓本機 Agent 唯讀查詢已發布的快照 |
+| `nex status` | 查看各來源版本與索引狀態 |
+| `nex scan` | 更新索引，只分析有變動的部分 |
+| `nex impact` | 查看目前的修改影響誰，包含已刪除的物件 |
+| `nex scan --jobs 2` | 預定。限制並行分析數 |
+| `nex mcp --stdio --workspace .` | 預定。讓本機 Agent 唯讀查詢已發布的快照 |
 
 ### 安裝與解除安裝
 
@@ -199,7 +267,7 @@ curl -fsSL https://github.com/Hack-Ray/Nex/releases/latest/download/uninstall.sh
 
 - **Rust 核心** 管理 CLI、來源、排程、跨來源解析、圖查詢、SQLite 快照與 MCP。每個工作區使用獨立的 `.nex/`，保留既有 XScanner 資料。
 - **分析器** 掃描時才啟動 .NET worker，使用 Roslyn 和 ScriptDom 解析 C# 與 T-SQL。T-SQL 分批處理，C# 一次處理所有來源。第一階段以本機 SQL 腳本為主。分析器以註冊方式接入，共用 `crates/nex-core/src/analysis.rs` 的輸出契約與 `contract.rs` 的測試。worker 的協定寫在 `crates/nex-analyzers/src/worker.rs`。
-- **效能** 無變更時重用索引。掃描中斷保留上一份完整快照。用相同輸入比對 XScanner 與 Nex 的時間、CPU、峰值記憶體及解析結果。
+- **效能** 無變更時沿用保存的分析。掃描中斷保留上一份完整快照。用相同輸入比對 XScanner 與 Nex 的時間、CPU、峰值記憶體及解析結果。
 - **Agent** 查詢固定工作區與快照，回傳相對路徑、行號及缺口。MCP 不執行掃描或任意 SQL。連接外部模型前請確認哪些專案資訊可分享。
 
 ---

@@ -45,7 +45,7 @@ jobs:
       - run: dotnet build workers/Nex.SqlServer --configuration Release --output target/sql-worker
       - run: dotnet build workers/Nex.CSharp --configuration Release --output target/csharp-worker
       - name: Test the workers
-        run: cargo test --locked -p nex-analyzers --test tsql --test csharp -p nex-cli --test scan --test csharp -- --ignored
+        run: cargo test --locked -p nex-analyzers --test tsql --test csharp -p nex-cli --test scan --test csharp --test impact -- --ignored
         env:
           NEX_CSHARP_WORKER: ${{ github.workspace }}/target/csharp-worker/nex-csharp-worker${{ matrix.exe }}
           NEX_SQL_WORKER: ${{ github.workspace }}/target/sql-worker/nex-sql-worker${{ matrix.exe }}
