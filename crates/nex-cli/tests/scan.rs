@@ -81,7 +81,8 @@ fn given_no_worker_then_scan_reports_gaps_and_succeeds() {
     sandbox.write("Client/notes.txt", "text");
     let text = sandbox.ok(&["scan"], None);
     assert!(text.contains("db  0 files analyzed"), "{text}");
-    assert!(text.contains("tsql  not analyzed: "), "{text}");
+    assert!(text.contains("tsql  2 not analyzed: "), "{text}");
+    assert!(!text.contains("tables.sql"), "{text}");
     let missing = sandbox.0.join("nowhere");
     let report = sandbox.ok(&["scan", "--json"], missing.to_str());
     // Neither the report nor the snapshot may contain local paths.
@@ -130,6 +131,10 @@ fn real_worker_finds_the_writer_of_a_table() {
             r#""procs/SaveOrder.sql":8 "not_found" "dbo.Missing""#,
         ]
     );
+
+    let text = sandbox.ok(&["scan"], worker);
+    let gap = "  db  procs/SaveOrder.sql:7  dynamic_sql: EXEC (...)";
+    assert!(text.lines().any(|line| line == gap), "{text}");
 
     // Leave out the random source ID.
     let refs = |args: &[&str]| -> Vec<String> {

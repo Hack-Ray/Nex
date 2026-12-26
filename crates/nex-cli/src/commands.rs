@@ -1,7 +1,7 @@
 //! Workspace commands: read arguments, call the settings service, print its report.
 
 use nex_core::error::{Error, Result};
-use nex_core::scan::{scan, ScanReport};
+use nex_core::scan::{scan, AnalyzerInfo, GapInfo, ScanReport};
 use nex_core::workspace::{Approval, SourceInfo, Status, Workspace};
 use serde_json::to_string as json;
 use std::ffi::OsString;
@@ -229,29 +229,34 @@ fn scanned(report: &ScanReport) -> String {
     for source in &report.sources {
         lines.push(format!("{}  {} files analyzed", source.alias, source.files));
     }
+    // One line per missing analyzer instead of one per file.
+    let missed = |analyzer: &AnalyzerInfo, gap: &GapInfo| {
+        gap.code == "no_analyzer" && analyzer.reason.as_ref() == Some(&gap.detail)
+    };
     for analyzer in &report.analyzers {
-        // Only worth a line when files or SQL were actually left out because of it.
-        if let Some(reason) = &analyzer.reason {
-            let missed = gaps
-                .iter()
-                .filter(|gap| gap.code == "no_analyzer" && gap.detail == *reason)
-                .count();
-            if missed > 0 {
-                lines.push(format!("{}  not analyzed: {reason}", analyzer.language));
-            }
+        let count = gaps.iter().filter(|gap| missed(analyzer, gap)).count();
+        if let Some(reason) = analyzer.reason.as_ref().filter(|_| count > 0) {
+            lines.push(format!(
+                "{}  {count} not analyzed: {reason}",
+                analyzer.language
+            ));
         }
     }
-    if !gaps.is_empty() {
-        lines.push("Gaps (dependencies that could not be confirmed):".into());
+    let listed: Vec<_> = gaps
+        .iter()
+        .filter(|gap| !report.analyzers.iter().any(|a| missed(a, gap)))
+        .collect();
+    if !listed.is_empty() {
+        lines.push("Unconfirmed:".into());
     }
-    for gap in gaps.iter().take(SHOWN_GAPS) {
+    for gap in listed.iter().take(SHOWN_GAPS) {
         lines.push(format!(
             "  {}  {}:{}  {}: {}",
             gap.source, gap.file, gap.line, gap.code, gap.detail
         ));
     }
-    if gaps.len() > SHOWN_GAPS {
-        let more = gaps.len() - SHOWN_GAPS;
+    if listed.len() > SHOWN_GAPS {
+        let more = listed.len() - SHOWN_GAPS;
         lines.push(format!("  ... {more} more; use --json to list all"));
     }
     lines.join("\n")
