@@ -1,3 +1,5 @@
+mod query;
+
 use nex_core::{Analyzer, InitReport};
 use std::{env, io, process::ExitCode};
 
@@ -21,6 +23,17 @@ fn run(args: &[std::ffi::OsString]) -> io::Result<InitReport> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let Some(command @ ("deps" | "refs" | "path" | "explain")) =
+        args.first().and_then(|arg| arg.to_str())
+    {
+        return match query::run(command, &args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("nex: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let json = args.iter().any(|arg| arg == "--json");
     match run(&args) {
         Ok(report) => {

@@ -1,7 +1,7 @@
 mod graph;
 
 pub use graph::{Query, Step};
-pub use nex_store::{Edge, Gap, Graph};
+pub use nex_store::{publish, read, Edge, Gap, Graph};
 
 use std::fs;
 use std::io;
@@ -63,4 +63,10 @@ pub fn init(start: &Path, analyzers: &[&dyn Analyzer]) -> io::Result<InitReport>
         created,
         analyzers_run: analyzers.len(),
     })
+}
+
+pub fn latest_graph(start: &Path) -> io::Result<Graph> {
+    let root = find_root(start)?;
+    let (_, graph) = nex_store::latest(&root).map_err(io::Error::other)?;
+    Ok(graph)
 }
