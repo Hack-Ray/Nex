@@ -710,3 +710,115 @@ fn scripts_with_errors_never_look_unchanged() {
         assert_eq!(sandbox.json(&["impact"])["complete"], false);
     }
 }
+
+/// Passwords appear in scripts and in the SQL of programs. The index must not copy them.
+#[test]
+#[ignore = "needs the .NET workers"]
+fn the_index_never_has_text_of_the_sources() {
+    let sandbox = Sandbox::new(true);
+    let secret = "hunter2secret";
+    let script = format!(
+        "CREATE LOGIN app WITH PASSWORD = '{secret}' -- {secret}
+GO
+CREATE PROCEDURE dbo.Login @given nvarchar(50) = N'{secret}' AS
+  DECLARE @sql nvarchar(max) = N'SELECT ''{secret}'''
+  EXEC (@sql); EXEC sp_executesql @sql; EXEC sp_executesql N'SELECT ''{secret}'''
+  SELECT * FROM OPENROWSET('SQLNCLI', 'Server=x;Pwd={secret}', 'SELECT ''{secret}''')
+  SELECT * FROM OPENDATASOURCE('SQLNCLI', 'Server=x;Pwd={secret}').Shop.dbo.Orders
+  EXEC ('SELECT ''{secret}''') AT Remote
+  SELECT Id FROM dbo.Orders WHERE Total = '{secret}'
+GO
+USE $({secret})
+GO
+CREATE PROCEDURE oops '{secret}' '{secret}'
+"
+    );
+    sandbox.write("Database/login.sql", script);
+    sandbox.write(
+        "Database/open.sql",
+        format!("SELECT 1\nGO\nSELECT '{secret}"),
+    );
+    let code = format!(
+        "using System.Data;
+using System.Data.SqlClient;
+namespace Shop;
+[System.Obsolete(\"{secret}\")]
+class Login
+{{
+    const string Password = \"{secret}\";
+#if DEBUG
+    void Debug() {{ Run(\"{secret}\"); }}
+#endif
+    void Run(string text) {{ }}
+    void All(string name, SqlConnection c)
+    {{
+        // {secret}
+        new SqlConnection(\"Server=x;Password={secret}\");
+        new SqlCommand(\"CREATE LOGIN x WITH PASSWORD='{secret}'\", c);
+        new SqlCommand(@\"UPDATE dbo.Orders SET Total = 1
+            WHERE Id = '{secret}' AND Total = @total\", c);
+        new SqlCommand(\"SELECT '{secret}' FROM FROM\", c);
+        new SqlCommand(\"SELECT '{secret}\", c);
+        new SqlCommand(\"SELECT '{secret}'\" + name, c);
+        new SqlCommand(\"SELECT '\" + Password + \"' FROM dbo.Orders\", c);
+        var command = new SqlCommand(\"dbo.CloseOrder '{secret}'\", c);
+        command.CommandType = CommandType.StoredProcedure;
+        new Unknown.OtherCommand(\"SELECT '{secret}'\", c);
+        c.Execute(\"SELECT '{secret}'\");
+    }}
+}}
+"
+    );
+    sandbox.write("Server/Login.cs", code);
+    let project = SERVER.replace(
+        "<ItemGroup>",
+        &format!("<PropertyGroup><Password>{secret}</Password></PropertyGroup><ItemGroup>"),
+    );
+    sandbox.write("Server/Server.csproj", project);
+
+    let stored = |text: &str| {
+        let index = sandbox.folder.join("Client/.nex/index.db");
+        let db = rusqlite::Connection::open(index).unwrap();
+        let list = |sql: &str| -> Vec<String> {
+            let mut query = db.prepare(sql).unwrap();
+            let rows = query.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let mut found = Vec::new();
+        for table in list("SELECT name FROM sqlite_master WHERE type = 'table'") {
+            for column in list(&format!("SELECT name FROM pragma_table_info('{table}')")) {
+                let cell = format!("CAST({column} AS BLOB)");
+                let search = format!("instr({cell}, CAST('{text}' AS BLOB))");
+                let sql = format!("SELECT hex({cell}) FROM {table} WHERE {search}");
+                found.extend(list(&sql).iter().map(|_| format!("{table}.{column}")));
+            }
+        }
+        found
+    };
+    let none: [&str; 0] = [];
+    let uses = |graph: Graph| {
+        let edges = graph.edges.into_iter();
+        let edges = edges.filter(|e| e.file == "Login.cs" && e.to.contains("dbo:orders"));
+        edges.map(|e| (e.kind, e.line)).collect::<Vec<_>>()
+    };
+    for full in [&["scan"][..], &["scan"], &["scan", "--full"]] {
+        let report = sandbox.json(full);
+        assert_eq!(stored(secret), none);
+        assert!(!stored("Login.cs").is_empty() && !stored("dynamic_sql").is_empty());
+        // The statements were analyzed, and their lines are still known.
+        let expected = [("READS".to_owned(), 22), ("WRITES".to_owned(), 17)];
+        assert_eq!(uses(sandbox.graph()), expected, "{report}");
+    }
+    // Nothing starts for the second scan, and a script alone needs no C# worker.
+    let analyzed = |report: &Value| {
+        let analyzers = report["analyzers"].as_array().unwrap();
+        analyzers
+            .iter()
+            .map(|a| a["analyzed"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(analyzed(&sandbox.json(&["scan"])), [0, 0]);
+    sandbox.edit("Database/tables.sql", "dbo.Orders", "dbo.Others");
+    assert_eq!(analyzed(&sandbox.json(&["scan"])), [1, 0]);
+    assert_eq!(uses(sandbox.graph()), []);
+}

@@ -40,7 +40,7 @@ struct Sql {
 
 /// `fn <name>` starts a function, `call [package/]<name>` and `sql <name>` are in it.
 /// `let <name> <value>` is a constant for all files of the source, used as `sql $<name>`.
-/// What is between `off` and `on` is not analyzed. A `.project` file has the name of the
+/// `run <text>` is any other SQL. What is between `off` and `on` is not analyzed. A `.project` file has the name of the
 /// package of its source. `.bin` files are not text.
 struct Code {
     identity: Option<String>,
@@ -265,6 +265,13 @@ fn code(unit: &Unit, all: &[Unit]) -> Analysis {
                 parameters: String::new(),
                 lines: vec![line],
             }),
+            Some(("run", text)) => result.fragments.push(Fragment {
+                from,
+                text: text.replace(';', "\n"),
+                database_kind: Some("demo".into()),
+                parameters: String::new(),
+                lines: vec![line; text.split(';').count()],
+            }),
             _ if text == "end" => from = None,
             _ => {}
         }
@@ -407,5 +414,29 @@ impl Sandbox {
         let mut files = self.log.take();
         files.sort();
         files
+    }
+
+    /// Every value of every table of the index that contains the text. Searching the file
+    /// is not enough: long values are split over its pages.
+    pub fn stored(&self, text: &str) -> Vec<String> {
+        let db = rusqlite::Connection::open(self.root().join(".nex/index.db")).unwrap();
+        let list = |sql: &str| -> Vec<String> {
+            let mut query = db.prepare(sql).unwrap();
+            let rows = query.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let mut found = Vec::new();
+        let tables = list("SELECT name FROM sqlite_master WHERE type = 'table'");
+        assert!(tables.contains(&"analyses".to_owned()));
+        for table in tables {
+            for column in list(&format!("SELECT name FROM pragma_table_info('{table}')")) {
+                let sql = format!("SELECT count(*) FROM {table} WHERE instr(CAST({column} AS BLOB), CAST(? AS BLOB))");
+                let count: i64 = db.query_row(&sql, [text], |r| r.get(0)).unwrap();
+                if count > 0 {
+                    found.push(format!("{table}.{column}"));
+                }
+            }
+        }
+        found
     }
 }

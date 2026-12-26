@@ -19,7 +19,7 @@ use crate::resolve::{qualify, quote, resolve_with_rules, Candidate, Resolution};
 use crate::workspace::Workspace;
 use crate::{files, DatabaseRules, Edge, Gap, Graph, Object};
 use nex_store::{Analyses, DefinedAt, FileVersion, Publication, Saved, SourceVersion, Version};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 const BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Change it when saved analyses of this nex must not be used by the next one.
-const SAVED_FORMAT: &str = "nex analysis 1";
+const SAVED_FORMAT: &str = "nex analysis 2";
 
 /// Stands for the identity of an analyzer that cannot run.
 pub(crate) const UNAVAILABLE: &str = "unavailable";
@@ -445,6 +445,35 @@ impl Collected {
     }
 }
 
+/// An analysis as it is saved. SQL in a program can contain passwords, so its text is left
+/// out: only as many empty lines remain. The result for it is saved on its own.
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    analysis: Analysis,
+    /// Hash of the text of every fragment, to find that result again.
+    texts: Vec<String>,
+}
+
+impl Stored {
+    fn new(analysis: &Analysis) -> Self {
+        let mut analysis = analysis.clone();
+        let hide = |fragment: &mut Fragment| {
+            let empty = "\n".repeat(fragment.lines.len().saturating_sub(1));
+            fingerprint::of_bytes(std::mem::replace(&mut fragment.text, empty).as_bytes())
+        };
+        let texts = analysis.fragments.iter_mut().map(hide).collect();
+        Self { analysis, texts }
+    }
+}
+
+/// A saved result, with those for its fragments. `None` stands for a fragment that no
+/// analyzer can process now.
+struct Recalled {
+    key: String,
+    analysis: Analysis,
+    fragments: Vec<Option<Recalled>>,
+}
+
 /// Units and their total size. With each comes the key of its result, if it can be saved.
 type Batch = (usize, Vec<(Origin, Unit, Option<String>)>);
 
@@ -557,17 +586,12 @@ impl Scan<'_> {
         let shared = analyzer.needs_all_files();
         let mut key = None;
         if !shared {
-            key = self.key(index).map(|mut key| {
-                key.add_all([&unit.file, &unit.parameters, &unit.text]);
-                key.finish()
-            });
-            if let Some(analysis) = key.as_ref().and_then(|key| self.recall(key)) {
-                let units = std::slice::from_ref(&unit);
-                if validate(analyzer.as_ref(), units, std::slice::from_ref(&analysis)).is_ok() {
-                    self.reused.extend(key);
-                    self.usage.entry(index).or_default().1 += 1;
-                    return self.accept(index, origin, analysis);
-                }
+            key = self.unit_key(index, &unit, &fingerprint::of_bytes(unit.text.as_bytes()));
+            if let Some(one) = key
+                .as_ref()
+                .and_then(|key| self.recall_one(index, &unit, key))
+            {
+                return self.reuse(index, origin, one);
             }
         }
         let batch = self.pending.entry(index).or_default();
@@ -585,6 +609,13 @@ impl Scan<'_> {
         let identity = self.identities[index].as_ref()?.as_ref()?;
         let key = Fingerprint::new(SAVED_FORMAT).with(identity);
         Some(key.with(&entry.language).with(&entry.database_kind))
+    }
+
+    /// The key of a unit whose result depends on nothing else. `text` is the hash of its text.
+    fn unit_key(&self, index: usize, unit: &Unit, text: &String) -> Option<String> {
+        let mut key = self.key(index)?;
+        key.add_all([&unit.file, &unit.parameters, text]);
+        Some(key.finish())
     }
 
     /// One key for each unit. It depends on all of them.
@@ -606,11 +637,64 @@ impl Scan<'_> {
         keys.collect()
     }
 
-    /// A damaged result is like none.
-    fn recall(&self, key: &str) -> Option<Analysis> {
+    /// A damaged result is like none. So is one with a fragment whose own result is missing,
+    /// for example after an update of its analyzer: only the program has the text.
+    fn recall(&self, file: &str, key: &str) -> Option<Recalled> {
         let saved = self.saved.get(key)?;
-        let intact = saved.digest == digest(key, &saved.value);
-        serde_json::from_str(&saved.value).ok().filter(|_| intact)
+        if saved.digest != digest(key, &saved.value) {
+            return None;
+        }
+        let Stored { analysis, texts } = serde_json::from_str(&saved.value).ok()?;
+        if texts.len() != analysis.fragments.len() {
+            return None;
+        }
+        let one = |(fragment, text): (&Fragment, &String)| {
+            let Some(index) = self.for_fragment(fragment) else {
+                return Some(None);
+            };
+            let unit = Unit {
+                file: file.to_owned(),
+                text: fragment.text.clone(),
+                parameters: fragment.parameters.clone(),
+                ..Unit::default()
+            };
+            let key = self.unit_key(index, &unit, text)?;
+            self.recall_one(index, &unit, &key).map(Some)
+        };
+        let fragments = analysis.fragments.iter().zip(&texts).map(one);
+        Some(Recalled {
+            fragments: fragments.collect::<Option<_>>()?,
+            key: key.to_owned(),
+            analysis,
+        })
+    }
+
+    /// For a unit that does not depend on others. Of its text only the lines count.
+    fn recall_one(&self, index: usize, unit: &Unit, key: &str) -> Option<Recalled> {
+        let analyzer = self.registry.entries[index].analyzer.as_ref().ok()?;
+        let one = self.recall(&unit.file, key)?;
+        let units = std::slice::from_ref(unit);
+        let valid = validate(
+            analyzer.as_ref(),
+            units,
+            std::slice::from_ref(&one.analysis),
+        );
+        valid.ok().map(|()| one)
+    }
+
+    fn reuse(&mut self, index: usize, origin: Origin, one: Recalled) -> Result<()> {
+        self.reused.push(one.key);
+        self.usage.entry(index).or_default().1 += 1;
+        self.accept(index, origin, one.analysis, Some(one.fragments))
+    }
+
+    /// The analyzer that can process the SQL now.
+    fn for_fragment(&self, fragment: &Fragment) -> Option<usize> {
+        let index = self
+            .registry
+            .for_database(fragment.database_kind.as_deref()?)?;
+        let entry = &self.registry.entries[index];
+        entry.analyzer.is_ok().then_some(index)
     }
 
     /// Analyzing a program can queue SQL, but SQL never queues anything.
@@ -627,14 +711,10 @@ impl Scan<'_> {
         let Ok(analyzer) = &registry.entries[index].analyzer else {
             return Ok(());
         };
-        let mut recalled = None;
         if analyzer.needs_all_files() {
             let keys = self.shared_keys(index, &batch);
-            recalled = (keys.len() == batch.len())
-                .then(|| keys.iter().map(|key| self.recall(key)).collect())
-                .flatten();
-            for (unit, key) in batch.iter_mut().zip(keys) {
-                unit.2 = Some(key);
+            for ((_, _, slot), key) in batch.iter_mut().zip(keys) {
+                *slot = Some(key);
             }
         }
         let mut origins = Vec::new();
@@ -645,25 +725,35 @@ impl Scan<'_> {
             units.push(unit);
             keys.push(key);
         }
-        let recalled: Option<Vec<Analysis>> = recalled;
-        let recalled = recalled.filter(|all| validate(analyzer.as_ref(), &units, all).is_ok());
-        let usage = self.usage.entry(index).or_default();
-        let results = match recalled {
-            Some(results) => {
-                usage.1 += units.len();
-                self.reused.extend(keys.into_iter().flatten());
-                results
+        if analyzer.needs_all_files() {
+            // The files explain each other: use the results for all of them or for none.
+            let all = units.iter().zip(&keys);
+            let all = all.map(|(unit, key)| self.recall(&unit.file, key.as_ref()?));
+            if let Some(all) = all.collect::<Option<Vec<_>>>() {
+                let (kept, results): (Vec<_>, Vec<_>) = all
+                    .into_iter()
+                    .map(|one| ((one.key, one.fragments), one.analysis))
+                    .unzip();
+                if validate(analyzer.as_ref(), &units, &results).is_ok() {
+                    let all = kept.into_iter().zip(results).zip(origins);
+                    for (((key, fragments), analysis), origin) in all {
+                        let one = Recalled {
+                            key,
+                            analysis,
+                            fragments,
+                        };
+                        self.reuse(index, origin, one)?;
+                    }
+                    return Ok(());
+                }
             }
-            None => {
-                let results = analyzer.analyze(&units)?;
-                validate(analyzer.as_ref(), &units, &results)?;
-                usage.0 += units.len();
-                self.save(index, &origins, &units, keys, &results)?;
-                results
-            }
-        };
+        }
+        let results = analyzer.analyze(&units)?;
+        validate(analyzer.as_ref(), &units, &results)?;
+        self.usage.entry(index).or_default().0 += units.len();
+        self.save(index, &origins, &units, keys, &results)?;
         for (origin, analysis) in origins.into_iter().zip(results) {
-            self.accept(index, origin, analysis)?;
+            self.accept(index, origin, analysis, None)?;
         }
         Ok(())
     }
@@ -698,21 +788,44 @@ impl Scan<'_> {
         }
         for (key, result) in keys.into_iter().zip(results) {
             let Some(key) = key else { continue };
-            let value = serde_json::to_string(result).map_err(std::io::Error::from)?;
+            let value =
+                serde_json::to_string(&Stored::new(result)).map_err(std::io::Error::from)?;
             let digest = digest(&key, &value);
             self.analyses.push(Saved { key, digest, value });
         }
         Ok(())
     }
 
-    fn accept(&mut self, index: usize, origin: Origin, mut analysis: Analysis) -> Result<()> {
+    /// `known` has the results for the fragments when these no longer have their text.
+    fn accept(
+        &mut self,
+        index: usize,
+        origin: Origin,
+        mut analysis: Analysis,
+        known: Option<Vec<Option<Recalled>>>,
+    ) -> Result<()> {
         let language = &self.registry.entries[index].language;
+        let is_known = known.is_some();
+        let mut known = known.into_iter().flatten();
         for fragment in std::mem::take(&mut analysis.fragments) {
             let owner = match fragment.from {
                 Some(i) => code(&origin.source, language, &analysis.definitions[i]),
                 None => Object::code(&origin.source, language, "file", &origin.file),
             };
-            self.fragment(&origin, owner, fragment)?;
+            let found = self.fragment(&origin, owner, &fragment);
+            match (found, known.next().flatten()) {
+                (Some((index, origin)), Some(one)) => self.reuse(index, origin, one)?,
+                (Some((index, origin)), None) if !is_known => {
+                    let unit = Unit {
+                        file: origin.file.clone(),
+                        text: fragment.text,
+                        parameters: fragment.parameters,
+                        ..Unit::default()
+                    };
+                    self.queue(index, origin, unit)?;
+                }
+                _ => {}
+            }
         }
         if origin.embedded.is_none() {
             let version = &mut self.files[origin.index];
@@ -729,8 +842,13 @@ impl Scan<'_> {
         Ok(())
     }
 
-    /// Send SQL inside a program to the analyzer of its database.
-    fn fragment(&mut self, origin: &Origin, owner: Object, fragment: Fragment) -> Result<()> {
+    /// The analyzer for SQL inside a program and its place, or a gap when there is none.
+    fn fragment(
+        &mut self,
+        origin: &Origin,
+        owner: Object,
+        fragment: &Fragment,
+    ) -> Option<(usize, Origin)> {
         let kind = fragment.database_kind.as_deref();
         let index = kind.and_then(|kind| self.registry.for_database(kind));
         let problem = match (kind, index.map(|i| &self.registry.entries[i].analyzer)) {
@@ -745,22 +863,13 @@ impl Scan<'_> {
         if let Some((code, detail)) = problem {
             self.gap(&owner, code, detail, &origin.file, fragment.lines[0]);
         }
-        let Some(index) = index.filter(|&i| self.registry.entries[i].analyzer.is_ok()) else {
-            return Ok(());
-        };
         let origin = Origin {
             source: origin.source.clone(),
             file: origin.file.clone(),
             index: origin.index,
-            embedded: Some((owner, fragment.lines)),
+            embedded: Some((owner, fragment.lines.clone())),
         };
-        let unit = Unit {
-            file: origin.file.clone(),
-            text: fragment.text,
-            parameters: fragment.parameters,
-            ..Unit::default()
-        };
-        self.queue(index, origin, unit)
+        self.for_fragment(fragment).map(|index| (index, origin))
     }
 
     fn gap(&mut self, from: &Object, code: &str, mut detail: String, file: &str, line: u32) {

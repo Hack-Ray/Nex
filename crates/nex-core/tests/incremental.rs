@@ -132,12 +132,18 @@ fn every_kind_of_change_gives_the_result_of_a_full_scan() {
         (
             "another SQL analyzer",
             |s| s.sql = Some("2"),
+            // Only the code has the text of its statements, so it is analyzed again.
             &[
+                "app.project",
                 "close.sql",
+                "lib.bin",
+                "main.code",
                 "new.sql",
                 "orders.code",
                 "orders.code",
+                "orders.code",
                 "procs/new.sql",
+                "shop.project",
                 "tables.sql",
             ],
         ),
@@ -409,4 +415,64 @@ fn status_tells_what_a_scan_would_find() {
         info.id
     );
     assert!(sandbox.analyzed().is_empty(), "status analyzes nothing");
+}
+
+#[test]
+fn the_index_never_has_text_of_the_sources() {
+    let sandbox = Sandbox::shop("secret");
+    let secret = "hunter2secret";
+    sandbox.write(
+        "db/login.sql",
+        format!("login {secret}\nproc P\nx {secret}\n"),
+    );
+    let code = |uses: &str| format!("fn Login\nrun login {secret};uses {uses};x {secret}\nend\n");
+    sandbox.write("server/login.code", code("Save"));
+    let check = |name: &str, expected: &[&str]| {
+        assert_eq!(check(&sandbox, name), expected, "{name}");
+        assert_eq!(sandbox.stored(secret), [""; 0], "{name}");
+        // The search finds what is there.
+        assert!(sandbox.stored("login.code").contains(&"edges.file".into()));
+        assert!(sandbox.stored("Orders").contains(&"analyses.value".into()));
+        let edges = sandbox.graph().edges;
+        edges.iter().filter(|e| e.file == "login.code").count()
+    };
+    sandbox.scan();
+    assert_eq!(check("nothing", &[]), 1);
+    // What the statement means is found again without its text.
+    sandbox.write("db/save.sql", "proc Other\n");
+    assert_eq!(check("changed procedure", &["save.sql"]), 0);
+    sandbox.write("db/save.sql", "proc Save\n");
+    assert_eq!(check("changed back", &["save.sql"]), 1);
+    drop(sandbox.open().bind("server", "local").unwrap());
+    assert_eq!(check("binding", &[]), 0);
+    drop(sandbox.open().bind("server", "db").unwrap());
+    assert_eq!(check("binding back", &[]), 1);
+
+    // Without the result of one statement all code is needed, but no other script.
+    sqlite(&sandbox, "DELETE FROM analyses WHERE value LIKE '%\"save\"%' COLLATE NOCASE AND value LIKE '%\"references\":[{%'");
+    let edges = sandbox.graph();
+    sandbox.scan();
+    assert!(sandbox.analyzed().contains(&"login.code".into()));
+    assert_eq!(sandbox.graph(), edges);
+    sandbox.scan();
+    assert!(sandbox.analyzed().is_empty());
+}
+
+/// Results that an earlier nex saved in another way are neither used nor kept.
+#[test]
+fn saved_analyses_of_another_format_are_removed() {
+    let sandbox = Sandbox::shop("format");
+    sandbox.scan();
+    sandbox.analyzed();
+    sqlite(
+        &sandbox,
+        "INSERT INTO analyses SELECT 'old' || key, snapshot, digest, 'hunter2secret' FROM analyses",
+    );
+    assert!(!sandbox.stored("hunter2secret").is_empty());
+    sandbox.scan();
+    assert_eq!(sandbox.stored("hunter2secret"), [""; 0]);
+    assert!(sandbox.analyzed().is_empty());
+    let file = fs::read(sandbox.root().join(".nex/index.db")).unwrap();
+    let is_left = file.windows(13).any(|part| part == b"hunter2secret");
+    assert!(!is_left, "removed values stay in the file");
 }

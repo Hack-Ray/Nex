@@ -68,7 +68,8 @@ pub fn publish_version(
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
     let mut db = connect(root, flags)?;
     db.busy_timeout(PATIENCE)?;
-    db.execute_batch("PRAGMA foreign_keys = ON;")?;
+    // Overwrite removed rows: an earlier nex may have saved more than this one does.
+    db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")?;
     // Spill uncommitted pages to the WAL, never over the last committed graph.
     // Check the returned mode: SQLite can decline a journal mode change.
     let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
