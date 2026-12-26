@@ -11,6 +11,8 @@
 use crate::error::{Error, Result};
 use crate::{printable, DatabaseRules};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 /// Longest detail of a finding, in characters. The core cuts longer ones.
 pub const MAX_DETAIL: usize = 300;
@@ -25,6 +27,18 @@ pub trait SourceAnalyzer {
     /// Identifier rules of the database. `None` for a programming language.
     fn database(&self) -> Option<&dyn DatabaseRules>;
 
+    /// Whether files explain each other, such as a project and its code. The analyzer
+    /// then gets the files of all sources in one call.
+    fn needs_all_files(&self) -> bool {
+        false
+    }
+
+    /// Those of [`Self::extensions`] that are not text. nex does not open such files; the
+    /// unit has only a [`Unit::path`].
+    fn binaries(&self) -> &[&str] {
+        &[]
+    }
+
     /// Return one result per unit, in the same order. An error means that the analyzer
     /// itself failed: nothing of the scan is then published. Problems inside a unit
     /// are findings.
@@ -32,8 +46,12 @@ pub trait SourceAnalyzer {
 }
 
 /// A whole file or one SQL fragment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Unit {
+    /// Source ID, set when the analyzer gets files of several sources.
+    pub source: String,
+    /// Where the file is, set together with `source`. It must not appear in a result.
+    pub path: Option<PathBuf>,
     /// Relative to the source, with `/` separators.
     pub file: String,
     pub text: String,
@@ -55,7 +73,7 @@ pub struct Analysis {
     pub fragments: Vec<Fragment>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
     /// Index of the earlier definition whose code makes this change, for example a
@@ -66,13 +84,17 @@ pub struct Definition {
     /// The database that the script selected, when it says so.
     pub database: Option<String>,
     pub schema: Option<String>,
+    /// Name under which other programs import this code, for example an assembly.
+    /// Equal names in different packages are different objects.
+    #[serde(default)]
+    pub package: Option<String>,
     pub name: String,
     pub line: u32,
     /// The text only changes an object that must be defined elsewhere.
     pub partial: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reference {
     /// The text may also mean something that is no object, such as a method of a column.
@@ -87,7 +109,21 @@ pub struct Reference {
     pub database: Option<String>,
     /// Schemas in the order in which the database tries them. Empty when unknown.
     pub schemas: Vec<String>,
+    /// The package that defines the name. Without a `source`, exactly one source must
+    /// have that package. Without either, code means its own source.
+    #[serde(default)]
+    pub package: Option<String>,
+    /// ID of the source that defines the name, when a path confirms it.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// The relation leads from the named object to `from`. An interface, for example, may
+    /// run the methods that implement it, but only those know about it.
+    #[serde(default)]
+    pub incoming: bool,
     pub name: String,
+    /// The analyzed file of the same source that `line` belongs to, if it is another one.
+    #[serde(default)]
+    pub file: Option<String>,
     pub line: u32,
 }
 
@@ -131,7 +167,25 @@ pub fn validate(analyzer: &dyn SourceAnalyzer, units: &[Unit], results: &[Analys
         let (want, got) = (units.len(), results.len());
         return Err(invalid(analyzer, format!("{got} results for {want} files")));
     }
+    let mut files = HashMap::new();
+    let mut sources = HashSet::new();
+    if analyzer.needs_all_files() {
+        for unit in units {
+            files.insert((&*unit.source, &*unit.file), line_count(&unit.text));
+            sources.insert(&*unit.source);
+        }
+    }
     for (unit, result) in units.iter().zip(results) {
+        for r in &result.references {
+            let lines = r.file.as_ref().map(|f| files.get(&(&*unit.source, &**f)));
+            let line = lines.is_none_or(|last| last.is_some_and(|last| r.line <= *last));
+            let source = r.source.as_ref().is_none_or(|s| sources.contains(&**s));
+            if !line || !source {
+                let reason = "a reference is to an unknown file, line or source";
+                let file = printable(&unit.file);
+                return Err(invalid(analyzer, format!("{file}: {reason}")));
+            }
+        }
         check(analyzer, unit, result)
             .map_err(|reason| invalid(analyzer, format!("{}: {reason}", printable(&unit.file))))?;
     }
@@ -183,15 +237,19 @@ fn check(
         }
         word(&d.kind, u8::is_ascii_lowercase)?;
         named(&[Some(&d.name), d.schema.as_ref(), d.database.as_ref()])?;
+        named(&[d.package.as_ref()])?;
     }
     for r in &result.references {
-        line(r.line)?;
+        match r.file {
+            Some(_) if r.line > 0 => {}
+            _ => line(r.line)?,
+        }
         from(r.from)?;
         word(&r.kind, u8::is_ascii_uppercase)?;
         for target in &r.targets {
             word(target, u8::is_ascii_lowercase)?;
         }
-        named(&[Some(&r.name), r.database.as_ref()])?;
+        named(&[Some(&r.name), r.database.as_ref(), r.package.as_ref()])?;
         named(&r.schemas.iter().map(Some).collect::<Vec<_>>())?;
     }
     for f in &result.findings {

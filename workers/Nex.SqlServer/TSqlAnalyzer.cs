@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
+using Nex.Worker;
 
 namespace Nex.SqlServer;
 
@@ -51,14 +52,14 @@ internal static partial class TSqlAnalyzer
         if (lexicalErrors.Count != 0)
         {
             foreach (var error in lexicalErrors)
-                walker.Report("parse_error", $"syntax error {error.Number}; the entire file is not analyzed", error.Line);
+                walker.Report("parse_error", $"syntax error {error.Number}; this SQL input is not analyzed", error.Line);
             return;
         }
         var script = parser.Parse(tokens, out var errors) as TSqlScript;
         if (script is null)
         {
             foreach (var error in errors)
-                walker.Report("parse_error", $"syntax error {error.Number}; the entire file is not analyzed", error.Line);
+                walker.Report("parse_error", $"syntax error {error.Number}; this SQL input is not analyzed", error.Line);
             return;
         }
         if (errors.Count == 0)
@@ -92,7 +93,9 @@ internal static partial class TSqlAnalyzer
                 foreach (var statement in script.Batches[index].Statements)
                 {
                     hasStatements = true;
-                    if (statement is UseStatement)
+                    // ScriptDom can keep the prefix of an unquoted SQLCMD name.
+                    // The opening parenthesis can follow a consumed dollar sign.
+                    if (statement is UseStatement use && !HasSqlCmdSuffix(text, use.DatabaseName))
                         parsedUses.Add(statement.StartOffset);
                 }
             }
@@ -103,7 +106,7 @@ internal static partial class TSqlAnalyzer
             while (pending.TryPeek(out var error) && error.Offset <= end)
             {
                 pending.Dequeue();
-                var scope = skipped ? "this batch is not analyzed" : "only parsed statements are analyzed";
+                var scope = skipped ? "this part is not analyzed" : "only parsed statements are analyzed";
                 walker.Report("parse_error", $"syntax error {error.Number}; {scope}", error.Line);
             }
             if (unknownDatabase)
@@ -115,6 +118,13 @@ internal static partial class TSqlAnalyzer
             }
             useOffsets.Clear();
         }
+    }
+
+    private static bool HasSqlCmdSuffix(string text, Identifier name)
+    {
+        var end = name.StartOffset + name.FragmentLength;
+        return text.AsSpan(end).StartsWith("$(", StringComparison.Ordinal)
+            || (end > 0 && end < text.Length && text[end - 1] == '$' && text[end] == '(');
     }
 
     /// <summary>nex rejects the whole scan for a result that breaks these rules.</summary>

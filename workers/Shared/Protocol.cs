@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
-namespace Nex.SqlServer;
+namespace Nex.Worker;
 
 /// <summary>
 /// One line of input. The protocol is described in crates/nex-analyzers/src/worker.rs.
@@ -14,6 +14,8 @@ internal sealed record Request(
     int? Id,
     string? Language,
     string? DatabaseKind,
+    string? Source,
+    string? Path,
     string? File,
     string? Parameters,
     string? Text);
@@ -32,10 +34,13 @@ internal sealed record Result(
     IReadOnlyList<Definition> Definitions,
     IReadOnlyList<Reference> References,
     IReadOnlyList<Finding> Findings,
-    IReadOnlyList<object> Fragments);
+    IReadOnlyList<Fragment> Fragments);
 
 internal sealed record Definition(
-    int? From, string Kind, string? Database, string? Schema, string Name, int Line, bool Partial);
+    int? From, string Kind, string? Database, string? Schema, string Name, int Line, bool Partial)
+{
+    public string? Package { get; init; }
+}
 
 internal sealed record Reference(
     bool Uncertain,
@@ -45,9 +50,18 @@ internal sealed record Reference(
     string? Database,
     IReadOnlyList<string> Schemas,
     string Name,
-    int Line);
+    int Line)
+{
+    public string? Package { get; init; }
+    public string? Source { get; init; }
+    public bool Incoming { get; init; }
+    public string? File { get; init; }
+}
 
 internal sealed record Finding(int? From, string Code, string Detail, int Line);
+
+internal sealed record Fragment(
+    int? From, string Text, string? DatabaseKind, string Parameters, IReadOnlyList<int> Lines);
 
 internal static class Json
 {

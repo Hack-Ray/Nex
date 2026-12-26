@@ -14,6 +14,9 @@
 //! worker  {"type":"end","count":1}
 //! ```
 //!
+//! An analyzer that needs all files at once also gets `"source"`, an ID, and `"path"`, the
+//! place of the file. For a binary file `text` is empty; the worker may read it there.
+//!
 //! The worker then exits with code 0. Results may come in any order. Anything else fails
 //! the scan: another version, unreadable or missing output, an early end, a failure exit
 //! code or silence. stderr is only passed on to the user.
@@ -22,6 +25,7 @@ use nex_core::analysis::{Analysis, SourceAnalyzer, Unit};
 use nex_core::error::{Error, Result};
 use nex_core::DatabaseRules;
 use serde::{Deserialize, Serialize};
+use std::env::{self, consts::EXE_SUFFIX};
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -44,6 +48,10 @@ enum Request<'a> {
         id: usize,
         language: &'a str,
         database_kind: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        source: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<&'a str>,
         file: &'a str,
         parameters: &'a str,
         text: &'a str,
@@ -84,6 +92,8 @@ pub struct Worker {
     extensions: &'static [&'static str],
     rules: Option<&'static (dyn DatabaseRules + Sync)>,
     patience: Duration,
+    /// File types that are not text, when the worker needs all files at once.
+    projects: Option<&'static [&'static str]>,
     environment: Vec<(OsString, OsString)>,
 }
 
@@ -103,8 +113,15 @@ impl Worker {
             extensions,
             rules,
             patience,
+            projects: None,
             environment: Vec::new(),
         }
+    }
+
+    /// The worker needs the files of all sources at once, and opens `binaries` itself.
+    pub fn projects(mut self, binaries: &'static [&'static str]) -> Self {
+        self.projects = Some(binaries);
+        self
     }
 
     pub fn env(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
@@ -156,6 +173,8 @@ impl Worker {
                 id,
                 language: self.language,
                 database_kind: self.database_kind(),
+                source: &unit.source,
+                path: unit.path.as_deref().and_then(|p| p.to_str()),
                 file: &unit.file,
                 parameters: &unit.parameters,
                 text: &unit.text,
@@ -231,6 +250,14 @@ impl SourceAnalyzer for Worker {
         self.rules.map(|rules| rules as &dyn DatabaseRules)
     }
 
+    fn needs_all_files(&self) -> bool {
+        self.projects.is_some()
+    }
+
+    fn binaries(&self) -> &[&str] {
+        self.projects.unwrap_or_default()
+    }
+
     /// Starts one process per batch, so nothing remains between scans.
     fn analyze(&self, units: &[Unit]) -> Result<Vec<Analysis>> {
         if units.is_empty() {
@@ -288,6 +315,29 @@ impl SourceAnalyzer for Worker {
             },
         }
     }
+}
+
+/// Never searches the current folder or PATH, so a scanned project cannot supply it.
+///
+/// Without a worker the scan continues and reports gaps. A wrong setting is an error
+/// instead: such a snapshot would replace a complete one because of a typo.
+pub(crate) fn find(variable: &str, name: &str) -> Result<std::result::Result<PathBuf, String>> {
+    if let Some(path) = env::var_os(variable).filter(|v| !v.is_empty()) {
+        let found = PathBuf::from(&path).canonicalize().ok();
+        return match found.filter(|path| path.is_file()) {
+            Some(path) => Ok(Ok(nex_core::plain(&path))),
+            None => Err(Error::new(
+                "worker_not_found",
+                format!("{variable} is {path:?}, which is not a file; nothing was scanned"),
+            )),
+        };
+    }
+    let name = format!("{name}{EXE_SUFFIX}");
+    Ok(env::current_exe()
+        .ok()
+        .map(|nex| nex.with_file_name(&name))
+        .filter(|path| path.is_file())
+        .ok_or_else(|| format!("{name} is not next to nex and {variable} is not set")))
 }
 
 /// Never outlives the batch.

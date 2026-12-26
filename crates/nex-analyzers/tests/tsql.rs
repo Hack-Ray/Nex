@@ -17,7 +17,7 @@ fn analyze(texts: &[&str]) -> Vec<Analysis> {
         .map(|text| Unit {
             file: "sample.sql".into(),
             text: (*text).into(),
-            parameters: String::new(),
+            ..Unit::default()
         })
         .collect();
     let worker = worker();
@@ -335,7 +335,7 @@ fn batches_and_errors_keep_the_rest_and_the_lines() {
             "CREATE TABLE dbo.a (i int)\nGO\nCREATE PROC dbo.bad AS SELECT FORM x WHERE\nGO\nSELECT * FROM dbo.a",
             &[
                 "1 define table dbo.a",
-                "4 - ? parse_error: syntax error 46010; this batch is not analyzed",
+                "4 - ? parse_error: syntax error 46010; this part is not analyzed",
                 "5 - READS dbo.a",
             ],
         ),
@@ -374,7 +374,7 @@ CREATE TABLE dbo.Events(i int)";
         script,
         &[
             "3 define table Shop/dbo.Orders",
-            "5 - ? parse_error: syntax error 46010; this batch is not analyzed",
+            "5 - ? parse_error: syntax error 46010; this part is not analyzed",
             "7 - ? unknown_database: the current database is unknown after a skipped batch with USE",
             "9 - ? unknown_database: the current database is unknown after a skipped batch with USE",
             "11 define table Archive/dbo.Audit",
@@ -386,13 +386,29 @@ CREATE TABLE dbo.Events(i int)";
 
 #[test]
 #[ignore = "needs the .NET worker"]
+fn given_a_sqlcmd_suffix_then_the_partial_database_name_is_not_used() {
+    let script = "USE Shop\nGO\nUSE Shop_$(Env)\nGO\nCREATE TABLE dbo.Orders(i int)";
+    let result = &analyze(&[script])[0];
+    assert!(result.definitions.is_empty());
+    assert!(result
+        .findings
+        .iter()
+        .any(|finding| finding.code == "parse_error" && finding.line == 3));
+    assert!(result
+        .findings
+        .iter()
+        .any(|finding| finding.code == "unknown_database" && finding.line == 5));
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
 fn missing_go_retains_the_parser_error_location() {
     let script = "USE Shop\nGO\nCREATE TABLE dbo.K(i int)\nGO\nSET NOCOUNT ON\nCREATE PROC dbo.P AS SELECT * FROM dbo.K";
     let result = &analyze(&[script])[0];
     assert!(result.findings.iter().any(|finding| {
         finding.code == "parse_error"
             && finding.line == 6
-            && finding.detail == "syntax error 46010; the entire file is not analyzed"
+            && finding.detail == "syntax error 46010; this SQL input is not analyzed"
     }));
     assert!(result.definitions.is_empty());
     assert!(result.references.is_empty());
@@ -431,7 +447,7 @@ fn given_use_only_in_comments_or_literals_then_an_error_keeps_the_database() {
     expect(&[(
         script,
         &[
-            "4 - ? parse_error: syntax error 46010; this batch is not analyzed",
+            "4 - ? parse_error: syntax error 46010; this part is not analyzed",
             "5 - READS Shop/dbo.Orders",
         ],
     )]);
@@ -444,6 +460,7 @@ fn parameters_of_other_drivers_are_reported() {
         file: "Shop.cs".into(),
         text: "UPDATE dbo.a SET x = @x".into(),
         parameters: parameters.into(),
+        ..Unit::default()
     };
     let results = worker().analyze(&[unit("@name"), unit("%s")]).unwrap();
     assert_eq!(describe(&results[0]), ["1 - WRITES dbo.a"]);
@@ -485,7 +502,7 @@ fn syntax_errors_never_quote_the_script() {
         "SELECT 1\nEXEC dbo.Login N'password={}",
         "x".repeat(100_000)
     );
-    let file = "; the entire file is not analyzed";
+    let file = "; this SQL input is not analyzed";
     let cases = [
         (script.as_str(), file),
         ("CREATE TABLE dbo.T(i int)\nGO\nSELECT 'secret_word", file),

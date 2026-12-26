@@ -70,6 +70,75 @@ fn given_published_graph_when_querying_from_child_then_show_only_resolved_eviden
 }
 
 #[test]
+fn code_is_found_by_the_end_of_its_name() {
+    let root = env::temp_dir().join(format!("nex-query-short-{}", process::id()));
+    fs::create_dir_all(root.join(".git")).unwrap();
+    init(&root, &[]).unwrap();
+    let method = |package, name| Object::packaged("local", "cs", "method", package, name);
+    let caller = method("App", "App.Checkout.Submit");
+    let mut graph = Graph::default();
+    for target in [
+        method("Shop", "Shop.Order.Save(Shop.Item,System.Int32)"),
+        method("Shop", "Shop.Order.Load(Shop.Item)"),
+        method("Shop", "Shop.Order.Load"),
+        method("Copy", "Shop.Order.Load"),
+        method("Shop", "Shop.PreOrder.Peek"),
+        Object::code("local", "cs", "library", "libs/Shop.dll"),
+    ] {
+        graph.edges.push(Edge {
+            from: caller.id(),
+            to: target.id(),
+            kind: "CALLS".into(),
+            file: "a.cs".into(),
+            line: 1,
+        });
+        graph.objects.push(target);
+    }
+    graph.objects.push(caller);
+    publish(&root, &graph, || false).unwrap().unwrap();
+    let refs = |name: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_nex"))
+            .current_dir(&root)
+            .args(["refs", name])
+            .output()
+            .unwrap();
+        let error = String::from_utf8(out.stderr).unwrap();
+        out.status
+            .success()
+            .then_some(out.stdout.len())
+            .ok_or(error)
+    };
+    for name in [
+        "Order.Save",
+        "Save",
+        "local::Shop.Order.Save",
+        "Order.Save(Shop.Item,System.Int32)",
+        "Shop.dll",
+        r"libs\Shop.dll",
+        "local::libs/Shop.dll",
+    ] {
+        assert!(refs(name).unwrap() > 0, "{name}");
+    }
+    for name in [
+        "ave",
+        "Order.Peek",
+        "hop.dll",
+        "db::Order.Save",
+        "Save(Shop",
+    ] {
+        assert!(refs(name).unwrap_err().contains("unknown object"), "{name}");
+    }
+    let error = refs("Order.Load").unwrap_err();
+    for package in [
+        "Copy:Shop.Order.Load\n",
+        "Shop:Shop.Order.Load(Shop.Item)\n",
+    ] {
+        assert!(error.contains(package), "{error}");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn database_lookup_uses_snapshot_rules_and_workspace_alias() {
     struct Rules(bool);
     impl nex_core::DatabaseRules for Rules {

@@ -21,10 +21,11 @@ fn main() {
     if let Ok(mode) = env::var(MODE) {
         return behave(&mode);
     }
-    let tests: [(&str, fn()); 5] = [
+    let tests: [(&str, fn()); 6] = [
         ("healthy_worker_passes_the_contract", healthy),
         ("large_batches_do_not_block_the_pipes", large_batches),
         ("failures_keep_the_last_snapshot", failures),
+        ("projects_come_with_their_places", projects),
         ("silent_worker_is_stopped", silent_worker_is_stopped),
         ("program_that_cannot_start_fails_the_scan", cannot_start),
     ];
@@ -108,6 +109,20 @@ fn behave(mode: &str) {
         }
         count += 1;
         let mut result = answer(&request);
+        if mode == "projects" {
+            let path = PathBuf::from(request["path"].as_str().unwrap());
+            assert!(path.is_absolute() && request["source"] != "");
+            let (file, text) = (&request["file"], &request["text"]);
+            let size = fs::read(path).unwrap().len();
+            result["references"] = json!([]);
+            result["definitions"] = json!([{
+                "from": null, "kind": "table", "database": null, "schema": null, "line": 1,
+                "name": format!("{file} {text} {size}"), "partial": false
+            }]);
+        } else {
+            // Nothing to misuse for the others.
+            assert!(request["path"].is_null() && request["source"].is_null());
+        }
         match mode {
             "crash" => process::abort(),
             "early_success" => process::exit(0),
@@ -195,7 +210,7 @@ fn large_batches() {
         .map(|i| Unit {
             file: format!("{i}.sql"),
             text: "reads some_table\r\n".repeat(400) + "table é\u{2028}\t\"'\\",
-            parameters: String::new(),
+            ..Unit::default()
         })
         .collect();
     let results = worker("chatty", LONG).analyze(&units).unwrap();
@@ -242,6 +257,34 @@ fn failures() {
     fs::write(sandbox.0.join("b.sql"), "reads Orders\n").unwrap();
     let next = sandbox.scan(worker("healthy", LONG)).unwrap();
     assert_eq!((next.snapshot, next.edges), (report.snapshot + 1, 2));
+}
+
+/// One process gets the files of all sources, and reads what is not text on its own.
+fn projects() {
+    let sandbox = Sandbox::new("projects");
+    fs::remove_file(sandbox.0.join("b.sql")).unwrap();
+    fs::write(sandbox.0.join("c.bin"), b"\xFF\0\xFE").unwrap();
+    let program = env::current_exe().unwrap();
+    let extensions = &[".sql", ".bin"];
+    let worker = Worker::new(program, "tsql", extensions, Some(&SqlServer), LONG)
+        .projects(&[".bin"])
+        .env(MODE, "projects");
+    let report = sandbox.scan(worker).unwrap();
+    assert!(report.gaps.is_empty(), "{:?}", report.gaps);
+    let graph = latest_graph(&sandbox.0).unwrap();
+    let names = format!("{graph:?}");
+    for name in [
+        r#""a.sql" "table Orders\nreads Orders\n" 26"#,
+        r#""c.bin" "" 3"#,
+    ] {
+        let name = format!("{:?}", name.to_lowercase());
+        assert!(
+            names.contains(name.trim_matches('"')),
+            "{name} not in {names}"
+        );
+    }
+    let folder = sandbox.0.file_name().unwrap().to_str().unwrap();
+    assert!(!names.contains(folder), "{names}");
 }
 
 fn silent_worker_is_stopped() {

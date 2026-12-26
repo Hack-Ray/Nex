@@ -1,5 +1,7 @@
 use nex_core::resolve::{parse_object, split_alias};
-use nex_core::{config::Config, latest_graph, printable, workspace::Workspace, Graph, Query};
+use nex_core::{
+    config::Config, latest_graph, printable, workspace::Workspace, Graph, Object, Query,
+};
 use std::{env, ffi::OsString, io};
 
 fn usage() -> io::Error {
@@ -9,7 +11,26 @@ fn usage() -> io::Error {
     )
 }
 
+/// Candidates listed for an ambiguous name.
+const SHOWN: usize = 10;
+
+/// The end of a longer name: `Order.Save` for `Shop.Order.Save(Shop.Item)`, or `a.dll` for
+/// `libs/a.dll`.
+fn is_short(object: &Object, name: &str) -> bool {
+    let is_path = matches!(object.kind.as_str(), "file" | "project" | "library");
+    let ends = |full: &str, name: &str, separator: char| {
+        full.strip_suffix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with(separator))
+    };
+    if is_path {
+        return ends(&object.name, &name.replace('\\', "/"), '/');
+    }
+    let without_parameters = object.name.split('(').next().unwrap_or_default();
+    ends(&object.name, name, '.') || ends(without_parameters, name, '.')
+}
+
 /// Accepts a full ID or `[alias::][schema.]name`, written like in `nex_core::resolve`.
+/// Code can also be named by the end of its name.
 fn resolve(graph: &Graph, config: &Config, value: &str) -> io::Result<String> {
     if graph.objects.iter().any(|o| o.id() == value) {
         return Ok(value.to_owned());
@@ -19,8 +40,9 @@ fn resolve(graph: &Graph, config: &Config, value: &str) -> io::Result<String> {
         Err(_) => (None, value),
     };
     let database = parse_object(name);
-    let mut matches = graph.objects.iter().filter(|o| {
-        let here = source.is_none_or(|source| o.source == source);
+    let here = |o: &&Object| source.is_none_or(|source| o.source == source);
+    let exact = graph.objects.iter().filter(|o| {
+        let here = here(o);
         if o.database_kind.is_empty() {
             // Names in code may contain `::` themselves.
             return o.name == value || (here && o.name == name);
@@ -29,19 +51,29 @@ fn resolve(graph: &Graph, config: &Config, value: &str) -> io::Result<String> {
             |(schema, name): &(Option<String>, String)| o.matches_name(schema.as_deref(), name);
         here && database.as_ref().is_some_and(named)
     });
-    let Some(object) = matches.next() else {
+    let mut matches: Vec<_> = exact.collect();
+    if matches.is_empty() {
+        let code = graph.objects.iter().filter(|o| o.database_kind.is_empty());
+        let short = |o: &&Object| is_short(o, value) || (here(o) && is_short(o, name));
+        matches = code.filter(short).collect();
+    }
+    if matches.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("unknown object {value:?}; use [alias::][schema.]name and write [a.b] for a name that contains a dot"),
         ));
-    };
-    if matches.next().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "ambiguous object, specify its full ID",
-        ));
     }
-    Ok(object.id())
+    if matches.len() > 1 {
+        let mut message = "ambiguous object, specify its full ID".to_owned();
+        for object in matches.iter().take(SHOWN) {
+            message += &format!("\n  {}", printable(&object.id()));
+        }
+        if matches.len() > SHOWN {
+            message += &format!("\n  ... {} more", matches.len() - SHOWN);
+        }
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+    }
+    Ok(matches[0].id())
 }
 
 pub fn run(command: &str, args: &[OsString]) -> io::Result<()> {
