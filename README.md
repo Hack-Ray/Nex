@@ -47,7 +47,11 @@ db  /work/Database  [external]
 
 ### 掃描（已可使用）
 
-`nex scan` 分析所有來源的 SQL Server 腳本與 C# 專案。不連線資料庫，不執行 SQL，也不建置專案。解析由兩個 .NET 程式負責，需要 .NET 8 SDK 建置，目前還沒有放進安裝套件：
+`nex scan` 分析所有來源的 SQL Server 腳本與 C# 專案。不連線資料庫，不執行 SQL，也不建置專案。解析由兩個 .NET 程式負責。它們和 .NET 執行環境都在[安裝套件](#安裝與解除安裝)中，安裝後不必設定，也不必另裝 .NET。
+
+##### 自行建置分析程式
+
+開發 nex 時需要 .NET 8 SDK：
 
 ```sh
 dotnet build workers/Nex.SqlServer --configuration Release --output target/sql-worker
@@ -63,7 +67,9 @@ $env:NEX_SQL_WORKER = "$PWD\target\sql-worker\nex-sql-worker.exe"
 $env:NEX_CSHARP_WORKER = "$PWD\target\csharp-worker\nex-csharp-worker.exe"
 ```
 
-沒有設定時，nex 會找自己旁邊的同名程式。設定完成後執行：
+沒有設定時，nex 使用安裝套件中的程式，或自己旁邊的同名程式。nex 與這兩個程式的版本都來自根目錄的 `Cargo.toml`，版本不相符時掃描會失敗，不發布快照。修改版本後三者都要重新建置，安裝正式版後請移除這兩個環境變數。
+
+##### 執行掃描
 
 ```sh
 nex scan
@@ -175,14 +181,17 @@ curl -fsSL https://github.com/Hack-Ray/Nex/releases/latest/download/install.sh |
 curl -fsSL https://github.com/Hack-Ray/Nex/releases/latest/download/uninstall.sh | sh
 ```
 
-- 安裝位置是 Windows 的 `%LOCALAPPDATA%\Nex\bin`（自動加入使用者 PATH），以及 Linux 的 `~/.local/bin`。
-- 安裝前會核對 SHA-256，不符就停止，既有版本不受影響。
-- 解除安裝會移除程式與 PATH 設定。各專案的 `.nex/` 和 XScanner 都會保留。
+- 套件包含 nex、SQL Server 與 C# 的分析程式，以及兩者共用的 .NET 8 執行環境。下載約 40 MB，安裝後約 90 MB。
+- Windows 安裝在 `%LOCALAPPDATA%\Nex`，並將其中的 `bin` 加入使用者 PATH。Linux 安裝在 `~/.local/share/nex`，指令是 `~/.local/bin/nex` 連結。兩處的 `versions` 資料夾由安裝程式管理，更新時會整個換掉，請勿放入自己的檔案。
+- 安裝前會核對 SHA-256。下載、解壓縮或替換失敗時，既有版本仍可使用。更新前請先等執行中的掃描結束。
+- 解除安裝會移除程式、分析程式、執行環境與 PATH 設定。各專案的 `.nex/`、XScanner 和其他檔案都會保留。
 - 指定版本時先設定 `NEX_VERSION`，例如 `v0.1.0`。離線安裝時將 `NEX_DIST` 指向放有壓縮檔與 `SHA256SUMS` 的資料夾，再執行下載好的安裝腳本。
+- 掃描的系統需求與 .NET 8 相同。Windows 需要 Windows 10 1607 或 Windows Server 2012 以上。Linux 需要 glibc 2.23 以上、libstdc++ 與 OpenSSL（`libssl`），不需要 ICU。Alpine 等使用 musl 的系統無法掃描，其他指令不受影響。
+- .NET、Roslyn、ScriptDom 的授權聲明在安裝資料夾的 `licenses`。
 
 ### 發布新版
 
-1. 更新 `crates/nex-cli/Cargo.toml` 的版本並合併到 `master`。
+1. 更新根目錄 `Cargo.toml` 的版本並合併到 `master`。nex 與分析程式都使用這個版本。
 2. 推送同版本的 tag，例如 `v0.1.0`。GitHub Actions 會建置、測試安裝流程，並建立草稿 Release。
 3. 在 GitHub 檢查草稿後按下發布，安裝指令才會取得新版。
 
