@@ -1,3 +1,5 @@
+mod commands;
+
 use nex_core::{Analyzer, InitReport};
 use std::{env, io, process::ExitCode};
 
@@ -21,8 +23,42 @@ fn run(args: &[std::ffi::OsString]) -> io::Result<InitReport> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    let command = args.iter().find(|arg| *arg != "--json");
+    if command.is_some_and(|command| command == "init") {
+        init(&args)
+    } else {
+        workspace(&args)
+    }
+}
+
+fn workspace(args: &[std::ffi::OsString]) -> ExitCode {
+    let json = commands::wants_json(args);
+    let result = env::current_dir()
+        .map_err(Into::into)
+        .and_then(|cwd| commands::run(args, &cwd));
+    match result {
+        Ok(report) => {
+            println!("{}", if json { report.json } else { report.text });
+            if report.success {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(error) => {
+            if json {
+                let body = serde_json::json!({ "error": error.code, "message": error.message });
+                println!("{body}");
+            }
+            eprintln!("nex: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn init(args: &[std::ffi::OsString]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
-    match run(&args) {
+    match run(args) {
         Ok(report) => {
             let status = if report.analyzers_run == 0 {
                 "unavailable"
@@ -40,7 +76,8 @@ fn main() -> ExitCode {
                 } else {
                     "Reused"
                 };
-                println!("{action} {}\nAnalyzers: {status}", report.root.display());
+                let root = nex_core::plain(&report.root);
+                println!("{action} {}\nAnalyzers: {status}", root.display());
             }
             ExitCode::SUCCESS
         }
