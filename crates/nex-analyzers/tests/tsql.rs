@@ -398,21 +398,29 @@ fn syntax_errors_never_quote_the_script() {
         "SELECT 1\nEXEC dbo.Login N'password={}",
         "x".repeat(100_000)
     );
-    let texts = [
-        script.as_str(),
-        "SELECT 1 FROM secret_word secret_word secret_word",
-        "SELECT ' secret_word",
-        "SELECT [secret_word",
-        "/* secret_word",
+    let file = "; the entire file is not analyzed";
+    let cases = [
+        (script.as_str(), file),
+        (
+            "SELECT 1 FROM secret_word secret_word secret_word",
+            "; this part is not analyzed",
+        ),
+        ("CREATE TABLE dbo.T(i int)\nGO\nSELECT 'secret_word", file),
+        ("SELECT * FROM dbo.T\nGO\nSELECT [secret_word", file),
+        ("SELECT * FROM dbo.T\nGO\nSELECT \"secret_word", file),
+        ("SELECT * FROM dbo.T\nGO\n/* secret_word", file),
     ];
-    for (text, result) in texts.iter().zip(analyze(&texts)) {
+    let texts: Vec<_> = cases.iter().map(|(text, _)| *text).collect();
+    for ((text, scope), result) in cases.into_iter().zip(analyze(&texts)) {
+        assert!(result.definitions.is_empty());
+        assert!(result.references.is_empty());
         assert!(!result.findings.is_empty(), "{:.60}", text);
         for finding in &result.findings {
             assert_eq!(finding.code, "parse_error");
             let detail = &finding.detail;
             let number = detail
                 .strip_prefix("syntax error ")
-                .and_then(|d| d.strip_suffix("; this part is not analyzed"));
+                .and_then(|d| d.strip_suffix(scope));
             assert!(
                 number.is_some_and(|n| n.parse::<u32>().is_ok()),
                 "{detail:.200}"

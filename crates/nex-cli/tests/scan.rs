@@ -250,7 +250,7 @@ fn real_worker_keeps_databases_schemas_and_modules_apart() {
         (
             "broken.sql",
             "parse_error",
-            "syntax error 46030; this part is not analyzed",
+            "syntax error 46030; the entire file is not analyzed",
         ),
         ("control.sql", "not_found", "dbo.[c\n\u{1b}]"),
         (

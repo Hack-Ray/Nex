@@ -45,9 +45,17 @@ internal static partial class TSqlAnalyzer
         text = RepeatedBatch().Replace(text, m => m.Groups[1].Value + new string(' ', m.Groups[2].Length));
         var parser = new TSql160Parser(initialQuotedIdentifiers: true);
         using var reader = new StringReader(text);
-        var script = parser.Parse(reader, out var errors);
+        // An unterminated token prevents ScriptDom from parsing even earlier batches.
+        // Neither lexer nor parser messages are safe to quote.
+        var tokens = parser.GetTokenStream(reader, out var lexicalErrors);
+        if (lexicalErrors.Count != 0)
+        {
+            foreach (var error in lexicalErrors)
+                walker.Report("parse_error", $"syntax error {error.Number}; the entire file is not analyzed", error.Line);
+            return;
+        }
+        var script = parser.Parse(tokens, out var errors);
         // The parser leaves out what it cannot read and continues with the next batch.
-        // Its messages quote the text, sometimes all of it, so only their number is kept.
         foreach (var error in errors)
             walker.Report("parse_error", $"syntax error {error.Number}; this part is not analyzed", error.Line);
         script?.Accept(walker);
