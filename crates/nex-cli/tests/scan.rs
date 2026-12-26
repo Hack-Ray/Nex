@@ -203,6 +203,36 @@ fn real_worker_finds_the_writer_of_a_table() {
     assert_eq!(refs(&["refs", "Audit"]).len(), 1);
 }
 
+#[test]
+#[ignore = "needs the .NET worker"]
+fn given_a_failed_use_then_scan_reports_a_gap_instead_of_a_false_read() {
+    let worker = env::var(WORKER).expect("set NEX_SQL_WORKER to the built worker");
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "Client/a.sql",
+        "USE Shop\nGO\nCREATE TABLE dbo.Orders(i int)\nGO\nUSE $(Arch)\nGO\nCREATE TABLE dbo.Log(i int)",
+    );
+    sandbox.write(
+        "Client/p.sql",
+        "USE Shop\nGO\nCREATE PROC dbo.P AS SELECT * FROM Shop.dbo.Log",
+    );
+    let json = sandbox.ok(&["scan", "--json"], Some(&worker));
+    assert!(!json.contains("Arch"));
+    let report: Value = serde_json::from_str(&json).unwrap();
+    let gaps = report["gaps"].as_array().unwrap();
+    let gap = |file: &str, line: u32, code: &str| {
+        gaps.iter()
+            .any(|g| g["file"] == file && g["line"] == line && g["code"] == code)
+    };
+    assert!(gap("a.sql", 5, "parse_error"));
+    assert!(gap("a.sql", 7, "unknown_database"));
+    assert!(gap("p.sql", 3, "not_found"));
+    assert!(sandbox.ok(&["deps", "dbo.P"], None).is_empty());
+    let refs = sandbox.run(&["refs", "dbo.Log"], None);
+    assert!(!refs.status.success());
+    assert!(String::from_utf8_lossy(&refs.stderr).contains("unknown object"));
+}
+
 /// Scripts that once gave wrong relations or stopped the scan.
 #[test]
 #[ignore = "needs the .NET worker"]
