@@ -42,7 +42,7 @@ pub fn init(start: &Path, analyzers: &[&dyn Analyzer]) -> io::Result<InitReport>
     let root = find_root(start)?;
     if root
         .components()
-        .any(|c| c.as_os_str().eq_ignore_ascii_case(".xscanner".as_ref()))
+        .any(|c| c.as_os_str().eq_ignore_ascii_case(".xscanner"))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

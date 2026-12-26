@@ -5,19 +5,12 @@ use std::{env, io, process::ExitCode};
 const ANALYZERS: &[&dyn Analyzer] = &[];
 
 fn run(args: &[std::ffi::OsString]) -> io::Result<InitReport> {
-    let mut command = false;
-    let mut json = false;
-    for arg in args {
-        if arg == "init" && !command {
-            command = true;
-        } else if arg == "--json" && !json {
-            json = true;
-        } else {
-            command = false;
-            break;
-        }
-    }
-    if !command {
+    let valid = match args {
+        [command] => command == "init",
+        [a, b] => (a == "init" && b == "--json") || (a == "--json" && b == "init"),
+        _ => false,
+    };
+    if !valid {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Usage: nex init [--json]",
