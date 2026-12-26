@@ -88,6 +88,22 @@ fn given_workers_of_this_version_then_scan_starts_them() {
     sandbox.fails(&sandbox.nex(), "worker_failed");
 }
 
+/// An update deletes the folder of the old version. A scan that starts at that moment must not
+/// take the files for ones that nex has no worker for.
+#[test]
+fn given_nex_in_a_folder_of_versions_without_workers_then_scan_fails() {
+    let sandbox = Sandbox::new("alone");
+    let folder = sandbox.0.join("Nex/versions/nex.abc123");
+    fs::create_dir_all(&folder).unwrap();
+    let nex = folder.join(sandbox.nex().file_name().unwrap());
+    fs::copy(sandbox.nex(), &nex).unwrap();
+    let message = sandbox.fails(&nex, "worker_not_found");
+    assert!(message.contains("nex-sql-worker"), "{message}");
+    sandbox.place("nex-sql-worker", "versions/nex.abc123");
+    let message = sandbox.fails(&nex, "worker_not_found");
+    assert!(message.contains("nex-csharp-worker"), "{message}");
+}
+
 /// The Linux installer puts such a link in `~/.local/bin`.
 #[cfg(unix)]
 #[test]

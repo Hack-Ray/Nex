@@ -31,7 +31,9 @@ internal static class Host
             }
             catch (Exception error)
             {
-                Console.Error.WriteLine($"{name}: {error.Message}");
+                Console.Error.WriteLine(OwnFiles.IsFailure(error)
+                    ? $"{name}: a library that belongs to nex cannot be loaded; if this stays, install nex again\n{error.GetBaseException().Message}"
+                    : $"{name}: {error.Message}");
             }
         }, StackBytes);
         thread.Start();
@@ -91,6 +93,8 @@ internal static class Host
             Send(result);
             sent++;
         }
+        // nex publishes nothing without this last message.
+        OwnFiles.Check();
         Send(new End("end", sent));
     }
 }

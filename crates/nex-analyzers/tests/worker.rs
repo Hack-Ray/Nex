@@ -17,12 +17,13 @@ use std::{env, fs, process, thread};
 const MODE: &str = "NEX_TEST_WORKER_MODE";
 const STARTED: &str = "NEX_TEST_WORKER_STARTED";
 const RELEASE: &str = "NEX_TEST_WORKER_RELEASE";
+const UPDATED: &str = "NEX_TEST_WORKER_UPDATED";
 
 fn main() {
     if let Ok(mode) = env::var(MODE) {
         return behave(&mode);
     }
-    let tests: [(&str, fn()); 8] = [
+    let tests: [(&str, fn()); 12] = [
         ("healthy_worker_passes_the_contract", healthy),
         ("large_batches_do_not_block_the_pipes", large_batches),
         ("failures_keep_the_last_snapshot", failures),
@@ -31,6 +32,13 @@ fn main() {
         ("silent_worker_is_stopped", silent_worker_is_stopped),
         ("program_that_cannot_start_fails_the_scan", cannot_start),
         ("worker_of_another_release_is_rejected", other_release),
+        (
+            "worker_that_changes_meanwhile_fails_the_scan",
+            changing_worker,
+        ),
+        ("installed_worker_is_kept_while_it_is_in_use", kept_in_use),
+        ("only_the_dotnet_of_a_worker_counts", own_runtime),
+        ("abort_names_what_the_system_needs", abort_hint),
     ];
     for (name, test) in tests {
         test();
@@ -149,6 +157,14 @@ fn behave(mode: &str) {
             _ => {}
         }
         say(&result.to_string());
+    }
+    // What an update or removal does to the files of a running worker.
+    if let Some(library) = env::var_os(UPDATED) {
+        match mode {
+            "replaced" => fs::write(library, "new").unwrap(),
+            "removed" => fs::remove_file(library).unwrap(),
+            _ => {}
+        }
     }
     if mode == "wrong_count" {
         count += 1;
@@ -400,4 +416,90 @@ fn other_release() {
     }
     let next = sandbox.scan(mine().env(RELEASE, "1.2.3")).unwrap();
     assert_eq!((next.snapshot, next.edges), (report.snapshot + 1, 2));
+}
+
+/// The worker notices nothing and reports success.
+fn changing_worker() {
+    let sandbox = Sandbox::new("changing");
+    let folder = sandbox.0.join("worker");
+    fs::create_dir(&folder).unwrap();
+    let program = folder.join(format!("program{}", env::consts::EXE_SUFFIX));
+    fs::copy(env::current_exe().unwrap(), &program).unwrap();
+    let library = folder.join("parser.dll");
+    fs::write(&library, "old").unwrap();
+    let scan = |mode: &str| {
+        let worker = Worker::new(program.clone(), "tsql", &[".sql"], Some(&SqlServer), LONG);
+        sandbox.scan(worker.env(MODE, mode).env(UPDATED, &library))
+    };
+    let first = scan("healthy").unwrap();
+    let before = latest_graph(&sandbox.0).unwrap();
+    for mode in ["replaced", "removed"] {
+        fs::write(&library, "old").unwrap();
+        for _ in 0..2 {
+            let error = scan(mode).unwrap_err();
+            assert_eq!(error.code, "analyzer_changed", "{mode}: {error}");
+            assert_eq!(latest_graph(&sandbox.0).unwrap(), before, "{mode}");
+            fs::write(&library, "old").unwrap();
+        }
+    }
+    // Neither did they leave anything for the next scan.
+    let next = scan("healthy").unwrap();
+    assert_eq!(next.snapshot, first.snapshot + 1);
+    assert_eq!(
+        (next.analyzers[0].analyzed, next.analyzers[0].reused),
+        (0, 2)
+    );
+}
+
+fn kept_in_use() {
+    let sandbox = Sandbox::new("in-use");
+    let program = sandbox.0.join("program");
+    let version = sandbox.0.join("VERSION");
+    fs::write(&version, "1").unwrap();
+    let can_remove = || fs::File::open(&version).unwrap().try_lock().is_ok();
+    assert!(can_remove());
+    let new = || sql_server(program.clone());
+    let workers = [new(), new()];
+    assert!(!can_remove());
+    drop(workers);
+    assert!(can_remove());
+}
+
+/// Installing another .NET must not cause a new analysis where the worker never uses it.
+fn own_runtime() {
+    let sandbox = Sandbox::new("runtime");
+    let dotnet = sandbox.0.join("dotnet");
+    fs::create_dir_all(dotnet.join("shared/Microsoft.NETCore.App/99.0.0")).unwrap();
+    let program = sandbox.0.join("program");
+    fs::write(&program, "").unwrap();
+    let saved = env::var_os("DOTNET_ROOT");
+    let identities = || {
+        env::remove_var("DOTNET_ROOT");
+        let before = sql_server(program.clone()).identity().unwrap();
+        env::set_var("DOTNET_ROOT", &dotnet);
+        (before, sql_server(program.clone()).identity().unwrap())
+    };
+    let (before, after) = identities();
+    assert_ne!(before, after);
+    for runtime in ["coreclr.dll", "libcoreclr.so"] {
+        fs::write(sandbox.0.join(runtime), "").unwrap();
+        let (before, after) = identities();
+        assert_eq!(before, after, "{runtime}");
+        fs::remove_file(sandbox.0.join(runtime)).unwrap();
+    }
+    match saved {
+        Some(value) => env::set_var("DOTNET_ROOT", value),
+        None => env::remove_var("DOTNET_ROOT"),
+    }
+}
+
+/// .NET aborts when it does not find OpenSSL.
+fn abort_hint() {
+    let sandbox = Sandbox::new("abort");
+    let message = |mode| sandbox.scan(worker(mode, LONG)).unwrap_err().message;
+    assert_eq!(
+        message("crash").contains("libssl"),
+        cfg!(target_os = "linux")
+    );
+    assert!(!message("exit_at_once").contains("libssl"));
 }

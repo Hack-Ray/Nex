@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::env::{self, consts::EXE_SUFFIX};
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -110,6 +110,19 @@ pub struct Worker {
     projects: Option<&'static [&'static str]>,
     environment: Vec<(OsString, OsString)>,
     release: Option<&'static str>,
+    /// Tells `scripts/nex/install.sh` and `uninstall.sh` not to delete an installed worker as
+    /// long as this process may start it. They lock the same file exclusively. Windows keeps
+    /// folders with open files anyway.
+    _in_use: Option<File>,
+}
+
+/// Beside every installed worker.
+const INSTALLED: &str = "VERSION";
+
+/// Without a lock the scan still notices when the worker goes away, but fails then.
+fn hold(program: &Path) -> Option<File> {
+    let file = File::open(program.with_file_name(INSTALLED)).ok()?;
+    file.try_lock_shared().is_ok().then_some(file)
 }
 
 impl Worker {
@@ -123,6 +136,7 @@ impl Worker {
         patience: Duration,
     ) -> Self {
         Self {
+            _in_use: hold(&program),
             program,
             language,
             extensions,
@@ -294,9 +308,14 @@ impl SourceAnalyzer for Worker {
 
     /// The program, its libraries and settings, and the .NET that runs it.
     fn identity(&self) -> Option<String> {
+        let folder = self.program.parent()?;
+        // An installed worker brings its .NET and ignores all others.
+        let own_runtime = ["coreclr.dll", "libcoreclr.so"]
+            .iter()
+            .any(|name| folder.join(name).is_file());
         let mut all = Fingerprint::new("worker").with(PROTOCOL.to_string());
         let mut files = vec![self.program.clone()];
-        for entry in fs::read_dir(self.program.parent()?).ok()? {
+        for entry in fs::read_dir(folder).ok()? {
             let path = entry.ok()?.path();
             let is_part = |e: &OsStr| {
                 ["dll", "json", "so"]
@@ -315,14 +334,18 @@ impl SourceAnalyzer for Worker {
         let mut settings = self.environment.clone();
         settings.extend(env::vars_os().filter(|(name, _)| {
             let name = name.to_string_lossy().to_uppercase();
-            name.starts_with("DOTNET_") || name.starts_with("COMPLUS_")
+            let is_place = name.starts_with("DOTNET_ROOT");
+            (name.starts_with("DOTNET_") || name.starts_with("COMPLUS_"))
+                && !(own_runtime && is_place)
         }));
         settings.sort();
         for (name, value) in settings {
             all.add(name.as_encoded_bytes());
             all.add(value.as_encoded_bytes());
         }
-        runtimes().iter().for_each(|version| all.add(version));
+        if !own_runtime {
+            runtimes().iter().for_each(|version| all.add(version));
+        }
         Some(all.finish())
     }
 
@@ -368,14 +391,15 @@ impl SourceAnalyzer for Worker {
             Err(_) => self.patience.min(Duration::from_millis(500)),
         };
         let status = process.wait(patience)?;
+        let hint = status.map_or("", needs);
         match (received, status) {
             (Err(reason), Some(status)) if !status.success() => {
-                Err(self.failed(format!("{reason} ({status})")))
+                Err(self.failed(format!("{reason} ({status}){hint}")))
             }
             (Err(reason), _) => Err(self.failed(reason)),
             (Ok(_), None) => Err(self.failed("did not exit")),
             (Ok(_), Some(status)) if !status.success() => {
-                Err(self.failed(format!("failed at the end ({status})")))
+                Err(self.failed(format!("failed at the end ({status}){hint}")))
             }
             (Ok(results), Some(_)) => match written.recv_timeout(self.patience) {
                 Ok(Ok(())) => Ok(results),
@@ -383,6 +407,20 @@ impl SourceAnalyzer for Worker {
             },
         }
     }
+}
+
+/// .NET ends like this without a library of the system, and says on stderr which one.
+fn needs(status: ExitStatus) -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        // An abort, also as a shell reports it, and a program whose libraries are not found.
+        if status.signal() == Some(6) || matches!(status.code(), Some(134 | 127)) {
+            return "; its messages tell why. A scan needs glibc, libstdc++ and OpenSSL (libssl) on this system";
+        }
+    }
+    let _ = status;
+    ""
 }
 
 /// The worker that came with this nex.
@@ -398,6 +436,16 @@ fn shipped(name: &str) -> Result<Option<PathBuf>> {
     let beside = nex.with_file_name(name);
     if beside.is_file() {
         return Ok(Some(nex_core::plain(&beside)));
+    }
+    // On Linux nex itself is in a folder of `versions`. Without its workers that folder is
+    // damaged, or an update removes it right now.
+    let folder = nex.parent().and_then(Path::parent);
+    if folder.is_some_and(|folder| folder.ends_with("versions")) {
+        let beside = nex_core::plain(&beside);
+        return Err(missing(format!(
+            "{} does not exist, but nex needs it; run nex again, or install it again if this stays",
+            beside.display()
+        )));
     }
     // On Windows `bin` has only nex, and the rest is in a folder per version. So replacing
     // nex.exe is all it takes to switch to the workers of another version.

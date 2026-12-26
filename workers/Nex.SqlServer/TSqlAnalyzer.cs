@@ -23,7 +23,7 @@ internal static partial class TSqlAnalyzer
                 Parse(text, walker);
                 Check(text, walker);
             }
-            catch (Exception error) when (error is not OutOfMemoryException)
+            catch (Exception error) when (error is not OutOfMemoryException && !OwnFiles.IsFailure(error))
             {
                 // A defect that one file triggers must not hide all others.
                 // The message of the exception could quote the file.

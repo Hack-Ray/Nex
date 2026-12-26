@@ -114,7 +114,7 @@ internal sealed class Results(IReadOnlyList<SourceFile> files)
             step();
             return true;
         }
-        catch (Exception error) when (error is not OutOfMemoryException)
+        catch (Exception error) when (error is not OutOfMemoryException && !OwnFiles.IsFailure(error))
         {
             // The message of the exception could quote the file.
             if (error is not LimitException)
