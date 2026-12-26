@@ -54,11 +54,43 @@ internal static partial class TSqlAnalyzer
                 walker.Report("parse_error", $"syntax error {error.Number}; the entire file is not analyzed", error.Line);
             return;
         }
-        var script = parser.Parse(tokens, out var errors);
-        // The parser leaves out what it cannot read and continues with the next batch.
-        foreach (var error in errors)
-            walker.Report("parse_error", $"syntax error {error.Number}; this part is not analyzed", error.Line);
-        script?.Accept(walker);
+        var script = (TSqlScript)parser.Parse(tokens, out var errors);
+        if (errors.Count == 0)
+        {
+            script.Accept(walker);
+            return;
+        }
+
+        // ScriptDom can omit a failed batch or keep only some of its statements.
+        // Use its tokens (not lines of text) to find GO and USE even in omitted batches.
+        var pending = new Queue<ParseError>(errors.OrderBy(e => e.Offset));
+        var batch = 0;
+        var hasUse = false;
+        foreach (var token in tokens)
+        {
+            hasUse |= token.TokenType == TSqlTokenType.Use;
+            if (token.TokenType is not (TSqlTokenType.Go or TSqlTokenType.EndOfFile))
+                continue;
+
+            // An error reported at GO belongs to the batch it terminates.
+            var end = token.TokenType == TSqlTokenType.Go ? token.Offset : int.MaxValue;
+            var failed = false;
+            while (pending.TryPeek(out var error) && error.Offset <= end)
+            {
+                pending.Dequeue();
+                walker.Report("parse_error", $"syntax error {error.Number}; this batch is not analyzed", error.Line);
+                failed = true;
+            }
+            if (failed && hasUse)
+                walker.ForgetDatabase();
+            while (batch < script.Batches.Count && script.Batches[batch].StartOffset < end)
+            {
+                if (!failed)
+                    script.Batches[batch].Accept(walker);
+                batch++;
+            }
+            hasUse = false;
+        }
     }
 
     /// <summary>nex rejects the whole scan for a result that breaks these rules.</summary>
@@ -110,6 +142,7 @@ internal sealed class Walker : TSqlFragmentVisitor
     // Table references that a write already covers.
     private readonly HashSet<TSqlFragment> _handled = [];
     private string? _database;
+    private bool _databaseUnknown;
     private string? _newSchema;
     private int? _owner;
     private IReadOnlyList<string> _schemas = [];
@@ -233,13 +266,33 @@ internal sealed class Walker : TSqlFragmentVisitor
     public override void Visit(MethodSpecifier node) =>
         Report("external_code", "the body is in a .NET assembly", node.StartLine);
 
-    public override void Visit(UseStatement node) => _database = Text(node.DatabaseName);
+    public void ForgetDatabase()
+    {
+        _database = null;
+        _databaseUnknown = true;
+    }
+
+    public override void Visit(UseStatement node)
+    {
+        _database = Text(node.DatabaseName);
+        _databaseUnknown = _database is null;
+    }
+
+    // Null alone means the source's unnamed database, which nex can still resolve.
+    private bool UnknownDatabase(string? database, int line)
+    {
+        if (database is not null || !_databaseUnknown)
+            return false;
+        Report("unknown_database", "the current database is unknown after a skipped batch with USE", line);
+        return true;
+    }
 
     private int? Define(string kind, SchemaObjectName name, string? schema = null, bool partial = false)
     {
-        if (IsTemporary(name))
+        var database = Text(name.DatabaseIdentifier);
+        if (IsTemporary(name) || UnknownDatabase(database, name.StartLine))
             return null;
-        Definitions.Add(new Definition(partial ? _owner : null, kind, Text(name.DatabaseIdentifier) ?? _database,
+        Definitions.Add(new Definition(partial ? _owner : null, kind, database ?? _database,
             Schema(name) ?? schema ?? _newSchema, name.BaseIdentifier.Value, name.StartLine, partial));
         return Definitions.Count - 1;
     }
@@ -497,6 +550,8 @@ internal sealed class Walker : TSqlFragmentVisitor
             Report("linked_server", string.Join('.', server, database, schema, name), line);
             return;
         }
+        if (UnknownDatabase(database, line))
+            return;
         IReadOnlyList<string> schemas = schema is not null ? [schema] : database is not null ? [] : _schemas;
         References.Add(new Reference(uncertain, _owner, kind, targets, database ?? _database, schemas, name, line));
     }

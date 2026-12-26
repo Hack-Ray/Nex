@@ -335,7 +335,7 @@ fn batches_and_errors_keep_the_rest_and_the_lines() {
             "CREATE TABLE dbo.a (i int)\nGO\nCREATE PROC dbo.bad AS SELECT FORM x WHERE\nGO\nSELECT * FROM dbo.a",
             &[
                 "1 define table dbo.a",
-                "4 - ? parse_error: syntax error 46010; this part is not analyzed",
+                "4 - ? parse_error: syntax error 46010; this batch is not analyzed",
                 "5 - READS dbo.a",
             ],
         ),
@@ -348,6 +348,60 @@ fn batches_and_errors_keep_the_rest_and_the_lines() {
     // Far more nesting than the default stack allows.
     let deep = format!("SELECT 'a'{} FROM dbo.a", "+'a'".repeat(20_000));
     assert_eq!(describe(&analyze(&[&deep])[0]), ["1 - READS dbo.a"]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn given_a_failed_use_then_only_explicit_databases_are_known_until_the_next_use() {
+    let script = "USE Shop
+GO
+CREATE TABLE dbo.Orders(i int)
+GO
+uSe /* comment */ $(Arch)
+GO
+CREATE TABLE dbo.Log(i int)
+GO
+SELECT * FROM dbo.Orders
+GO
+CREATE TABLE Archive.dbo.Audit(i int)
+GO
+SELECT * FROM Shop.dbo.Orders
+GO
+USE Archive
+GO
+CREATE TABLE dbo.Events(i int)";
+    let mut result = analyze(&[script]).remove(0);
+    let detail = "the current database is unknown after a skipped batch with USE";
+    let errors = result.findings.iter().filter(|f| f.code == "parse_error");
+    assert!(errors.clone().next().is_some());
+    for error in errors {
+        assert_eq!(error.line, 5);
+        assert!(!error.detail.contains("Arch"));
+        assert!(error.detail.ends_with("this batch is not analyzed"));
+    }
+    result.findings.retain(|f| f.code != "parse_error");
+    assert_eq!(
+        describe(&result),
+        [
+            "3 define table Shop/dbo.Orders".to_owned(),
+            format!("7 - ? unknown_database: {detail}"),
+            format!("9 - ? unknown_database: {detail}"),
+            "11 define table Archive/dbo.Audit".to_owned(),
+            "13 - READS Shop/dbo.Orders".to_owned(),
+            "17 define table Archive/dbo.Events".to_owned(),
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn given_use_only_in_comments_or_literals_then_an_error_keeps_the_database() {
+    let script = "USE Shop\nGO\nSELECT 'USE', [USE] FROM /* USE */\nGO\nSELECT * FROM dbo.Orders";
+    let result = analyze(&[script]).remove(0);
+    assert!(result.findings.iter().any(|f| f.code == "parse_error"));
+    assert_eq!(result.references.len(), 1);
+    assert_eq!(result.references[0].database.as_deref(), Some("Shop"));
+    assert_eq!(result.references[0].name, "Orders");
 }
 
 #[test]
@@ -403,7 +457,7 @@ fn syntax_errors_never_quote_the_script() {
         (script.as_str(), file),
         (
             "SELECT 1 FROM secret_word secret_word secret_word",
-            "; this part is not analyzed",
+            "; this batch is not analyzed",
         ),
         ("CREATE TABLE dbo.T(i int)\nGO\nSELECT 'secret_word", file),
         ("SELECT * FROM dbo.T\nGO\nSELECT [secret_word", file),
