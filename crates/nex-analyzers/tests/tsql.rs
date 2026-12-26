@@ -352,6 +352,109 @@ fn batches_and_errors_keep_the_rest_and_the_lines() {
 
 #[test]
 #[ignore = "needs the .NET worker"]
+fn given_a_failed_use_then_only_explicit_databases_are_known_until_the_next_use() {
+    let script = "USE Shop
+GO
+CREATE TABLE dbo.Orders(i int)
+GO
+CREATE TABLE dbo.Partial(i int); uSe /* comment */ $(Arch)
+GO
+CREATE TABLE dbo.Log(i int)
+GO
+SELECT * FROM dbo.Orders
+GO
+CREATE TABLE Archive.dbo.Audit(i int)
+GO
+SELECT * FROM Shop.dbo.Orders
+GO
+USE Archive
+GO
+CREATE TABLE dbo.Events(i int)";
+    expect(&[(
+        script,
+        &[
+            "3 define table Shop/dbo.Orders",
+            "5 - ? parse_error: syntax error 46010; this part is not analyzed",
+            "7 - ? unknown_database: the current database is unknown after a skipped batch with USE",
+            "9 - ? unknown_database: the current database is unknown after a skipped batch with USE",
+            "11 define table Archive/dbo.Audit",
+            "13 - READS Shop/dbo.Orders",
+            "17 define table Archive/dbo.Events",
+        ],
+    )]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn given_a_sqlcmd_suffix_then_the_partial_database_name_is_not_used() {
+    let script = "USE Shop\nGO\nUSE Shop_$(Env)\nGO\nCREATE TABLE dbo.Orders(i int)";
+    let result = &analyze(&[script])[0];
+    assert!(result.definitions.is_empty());
+    assert!(result
+        .findings
+        .iter()
+        .any(|finding| finding.code == "parse_error" && finding.line == 3));
+    assert!(result
+        .findings
+        .iter()
+        .any(|finding| finding.code == "unknown_database" && finding.line == 5));
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn missing_go_retains_the_parser_error_location() {
+    let script = "USE Shop\nGO\nCREATE TABLE dbo.K(i int)\nGO\nSET NOCOUNT ON\nCREATE PROC dbo.P AS SELECT * FROM dbo.K";
+    let result = &analyze(&[script])[0];
+    assert!(result.findings.iter().any(|finding| {
+        finding.code == "parse_error"
+            && finding.line == 6
+            && finding.detail == "syntax error 46010; this SQL input is not analyzed"
+    }));
+    assert!(result.definitions.is_empty());
+    assert!(result.references.is_empty());
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn unrelated_parse_error_preserves_statements_in_the_same_batch() {
+    let script = "USE Shop
+CREATE TABLE dbo.A(i int);
+CREATE TABLE dbo.B(i int);
+INSERT dbo.A SELECT * FROM dbo.B;
+GRANT SELECT ON dbo.A TO $(AppUser);
+INSERT dbo.B SELECT * FROM dbo.A;";
+    let result = &analyze(&[script])[0];
+    assert_eq!(result.definitions.len(), 2);
+    assert_eq!(result.references.len(), 4);
+    assert!(result
+        .definitions
+        .iter()
+        .all(|definition| definition.database.as_deref() == Some("Shop")));
+    assert_eq!(result.findings.len(), 1);
+    assert_eq!(result.findings[0].code, "parse_error");
+    assert_eq!(result.findings[0].line, 5);
+    let detail = &result.findings[0].detail;
+    assert!(detail
+        .strip_prefix("syntax error ")
+        .and_then(|detail| detail.strip_suffix("; only parsed statements are analyzed"))
+        .is_some_and(|number| number.parse::<u32>().is_ok()));
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn given_use_only_in_comments_or_literals_then_an_error_keeps_the_database() {
+    let script = "USE Shop\nGO\nSELECT 'USE', [USE] FROM /* USE */\nGO\nSELECT * FROM dbo.Orders";
+    expect(&[(
+        script,
+        &[
+            "4 - ? parse_error: syntax error 46010; this part is not analyzed",
+            "5 - READS Shop/dbo.Orders",
+        ],
+    )]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
 fn parameters_of_other_drivers_are_reported() {
     let unit = |parameters: &str| Unit {
         file: "Shop.cs".into(),
@@ -399,21 +502,25 @@ fn syntax_errors_never_quote_the_script() {
         "SELECT 1\nEXEC dbo.Login N'password={}",
         "x".repeat(100_000)
     );
-    let texts = [
-        script.as_str(),
-        "SELECT 1 FROM secret_word secret_word secret_word",
-        "SELECT ' secret_word",
-        "SELECT [secret_word",
-        "/* secret_word",
+    let file = "; this SQL input is not analyzed";
+    let cases = [
+        (script.as_str(), file),
+        ("CREATE TABLE dbo.T(i int)\nGO\nSELECT 'secret_word", file),
+        ("SELECT * FROM dbo.T\nGO\nSELECT [secret_word", file),
+        ("SELECT * FROM dbo.T\nGO\nSELECT \"secret_word", file),
+        ("SELECT * FROM dbo.T\nGO\n/* secret_word", file),
     ];
-    for (text, result) in texts.iter().zip(analyze(&texts)) {
+    let texts: Vec<_> = cases.iter().map(|(text, _)| *text).collect();
+    for ((text, scope), result) in cases.into_iter().zip(analyze(&texts)) {
+        assert!(result.definitions.is_empty());
+        assert!(result.references.is_empty());
         assert!(!result.findings.is_empty(), "{:.60}", text);
         for finding in &result.findings {
             assert_eq!(finding.code, "parse_error");
             let detail = &finding.detail;
             let number = detail
                 .strip_prefix("syntax error ")
-                .and_then(|d| d.strip_suffix("; this part is not analyzed"));
+                .and_then(|d| d.strip_suffix(scope));
             assert!(
                 number.is_some_and(|n| n.parse::<u32>().is_ok()),
                 "{detail:.200}"
