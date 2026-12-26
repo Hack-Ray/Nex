@@ -1,0 +1,70 @@
+using Nex.Worker;
+
+namespace Nex.CSharp;
+
+/// <summary>What was found in one file.</summary>
+internal sealed class FileResult(SourceFile file)
+{
+    /// <summary>The length that nex accepts.</summary>
+    private const int MaxDetail = 300;
+
+    private readonly Dictionary<(string Kind, string? Package, string Name), int> _index = [];
+    private readonly List<Definition> _definitions = [];
+    private readonly HashSet<ReferenceKey> _seen = [];
+    private readonly List<Reference> _references = [];
+    private readonly HashSet<Finding> _findings = [];
+    private readonly List<Fragment> _fragments = [];
+
+    private readonly record struct ReferenceKey(
+        int? From, string Kind, string Target, string? Package, string? Source, bool Incoming, string Name, string? File, int Line);
+
+    public SourceFile File { get; } = file;
+
+    public int Define(string kind, string? package, string name, int line)
+    {
+        // Parts of a method or type have the same name.
+        if (_index.TryGetValue((kind, package, name), out var index))
+            return index;
+        _definitions.Add(new Definition(null, kind, null, null, name, line, false) { Package = package });
+        return _index[(kind, package, name)] = _definitions.Count - 1;
+    }
+
+    public int? Find(string kind, string? package, string name) =>
+        _index.TryGetValue((kind, package, name), out var index) ? index : null;
+
+    public void Refer(Reference r)
+    {
+        if (_seen.Add(new ReferenceKey(r.From, r.Kind, r.Targets[0], r.Package, r.Source, r.Incoming, r.Name, r.File, r.Line)))
+            _references.Add(r);
+    }
+
+    public void Report(int? from, string code, string detail, int line) =>
+        _findings.Add(new Finding(from, code, detail.Length > MaxDetail ? detail[..MaxDetail] : detail, line));
+
+    public void Embed(int? from, string sql, string? database, string parameters, IReadOnlyList<int> lines) =>
+        _fragments.Add(new Fragment(from, sql, database, parameters, lines));
+
+    public void Clear()
+    {
+        _index.Clear();
+        _definitions.Clear();
+        _seen.Clear();
+        _references.Clear();
+        _findings.Clear();
+        _fragments.Clear();
+    }
+
+    public Result ToResult() => new("result", File.Id, CSharpAnalyzer.Language, "",
+        _definitions,
+        [.. _references.OrderBy(r => r.Line).ThenBy(r => r.From).ThenBy(r => r.Name, StringComparer.Ordinal)],
+        [.. _findings.OrderBy(f => f.Line)],
+        _fragments);
+}
+
+/// <summary>One result per file, also for files in which nothing was found.</summary>
+internal sealed class Results(IReadOnlyList<SourceFile> files)
+{
+    private readonly Dictionary<SourceFile, FileResult> _all = files.ToDictionary(f => f, f => new FileResult(f));
+
+    public FileResult this[SourceFile file] => _all[file];
+}
