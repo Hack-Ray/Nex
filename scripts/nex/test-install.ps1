@@ -52,7 +52,6 @@ try { $report = & $exe init --json | ConvertFrom-Json } finally { Pop-Location }
 Assert $report.created 'installed nex must initialize a project'
 
 # A table, a procedure that writes it, C# that executes it, and a caller in another project.
-# The called project shares its name with a library of the worker.
 $root = Split-Path $binDir
 $versions = Join-Path $root 'versions'
 $zipName = 'nex-x86_64-pc-windows-msvc.zip'
@@ -63,7 +62,7 @@ function Write-File($path, $text) {
 }
 $csproj = '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>{0}</Project>'
 Write-File "$project\db\orders.sql" "CREATE TABLE dbo.Orders (Id int, Total money)`nGO`nCREATE PROCEDURE dbo.SaveOrder AS UPDATE dbo.Orders SET Total = 1"
-Write-File "$project\Shop\Microsoft.CodeAnalysis.csproj" ($csproj -f '')
+Write-File "$project\Shop\Shop.csproj" ($csproj -f '')
 Write-File "$project\Shop\OrderService.cs" @'
 using System.Data;
 using System.Data.SqlClient;
@@ -80,7 +79,7 @@ namespace Shop
     }
 }
 '@
-Write-File "$project\Tools\Tools.csproj" ($csproj -f '<ItemGroup><ProjectReference Include="..\Shop\Microsoft.CodeAnalysis.csproj" /></ItemGroup>')
+Write-File "$project\Tools\Tools.csproj" ($csproj -f '<ItemGroup><ProjectReference Include="..\Shop\Shop.csproj" /></ItemGroup>')
 Write-File "$project\Tools\Checkout.cs" 'namespace Tools { public class Checkout { public void Submit() => new Shop.OrderService().Save(null); } }'
 
 # Runs from the project, like a user does. Errors of nex go to a file: Windows PowerShell

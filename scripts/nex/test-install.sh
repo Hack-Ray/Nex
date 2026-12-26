@@ -34,7 +34,6 @@ NEX_DIST=$dist sh <"$scripts/install.sh"
 (cd "$root/project" && "$HOME/.local/bin/nex" init --json) | grep -q '"created":true' || fail "installed nex must initialize a project"
 
 # A table, a procedure that writes it, C# that executes it, and a caller in another project.
-# The called project shares its name with a library of the worker.
 nex="$HOME/.local/bin/nex"
 share="$HOME/.local/share/nex"
 mkdir -p "$root/db" "$root/project/Shop" "$root/project/Tools"
@@ -43,7 +42,7 @@ CREATE TABLE dbo.Orders (Id int, Total money)
 GO
 CREATE PROCEDURE dbo.SaveOrder AS UPDATE dbo.Orders SET Total = 1
 SQL
-cat >"$root/project/Shop/Microsoft.CodeAnalysis.csproj" <<'XML'
+cat >"$root/project/Shop/Shop.csproj" <<'XML'
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>
 </Project>
@@ -67,7 +66,7 @@ CS
 cat >"$root/project/Tools/Tools.csproj" <<'XML'
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>
-  <ItemGroup><ProjectReference Include="../Shop/Microsoft.CodeAnalysis.csproj" /></ItemGroup>
+  <ItemGroup><ProjectReference Include="../Shop/Shop.csproj" /></ItemGroup>
 </Project>
 XML
 cat >"$root/project/Tools/Checkout.cs" <<'CS'
@@ -98,6 +97,20 @@ healthy() {
 }
 healthy "after a reinstall"
 [ -s "$share"/versions/*/licenses/Microsoft.SqlServer.TransactSql.ScriptDom/LICENSE.TXT ] || fail "licenses are missing"
+
+# The libraries of the workers are in the directory of .NET, but are not a part of it. So a
+# project that uses Roslyn without a reference has an unknown type here, like with any worker.
+mkdir -p "$root/other/.git"
+cat >"$root/other/Tree.cs" <<'CS'
+class Tree
+{
+    void GetRoot() { }
+    void Read(Microsoft.CodeAnalysis.SyntaxTree tree) => tree.GetRoot();
+}
+CS
+(cd "$root/other" && "$nex" init >/dev/null && "$nex" scan --json) >"$root/report" || fail "the other project cannot be scanned"
+grep -q '"unresolved_call"' "$root/report" || fail "Roslyn must not count as a part of .NET: $(cat "$root/report")"
+
 ln -s "$nex" "$root/nex-link"
 healthy "started by a link" "$root/nex-link"
 
