@@ -99,6 +99,9 @@ Assert ($exitCode -eq 0) "bind failed: $nexError"
 
 # The installed nex must analyze both languages, whatever was tried before.
 function Assert-Healthy($step) {
+    # New content, so that no earlier result can answer.
+    Add-Content -LiteralPath "$project\db\orders.sql" "-- $step"
+    Add-Content -LiteralPath "$project\Tools\Checkout.cs" "// $step"
     # Settings for another .NET must not reach the workers.
     $env:DOTNET_ROOT = 'C:\nowhere'
     $env:DOTNET_STARTUP_HOOKS = 'C:\nowhere\hook.dll'

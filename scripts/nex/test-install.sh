@@ -80,6 +80,9 @@ export TMPDIR="$root/tmp"
 
 # The installed nex must analyze both languages, whatever was tried before.
 healthy() {
+    # New content, so that no earlier result can answer.
+    echo "-- $1" >>"$root/db/orders.sql"
+    echo "// $1" >>"$root/project/Tools/Checkout.cs"
     # Settings for another .NET must not reach the workers.
     (cd "$root/project" && DOTNET_ROOT=/nowhere DOTNET_STARTUP_HOOKS=/nowhere/hook.dll \
         "${2:-$nex}" scan --json) >"$root/report" || fail "$1: scan failed"
