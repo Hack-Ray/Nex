@@ -535,3 +535,10 @@ fn explain(error: io::Error) -> Error {
         _ => error.into(),
     }
 }
+
+impl Workspace {
+    /// Use the exact publication checked by status, even if a scan finishes meanwhile.
+    pub fn graph_at(&self, id: i64) -> Result<crate::Graph> {
+        nex_store::read(self.root(), id).map_err(crate::status::unreadable)
+    }
+}
