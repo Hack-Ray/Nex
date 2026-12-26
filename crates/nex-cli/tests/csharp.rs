@@ -180,7 +180,9 @@ fn build(folder: &Path, name: &str, code: &str, output: &Path) {
     let text = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>";
     fs::write(&project, text).unwrap();
     let out = Command::new("dotnet")
-        .args(["build", "--nologo", "--output"])
+        // No server may stay behind: it could keep the output open.
+        .args(["build", "--nologo", "-nodeReuse:false"])
+        .args(["-p:UseSharedCompilation=false", "--output"])
         .arg(output)
         .arg(&project)
         .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
