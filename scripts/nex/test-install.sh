@@ -66,9 +66,14 @@ CS
 cat >"$root/project/Tools/Tools.csproj" <<'XML'
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>
-  <ItemGroup><ProjectReference Include="../Shop/Shop.csproj" /></ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Shop/Shop.csproj" />
+    <Reference Include="Library"><HintPath>Library.dll</HintPath></Reference>
+  </ItemGroup>
 </Project>
 XML
+# Any library will do. The worker reads it.
+cp "$share"/versions/*/nex-sql-worker.dll "$root/project/Tools/Library.dll"
 cat >"$root/project/Tools/Checkout.cs" <<'CS'
 namespace Tools { public class Checkout { public void Submit() => new Shop.OrderService().Save(null); } }
 CS
@@ -86,6 +91,7 @@ healthy() {
     (cd "$root/project" && DOTNET_ROOT=/nowhere DOTNET_STARTUP_HOOKS=/nowhere/hook.dll \
         "${2:-$nex}" scan --json) >"$root/report" || fail "$1: scan failed"
     grep -q '"gaps":\[\]' "$root/report" || fail "$1: unexpected gaps in $(cat "$root/report")"
+    if grep -q '"analyzed":0' "$root/report"; then fail "$1: a worker did not run"; fi
     (cd "$root/project" && "$nex" refs db::dbo.Orders --depth 3) >"$root/refs" || fail "$1: query failed"
     for relation in 'dbo:saveorder.*WRITES' 'Shop.OrderService.Save(.*EXECUTES' 'Tools.Checkout.Submit.*CALLS'; do
         grep -q "$relation" "$root/refs" || fail "$1: no $relation in $(cat "$root/refs")"
@@ -96,7 +102,9 @@ healthy() {
     [ -z "$(ls -A "$root/tmp")" ] || fail "$1: remains in the temporary directory"
 }
 healthy "after a reinstall"
-[ -s "$share"/versions/*/licenses/Microsoft.SqlServer.TransactSql.ScriptDom/LICENSE.TXT ] || fail "licenses are missing"
+for file in Microsoft.SqlServer.TransactSql.ScriptDom/LICENSE.TXT nex/packages.txt nex/rust-library.html nex/musl.txt; do
+    [ -s "$share"/versions/*/licenses/$file ] || fail "licenses/$file is missing"
+done
 
 # The libraries of the workers are in the directory of .NET, but are not a part of it. So a
 # project that uses Roslyn without a reference has an unknown type here, like with any worker.
@@ -124,6 +132,78 @@ grep -q "version $other but this is nex $version" "$root/error" || fail "unclear
 [ "$(cksum <"$root/project/.nex/index.db")" = "$before" ] || fail "a rejected worker must not change the snapshot"
 NEX_DIST=$dist sh <"$scripts/install.sh" >/dev/null
 healthy "after a repair"
+
+# A worker that cannot load one of its libraries must not blame the file that needed it.
+unchanged() {
+    [ "$(cksum <"$root/project/.nex/index.db")" = "$before" ] || fail "$1: the index has changed"
+}
+before=$(cksum <"$root/project/.nex/index.db")
+for library in System.Runtime.Numerics System.Xml.ReaderWriter System.IO.MemoryMappedFiles; do
+    file=$(echo "$share"/versions/*/$library.dll)
+    mv "$file" "$root/library"
+    if (cd "$root/project" && "$nex" scan) >/dev/null 2>&1; then fail "scan without $library"; fi
+    unchanged "scan without $library"
+    echo damaged >"$file"
+    if (cd "$root/project" && "$nex" scan) >/dev/null 2>"$root/error"; then fail "scan with a damaged $library"; fi
+    grep -q 'a library that belongs to nex cannot be loaded' "$root/error" || fail "unclear message: $(cat "$root/error")"
+    unchanged "scan with a damaged $library"
+    mv "$root/library" "$file"
+done
+healthy "after damaged libraries"
+
+# A worker that has started, but gets its files only when the test says so.
+cat >"$root/slow" <<'SH'
+#!/bin/sh
+{
+    IFS= read -r hello
+    printf '%s\n' "$hello"
+    : >"$SLOW/started"
+    until [ -e "$SLOW/go" ]; do sleep 0.1; done
+    cat
+} | "$SLOW_WORKER"
+SH
+chmod +x "$root/slow"
+slow_scan() {
+    rm -f "$root/started" "$root/go"
+    echo "-- $1" >>"$root/db/orders.sql"
+    echo "// $1" >>"$root/project/Tools/Checkout.cs"
+    before=$(cksum <"$root/project/.nex/index.db")
+    old=$(dirname "$(readlink "$nex")")
+    (cd "$root/project" && SLOW=$root SLOW_WORKER=$old/$3 exec env "$2=$root/slow" "$nex" scan --json) >"$root/report" 2>"$root/error" &
+    scan=$!
+    until [ -e "$root/started" ]; do
+        kill -0 "$scan" 2>/dev/null || fail "$1: the scan ended early: $(cat "$root/error")"
+        sleep 0.1
+    done
+}
+# An update keeps the version that a scan uses, and nex is not removed meanwhile.
+slow_scan "during a scan" NEX_SQL_WORKER nex-sql-worker
+NEX_DIST=$dist sh <"$scripts/install.sh" >/dev/null 2>"$root/output"
+grep -q "$old is still in use" "$root/output" || fail "unclear message: $(cat "$root/output")"
+[ "$(readlink "$nex")" != "$old/nex" ] || fail "the update must be installed during a scan"
+diff -r "$old" "$(dirname "$(readlink "$nex")")" >/dev/null || fail "the version in use must stay complete"
+if sh <"$scripts/uninstall.sh" >/dev/null 2>"$root/output"; then fail "uninstall during a scan"; fi
+grep -q 'a scan is running' "$root/output" || fail "unclear message: $(cat "$root/output")"
+[ -x "$nex" ] && [ -x "$old/nex-csharp-worker" ] || fail "a refused uninstall must not remove anything"
+: >"$root/go"
+wait "$scan" || fail "a scan must survive an update: $(cat "$root/error")"
+grep -q '"gaps":\[\]' "$root/report" || fail "a scan must be complete after an update: $(cat "$root/report")"
+NEX_DIST=$dist sh <"$scripts/install.sh" >/dev/null
+healthy "after an update during a scan"
+# When the files go away in spite of that, nothing is published.
+gone() {
+    slow_scan "without $3" "$1" "$2"
+    rm "$old/$3"
+    : >"$root/go"
+    if wait "$scan"; then fail "a scan that loses $3 must fail: $(cat "$root/report")"; fi
+    unchanged "a scan that loses $3"
+    NEX_DIST=$dist sh <"$scripts/install.sh" >/dev/null
+    healthy "after a scan that lost $3"
+}
+gone NEX_CSHARP_WORKER nex-csharp-worker System.Runtime.Numerics.dll
+gone NEX_CSHARP_WORKER nex-csharp-worker System.Xml.ReaderWriter.dll
+gone NEX_SQL_WORKER nex-sql-worker System.Collections.Immutable.dll
+gone NEX_SQL_WORKER nex-sql-worker nex-csharp-worker
 
 # Failed updates leave the installed version alone.
 present=$(readlink "$nex")
@@ -237,4 +317,47 @@ sh <"$scripts/uninstall.sh" >/dev/null
 [ "$(ls -A "$share")" = notes ] || fail "only files of nex may be removed"
 [ -s "$HOME/.xscanner/config.json" ] || fail "XScanner must be kept"
 [ -f "$root/project/.nex/index.db" ] || fail "project data must be kept"
+
+# Only what the installer made is deleted, also when somebody uses its folders.
+rm "$HOME/.local/bin/other"
+mkdir -p "$share/versions/mine" "$root/elsewhere/nex.abcdef"
+echo mine >"$share/versions/mine/file"
+NEX_DIST=$dist sh <"$scripts/install.sh" >/dev/null
+NEX_DIST=$dist sh <"$scripts/install.sh" >/dev/null
+[ "$(ls -A "$share/versions" | wc -l)" -eq 2 ] || fail "one version and the folder of the user must be left"
+sh <"$scripts/uninstall.sh" >/dev/null
+[ "$(find "$share/versions" -type f)" = "$share/versions/mine/file" ] || fail "only files of nex may be removed"
+rm -r "$share/versions"
+echo mine >"$root/elsewhere/nex.abcdef/file"
+ln -s "$root/elsewhere" "$share/versions"
+for script in install.sh uninstall.sh; do
+    if NEX_DIST=$dist sh <"$scripts/$script" >/dev/null 2>"$root/error"; then fail "$script: versions must not be a link"; fi
+    grep -q 'versions is a link' "$root/error" || fail "$script: unclear message: $(cat "$root/error")"
+    [ "$(cat "$root/elsewhere/nex.abcdef/file")" = mine ] || fail "$script: a file of the user is gone"
+done
+# The whole directory can be on another disk.
+rm -r "$share"
+mkdir "$root/disk"
+ln -s "$root/disk" "$share"
+NEX_DIST=$dist sh <"$scripts/install.sh" >/dev/null
+NEX_DIST=$dist sh <"$scripts/install.sh" >/dev/null
+healthy "installed to another disk"
+sh <"$scripts/uninstall.sh" >/dev/null
+[ -z "$(ls -A "$root/disk")" ] || fail "files are left on the other disk"
+
+# Without flock an install stops with a message of its own, but nex can still be removed.
+rm "$share"
+NEX_DIST=$dist sh <"$scripts/install.sh" >/dev/null
+mkdir "$root/tools"
+for folder in /bin /usr/bin; do
+    for tool in "$folder"/*; do
+        case $tool in */flock) ;; *) ln -sf "$tool" "$root/tools/" ;; esac
+    done
+done
+if NEX_DIST=$dist PATH="$root/tools" sh <"$scripts/install.sh" >/dev/null 2>"$root/error"; then fail "install without flock"; fi
+grep -q 'needs the flock command' "$root/error" || fail "unclear message: $(cat "$root/error")"
+healthy "refused without flock"
+PATH="$root/tools" sh <"$scripts/uninstall.sh" >/dev/null 2>"$root/error" || fail "uninstall without flock"
+grep -q 'without the flock command' "$root/error" || fail "unclear message: $(cat "$root/error")"
+[ ! -e "$share" ] && [ -z "$(ls -A "$HOME/.local/bin")" ] || fail "nex must be removed without flock"
 echo "Install, update and uninstall passed."

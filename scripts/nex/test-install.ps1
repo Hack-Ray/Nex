@@ -108,6 +108,7 @@ function Assert-Healthy($step) {
     finally { Remove-Item Env:DOTNET_ROOT, Env:DOTNET_STARTUP_HOOKS }
     Assert ($exitCode -eq 0) "${step}: scan failed: $nexError"
     Assert (($report | ConvertFrom-Json).gaps.Count -eq 0) "${step}: unexpected gaps in $report"
+    Assert ("$report" -notlike '*"analyzed":0*') "${step}: a worker did not run"
     $refs = (Invoke-Nex 'refs db::dbo.Orders --depth 3') -join "`n"
     foreach ($relation in 'dbo:saveorder.*WRITES', 'Shop\.OrderService\.Save.*EXECUTES', 'Tools\.Checkout\.Submit.*CALLS') {
         Assert ($refs -match $relation) "${step}: no $relation in $refs"
@@ -119,7 +120,9 @@ function Assert-Healthy($step) {
 $version = Get-Names $versions
 $installed = Join-Path $versions $version
 Assert-Healthy 'after a reinstall'
-Assert (Test-Path "$installed\licenses\Microsoft.SqlServer.TransactSql.ScriptDom\LICENSE.TXT") 'licenses are missing'
+foreach ($name in 'Microsoft.SqlServer.TransactSql.ScriptDom\LICENSE.TXT', 'nex\packages.txt', 'nex\rust-library.html') {
+    Assert (Test-Path "$installed\licenses\$name") "licenses\$name is missing"
+}
 
 # Workers of another version are reported, and the snapshot stays. The text has the same length.
 $index = Join-Path $project '.nex\index.db'
@@ -138,6 +141,23 @@ Assert ($nexError -like '*install nex again*') "unclear message: $nexError"
 Assert ((Get-FileHash $index).Hash -eq $snapshot) 'rejected workers must not change the snapshot'
 Invoke-Script 'install.ps1'
 Assert-Healthy 'after a repair'
+
+# A worker that cannot load one of its libraries must not blame the file that needed it.
+$snapshot = (Get-FileHash $index).Hash
+foreach ($name in 'System.Runtime.Numerics.dll', 'System.Xml.ReaderWriter.dll') {
+    $library = Join-Path $installed $name
+    $saved = [IO.File]::ReadAllBytes($library)
+    [IO.File]::WriteAllText($library, 'damaged')
+    Invoke-Nex 'scan' | Out-Null
+    Assert ($exitCode -ne 0) "scan with a damaged $name"
+    Assert ($nexError -like '*a library that belongs to nex cannot be loaded*') "unclear message: $nexError"
+    [IO.File]::Delete($library)
+    Invoke-Nex 'scan' | Out-Null
+    Assert ($exitCode -ne 0) "scan without $name"
+    Assert ((Get-FileHash $index).Hash -eq $snapshot) "$name must not change the snapshot"
+    [IO.File]::WriteAllBytes($library, $saved)
+}
+Assert-Healthy 'after damaged libraries'
 
 # Failed updates leave the installed version alone.
 $marker = Join-Path $installed 'present'
@@ -193,8 +213,15 @@ Assert (Test-Path $marker) 'a second install must not change anything'
 Assert-Healthy 'second install'
 
 # An update replaces all files, and removes older versions and remains of a killed install.
-New-Item -ItemType Directory -Path "$versions\0.0.1", "$versions\new-killed" | Out-Null
-Set-Content -LiteralPath "$versions\0.0.1\file", "$versions\new-killed\file", "$binDir\nex.exe.new" 'old'
+$killed = Join-Path $versions ('new-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path "$versions\0.0.1", $killed | Out-Null
+Set-Content -LiteralPath "$versions\0.0.1\VERSION", "$versions\0.0.1\file", "$killed\file", "$binDir\nex.exe.new" 'old'
+# An older version in use stays complete until the next install.
+$open = [IO.File]::Open("$versions\0.0.1\VERSION", [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+try { Invoke-Script 'install.ps1' } finally { $open.Dispose() }
+Assert ((Get-Names $versions) -ceq "0.0.1 $version") "an older version in use must stay: $(Get-Names $versions)"
+Assert ((Get-Names "$versions\0.0.1") -ceq 'file VERSION') 'an older version in use must stay complete'
+Set-Content -LiteralPath $marker 'old'
 Edit-Package { param($zip) $zip.CreateEntry('updated').Open().Dispose() }
 $env:NEX_DIST = $bad
 Invoke-Script 'install.ps1'
@@ -230,4 +257,35 @@ Remove-Item -LiteralPath $root -Recurse
 Assert ((Get-RawPath) -ceq $before) 'PATH must be restored exactly'
 Assert (Test-Path $index) 'project data must be kept'
 Assert (Test-Path $xscanner) 'XScanner must be kept'
+
+# Only what the installer made is deleted, also when somebody uses its folders.
+Invoke-Script 'install.ps1'
+Write-File "$versions\mine\file" 'mine'
+Write-File "$versions\1.0\file" 'mine'
+Invoke-Script 'install.ps1'
+Invoke-Script 'uninstall.ps1'
+Assert ((Get-Names $root) -ceq 'versions') "only files of nex may be removed, left: $(Get-Names $root)"
+foreach ($name in 'mine', '1.0') { Assert (Test-Path "$versions\$name\file") "the folder $name of the user is gone" }
+Remove-Item -LiteralPath $versions -Recurse
+$elsewhere = Join-Path $env:LOCALAPPDATA 'elsewhere'
+$mine = Join-Path $elsewhere ('old-' + [Guid]::NewGuid().ToString('N') + '\file')
+Write-File $mine 'mine'
+New-Item -ItemType Junction -Path $versions -Target $elsewhere | Out-Null
+foreach ($name in 'install.ps1', 'uninstall.ps1') {
+    $message = ''
+    try { Invoke-Script $name } catch { $message = "$_" }
+    Assert ($message -like '*versions is a link*') "${name} with a junction: got '$message'"
+    Assert (Test-Path $mine) "${name}: a file of the user is gone"
+}
+[IO.Directory]::Delete($versions)
+[IO.Directory]::Delete($root)
+# The whole directory can be on another disk.
+$disk = Join-Path $env:LOCALAPPDATA 'disk'
+New-Item -ItemType Directory -Path $disk | Out-Null
+New-Item -ItemType Junction -Path $root -Target $disk | Out-Null
+Invoke-Script 'install.ps1'
+Assert-Healthy 'installed to another disk'
+Invoke-Script 'uninstall.ps1'
+Assert (-not (Get-ChildItem -LiteralPath $disk -Force)) 'files are left on the other disk'
+Assert ((Get-RawPath) -ceq $before) 'PATH must be restored exactly'
 Write-Host 'Install, update and uninstall passed.'

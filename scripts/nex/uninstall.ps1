@@ -4,6 +4,11 @@
     $ErrorActionPreference = 'Stop'
     $root = Join-Path $env:LOCALAPPDATA 'Nex'
     $installDir = Join-Path $root 'bin'
+    $versions = Join-Path $root 'versions'
+    $item = Get-Item -LiteralPath $versions -Force -ErrorAction SilentlyContinue
+    if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "$versions is a link, and nex did not make it. Remove the link and retry. Nothing was removed."
+    }
 
     $lock = $null
     try {
@@ -11,17 +16,34 @@
             try { $lock = New-Object IO.FileStream((Join-Path $root 'install.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose) }
             catch { throw "Another install or uninstall of nex is running. Nothing was removed. $_" }
         }
-        foreach ($name in 'bin\nex.exe', 'bin\nex.exe.new', 'versions') {
-            $item = Join-Path $root $name
+        foreach ($name in 'nex.exe', 'nex.exe.new') {
+            $item = Join-Path $installDir $name
             if (Test-Path -LiteralPath $item) {
-                try { Remove-Item -LiteralPath $item -Recurse -Force }
+                try { Remove-Item -LiteralPath $item -Force }
                 catch { throw "Could not remove $item. Close any running nex process and retry. $_" }
             }
+        }
+        # Only folders that nex made. Whatever else is in there belongs to the user.
+        $folders = @(if (Test-Path -LiteralPath $versions) {
+            Get-ChildItem -LiteralPath $versions -Directory -Force | Where-Object {
+                -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+                ($_.Name -match '^(new|old)-[0-9a-f]{32}$' -or
+                    ($_.Name -match '^[0-9]+\.[0-9A-Za-z.+-]+$' -and (Test-Path -LiteralPath (Join-Path $_.FullName 'VERSION') -PathType Leaf)))
+            }
+        })
+        foreach ($folder in $folders) {
+            # A folder with a file in use cannot be moved and so stays complete.
+            $gone = Join-Path $versions ('old-' + [Guid]::NewGuid().ToString('N'))
+            try {
+                [IO.Directory]::Move($folder.FullName, $gone)
+                Remove-Item -LiteralPath $gone -Recurse -Force
+            }
+            catch { throw "Could not remove $($folder.FullName). Close any running nex process and retry. $_" }
         }
     }
     finally { if ($lock) { $lock.Dispose() } }
     # Remove only directories that are now empty.
-    foreach ($dir in $installDir, $root) {
+    foreach ($dir in $installDir, $versions, $root) {
         if ((Test-Path -LiteralPath $dir) -and -not (Get-ChildItem -LiteralPath $dir -Force)) {
             Remove-Item -LiteralPath $dir -Force
         }

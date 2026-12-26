@@ -22,6 +22,18 @@
             catch { if ($try -eq 20) { throw }; Start-Sleep -Milliseconds 100 }
         }
     }
+    # Folders that nex made. Whatever else is in there belongs to the user.
+    function Get-Versions {
+        Get-ChildItem -LiteralPath $versions -Directory -Force | Where-Object {
+            -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            ($_.Name -match '^(new|old)-[0-9a-f]{32}$' -or
+                ($_.Name -match '^[0-9]+\.[0-9A-Za-z.+-]+$' -and (Test-Path -LiteralPath (Join-Path $_.FullName 'VERSION') -PathType Leaf)))
+        }
+    }
+    $item = Get-Item -LiteralPath $versions -Force -ErrorAction SilentlyContinue
+    if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "$versions is a link, but old versions in it get deleted. Remove the link and retry. $root itself may be a link. Nothing was installed."
+    }
     $work = Join-Path ([IO.Path]::GetTempPath()) ('nex-install-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $work | Out-Null
     try {
@@ -83,9 +95,16 @@
                 Remove-Item -LiteralPath $newExe -Force -ErrorAction SilentlyContinue
             }
         }
-        # Older versions and remains of interrupted installs. The next install retries files in use.
-        Get-ChildItem -LiteralPath $versions -Force | Where-Object { $_.Name -ne $version } |
-            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        # Older versions and remains of interrupted installs. A folder with a file in use cannot
+        # be moved and so stays complete. The next install tries again.
+        foreach ($old in @(Get-Versions | Where-Object { $_.Name -ne $version })) {
+            $gone = Join-Path $versions ('old-' + [Guid]::NewGuid().ToString('N'))
+            try {
+                [IO.Directory]::Move($old.FullName, $gone)
+                Remove-Item -LiteralPath $gone -Recurse -Force
+            }
+            catch { Write-Host "$($old.FullName) is still in use. The next install tries again to remove it." }
+        }
 
         # Read the raw registry value so entries such as %USERPROFILE% stay unexpanded.
         $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')

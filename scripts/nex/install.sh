@@ -12,10 +12,18 @@ main() {
         echo "nex: no prebuilt package for $(uname -s) $(uname -m); only Linux x86_64 is supported" >&2
         exit 1
     fi
+    if ! command -v flock >/dev/null; then
+        echo "nex: the installer needs the flock command, usually from the package util-linux; nothing was installed" >&2
+        exit 1
+    fi
     archive=nex-x86_64-unknown-linux-musl.tar.gz
     install_dir=$HOME/.local/bin
     root=$HOME/.local/share/nex
     versions=$root/versions
+    if [ -L "$versions" ]; then
+        echo "nex: $versions is a link, but old versions in it get deleted; remove the link and retry. $root itself may be a link" >&2
+        exit 1
+    fi
     link=$install_dir/.nex.new.$$
     staged=
     work=$(mktemp -d)
@@ -85,9 +93,16 @@ main() {
         rm -rf "$installed"
         exit 1
     }
-    # What is left are older versions and remains of interrupted installs.
-    for old in "$versions"/*; do
-        [ "$old" = "$installed" ] || rm -rf "$old" || echo "nex: could not remove $old" >&2
+    # What is left are older versions and remains of interrupted installs. A scan holds a lock
+    # on the VERSION of its workers, so a version in use stays until the next install.
+    for old in "$versions"/nex.??????; do
+        if [ "$old" = "$installed" ] || [ -L "$old" ]; then
+            continue
+        elif [ -f "$old/VERSION" ]; then
+            flock -n "$old/VERSION" rm -rf "$old"
+        else
+            rm -rf "$old"
+        fi || echo "nex: $old is still in use or cannot be removed; the next install tries again" >&2
     done
     rm -f "$install_dir"/.nex.new.*
 
