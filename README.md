@@ -6,7 +6,7 @@ Nex 是從 XScanner 2.0 延伸的本機依賴分析工具。第一個目標是�
 
 ## Nex 開發計畫
 
-Rust 版尚未發布，現有使用者請繼續使用 `xscanner` 和 `.xscanner/`。從原始碼建置後，目前可以設定來源、掃描 SQL Server 腳本與 C# 專案、查詢依賴，並找出修改會影響的程式。`--jobs` 和 MCP 仍是預定介面。
+Rust 版尚未發布，現有使用者請繼續使用 `xscanner` 和 `.xscanner/`。從原始碼建置後，目前可以設定來源、掃描 SQL Server 腳本與 C# 專案、查詢依賴，並找出修改會影響的程式。也可透過 MCP 查詢已發布的快照。`--jobs` 仍是預定介面。
 
 ### 設定來源（已可使用）
 
@@ -219,7 +219,26 @@ added  db::dbo.archiveorder  procs/ArchiveOrder.sql:1
 | `nex scan` | 更新索引，只分析有變動的部分 |
 | `nex impact` | 查看目前的修改影響誰，包含已刪除的物件 |
 | `nex scan --jobs 2` | 預定。限制並行分析數 |
-| `nex mcp --stdio --workspace .` | 預定。讓本機 Agent 唯讀查詢已發布的快照 |
+| `nex mcp --stdio --workspace .` | 讓本機 Agent 唯讀查詢已發布的快照 |
+
+### MCP 唯讀查詢
+
+在本機 MCP 用戶端設定程式 `nex`，參數為 `["mcp", "--stdio", "--workspace", "."]`，工作目錄設為已初始化的專案。工作區只在啟動時指定。標準輸入與輸出每行一則 JSON-RPC。完成握手後呼叫工具，例如
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nex_refs","arguments":{"object":"db::dbo.Orders","depth":3}}}
+```
+
+| 工具 | 參數與結果 |
+| --- | --- |
+| `nex_status` | 無參數。與 `nex status --json` 相同的狀態 |
+| `nex_find` | `query` 依 ID 或名稱片段搜尋，忽略大小寫 |
+| `nex_deps`、`nex_refs` | `object` 指定物件，可加 `depth`，預設 1 |
+| `nex_path`、`nex_explain` | `from` 與 `to` 指定起終點，可加 `depth`，預設不限 |
+| `nex_impact` | 可選 `base` 快照編號及 `depth`。比對基準與最近一次發布的快照，預設以前一份為基準，只有一份時與自身比較。要包含未掃描修改請在終端機執行 `nex impact` |
+| `nex_gaps` | 無參數。列出快照中的分析缺口與位置 |
+
+每次查詢都會比對來源檔案雜湊，回傳 `snapshot`、`stale` 與 `data`。過期、離線或尚未掃描時 `stale` 為 `true`。工具不會啟動分析器、發布快照、接受 SQL 或讀取指定路徑。若 SQLite 回報 `readonly_index`，請工作區管理者允許 SQLite 在 `.nex/` 建立 WAL 和 SHM 輔助檔，或用 SQLite 備份功能提供一致的副本，放在可寫入的 `.nex/`。不可只複製使用中的 `index.db`。
 
 ### 安裝與解除安裝
 

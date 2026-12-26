@@ -1,0 +1,187 @@
+use nex_core::{init, publish, Edge, Gap, Graph, Object};
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    io::Write,
+    path::PathBuf,
+    process::{self, Command, Stdio},
+};
+
+struct Project(PathBuf);
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Project {
+    fn new(label: &str) -> Self {
+        let root = env::temp_dir().join(format!("nex-mcp-{label}-{}", process::id()));
+        fs::create_dir(&root).unwrap();
+        init(&root, &[]).unwrap();
+        Self(root)
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nex"));
+        cmd.env_remove("NEX_SQL_WORKER")
+            .env_remove("NEX_CSHARP_WORKER");
+        cmd
+    }
+
+    fn cli(&self, args: &[&str]) -> String {
+        let result = self
+            .command()
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        String::from_utf8(result.stdout).unwrap()
+    }
+
+    fn calls(&self, calls: &[(&str, Value)]) -> Vec<Value> {
+        let mut child = self
+            .command()
+            .args(["mcp", "--stdio", "--workspace"])
+            .arg(&self.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for request in [
+            json!({"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":0,"method":"tools/list"}),
+        ] {
+            writeln!(input, "{request}").unwrap();
+        }
+        for (i, (name, args)) in calls.iter().enumerate() {
+            let request = json!({"jsonrpc":"2.0","id":i+1,"method":"tools/call","params":{"name":name,"arguments":args}});
+            writeln!(input, "{request}").unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let lines = String::from_utf8(output.stdout).unwrap();
+        let mut replies: Vec<Value> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), calls.len() + 2);
+        assert_eq!(replies[0]["id"], "init");
+        assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+        let tools = replies[1]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 8);
+        for tool in tools {
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+            assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        }
+        for (i, r) in replies[1..].iter().enumerate() {
+            assert_eq!(r["id"], i);
+        }
+        replies.split_off(2)
+    }
+}
+
+#[test]
+fn published_evidence_matches_cli_and_invalid_calls_are_isolated() {
+    let p = Project::new("query");
+    let a = Object::code("local", "cs", "method", "Start");
+    let b = Object::code("local", "cs", "method", "End");
+    let graph = Graph {
+        edges: vec![Edge {
+            from: a.id(),
+            to: b.id(),
+            kind: "CALLS".into(),
+            file: "Sample.cs".into(),
+            line: 7,
+        }],
+        gaps: vec![Gap {
+            from: a.id(),
+            reference: "unresolved_call: unknown".into(),
+            file: "Sample.cs".into(),
+            line: 8,
+        }],
+        objects: vec![a, b],
+    };
+    let id = publish(&p.0, &graph, || false).unwrap().unwrap();
+    let replies = p.calls(&[
+        ("nex_find", json!({"query":"start"})),
+        ("nex_deps", json!({"object":"Start"})),
+        ("nex_refs", json!({"object":"End"})),
+        ("nex_path", json!({"from":"Start","to":"End"})),
+        ("nex_explain", json!({"from":"Start","to":"End"})),
+        ("nex_status", json!({"workspace":"../elsewhere"})),
+        ("nex_find", json!({"query":"Start","sql":"SELECT 1"})),
+        ("nex_refs", json!({"object":"End","depth":-1})),
+        ("nex_scan", json!({})),
+        ("nex_deps", json!({"object":"missing"})),
+        ("nex_gaps", json!({})),
+    ]);
+    let data = |i: usize| &replies[i]["result"]["structuredContent"]["data"];
+    assert_eq!(data(0)[0]["name"], "Start");
+    for (i, args) in [
+        vec!["deps", "Start"],
+        vec!["refs", "End"],
+        vec!["path", "Start", "End"],
+        vec!["explain", "Start", "End"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let edge = &data(i + 1)[0];
+        assert_eq!(
+            p.cli(args),
+            format!(
+                "{}\t{}\t{}\t{}\t{}:{}\n",
+                edge["depth"],
+                edge["from"].as_str().unwrap(),
+                edge["kind"].as_str().unwrap(),
+                edge["to"].as_str().unwrap(),
+                edge["file"].as_str().unwrap(),
+                edge["line"]
+            )
+        );
+    }
+    for r in &replies[5..9] {
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    assert_eq!(replies[9]["result"]["isError"], true);
+    assert_eq!(data(10)[0]["line"], 8);
+    assert_eq!(
+        replies[10]["result"]["structuredContent"]["snapshot"]["id"],
+        id
+    );
+}
+
+#[test]
+fn live_edits_only_mark_the_published_comparison_stale() {
+    let p = Project::new("status");
+    assert_eq!(
+        p.calls(&[("nex_gaps", json!({}))])[0]["result"]["isError"],
+        true
+    );
+    assert!(!p.0.join(".nex/index.db").exists());
+    p.cli(&["scan"]);
+    let status = || serde_json::from_str::<Value>(&p.cli(&["status", "--json"])).unwrap();
+    let base = status()["snapshot"]["id"].clone();
+    fs::write(p.0.join("Example.sql"), "CREATE TABLE T (id int)").unwrap();
+    p.cli(&["scan"]);
+    let queries = [
+        ("nex_status", json!({})),
+        ("nex_impact", json!({"base":base})),
+    ];
+    let before = p.calls(&queries);
+    let comparison = &before[1]["result"]["structuredContent"];
+    assert_eq!(comparison["data"]["base"]["id"], base);
+    assert_eq!(comparison["stale"], false);
+    fs::write(p.0.join("Extra.sql"), "CREATE TABLE U (id int)").unwrap();
+    let after = p.calls(&queries);
+    assert_eq!(after[0]["result"]["structuredContent"]["data"], status());
+    let stale = &after[1]["result"]["structuredContent"];
+    assert_eq!(stale["stale"], true);
+    assert_eq!(stale["snapshot"], comparison["snapshot"]);
+    assert_eq!(stale["data"], comparison["data"]);
+}
