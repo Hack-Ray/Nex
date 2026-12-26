@@ -154,11 +154,16 @@ fn a_merge_conflict_is_an_uncommitted_file() {
     folder.git("main", &["checkout", "--quiet", "-"]);
     folder.write("main/src/a.sql", "main\n");
     folder.commit("main");
+    // Without a name Git stops before there is a conflict.
     let merge = Command::new("git")
+        .args(["-c", "user.name=demo"])
+        .args(["-c", "user.email=demo@example.invalid"])
         .args(["merge", "side"])
         .current_dir(folder.0.join("main"))
-        .output();
-    assert!(!merge.unwrap().status.success());
+        .output()
+        .unwrap();
+    let output = String::from_utf8_lossy(&merge.stdout);
+    assert!(output.contains("CONFLICT"), "{output}");
     assert_eq!(changed(&folder.of("main")), ["src/a.sql"]);
 }
 
