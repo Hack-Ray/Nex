@@ -462,6 +462,14 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
             return value is InvocationExpressionSyntax call && (name, NameOf(call.Expression)) is
                 ("GetStoredProcCommand", "CreateDatabase") or ("CreateSQLQuery", "OpenSession" or "OpenStatelessSession");
         }
+        // For a missing qualified type, Roslyn can represent part of its namespace
+        // as an error type. ContainingSymbol retains the entire qualifier.
+        if (type.ContainingSymbol is { } qualifier and not INamespaceSymbol { IsGlobalNamespace: true })
+        {
+            var prefix = qualifier.ToDisplayString();
+            if (prefix != package && !prefix.StartsWith(package + ".", StringComparison.Ordinal))
+                return false;
+        }
         return name switch
         {
             "GetStoredProcCommand" => type.Name.EndsWith("Database", StringComparison.Ordinal),

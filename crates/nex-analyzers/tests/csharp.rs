@@ -1305,6 +1305,9 @@ r.CreateSQLQuery("e");
 tool.GetStoredProcCommand("a"); tool.Execute("b");
 tool.ExecuteCommand("c"); tool.ExecuteQuery<int>("d"); tool.CreateSQLQuery("e");
 derived.ExecuteQuery<int>("EXEC dbo.p");
+Other.Database otherDb = null; otherDb.GetStoredProcCommand("a");
+Other.DataContext otherCtx = null; otherCtx.ExecuteCommand("b"); otherCtx.ExecuteQuery<int>("c");
+Other.ISession otherSession = null; otherSession.CreateSQLQuery("d");
 } }"#;
 
     // Then only the database APIs produce gaps. Never guess an EXECUTES target.
