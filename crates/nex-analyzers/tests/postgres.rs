@@ -1408,3 +1408,61 @@ fn statements_that_are_too_large_are_not_parsed() {
         ["1 - WRITES a", "2 - READS b"]
     );
 }
+
+#[test]
+fn set_local_compares_creation_schemas_without_losing_search_paths() {
+    expect(&[
+        (
+            "SET LOCAL search_path = public, extensions;\nCREATE TABLE t1(id int);\nTABLE t1;",
+            &[
+                "2 define table public.t1",
+                "3 - READS public|extensions.t1 <or >",
+            ],
+        ),
+        (
+            "SELECT set_config('search_path', 'public, extensions', true);\nCREATE TABLE t1(id int);",
+            &[
+                "1 - maybe EXECUTES public|extensions.set_config/3 <or >",
+                "2 define table public.t1",
+            ],
+        ),
+        (
+            "SET LOCAL search_path = app, public;\nCREATE TABLE t1(id int);",
+            &["2 - ? unknown_schema", "2 define table app.t1"],
+        ),
+        (
+            "SET LOCAL search_path = app, public;\nCREATE TRIGGER t AFTER INSERT ON orders EXECUTE FUNCTION app.audit();\nCREATE RULE r AS ON DELETE TO orders DO NOTHING;",
+            &[
+                "2 define trigger app.t on orders",
+                "2 t on orders EXECUTES app.audit/0",
+                "2 t on orders FIRES_ON app|public.orders <or >",
+                "3 define rule app.r on orders",
+                "3 r on orders FIRES_ON app|public.orders <or >",
+            ],
+        ),
+    ]);
+}
+
+#[test]
+fn otherwise_allows_a_default_path_but_rejects_empty_names() {
+    let units = [Unit {
+        file: "sample.sql".into(),
+        text: "SET LOCAL search_path = app; ALTER TABLE a ADD id int; TABLE a;".into(),
+        ..Unit::default()
+    }];
+    let results = PostgreSqlAnalyzer.analyze(&units).unwrap();
+    validate(&PostgreSqlAnalyzer, &units, &results).unwrap();
+    for definition in [true, false] {
+        let mut invalid = results.clone();
+        let alternative = if definition {
+            &mut invalid[0].definitions[0].otherwise
+        } else {
+            &mut invalid[0].references[0].otherwise
+        };
+        let schemas = alternative.as_mut().unwrap();
+        assert!(schemas.is_empty());
+        schemas.push(String::new());
+        let error = validate(&PostgreSqlAnalyzer, &units, &invalid).unwrap_err();
+        assert!(error.to_string().contains("a name is empty"), "{error}");
+    }
+}
