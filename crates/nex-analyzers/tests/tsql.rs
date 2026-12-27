@@ -826,9 +826,12 @@ fn given_one_of_several_jobs_fails_then_the_worker_never_finishes() {
     writeln!(input, r#"{{"type":"hello","protocol":2,"jobs":4}}"#).unwrap();
     for id in 0..50 {
         let language = if id == 25 { "plsql" } else { "tsql" };
-        writeln!(input, r#"{{"type":"analyze","id":{id},"language":"{language}","database_kind":"sqlserver","file":"a.sql","parameters":"","text":"SELECT 1"}}"#).unwrap();
+        // Fails when the worker is gone already.
+        let _ = writeln!(
+            input,
+            r#"{{"type":"analyze","id":{id},"language":"{language}","database_kind":"sqlserver","file":"a.sql","parameters":"","text":"SELECT 1"}}"#
+        );
     }
-    // Later writes can fail because the worker is gone.
     let _ = writeln!(input, r#"{{"type":"end","count":50}}"#);
     drop(input);
     let out = worker.wait_with_output().unwrap();
