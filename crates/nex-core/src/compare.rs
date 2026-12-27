@@ -93,18 +93,20 @@ impl Paths {
         }
     }
 
-    /// Keep the source layout but check existence against published files.
-    /// Recreating a deleted file must not change a historical comparison.
-    pub fn at_version(mut self, version: &Version) -> Self {
-        self.files.clear();
-        for source in &version.sources {
-            self.files.insert(source.id.clone(), HashSet::new());
-        }
+    /// Snapshots record relative file names, not the source roots. Never infer
+    /// historical moves from today's workspace layout.
+    pub fn at_version(version: &Version) -> Self {
+        let mut files: HashMap<String, HashSet<String>> = HashMap::new();
         for file in &version.files {
-            let files = self.files.entry(file.source.clone()).or_default();
-            files.insert(file.file.clone());
+            files
+                .entry(file.source.clone())
+                .or_default()
+                .insert(file.file.clone());
         }
-        self
+        Self {
+            files,
+            nested: HashMap::new(),
+        }
     }
 
     pub fn has(&self, source: &str, file: &str) -> bool {

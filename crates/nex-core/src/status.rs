@@ -104,10 +104,6 @@ pub(crate) fn unreadable(error: nex_store::StoreError) -> Error {
 }
 
 pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport> {
-    inspect(workspace, registry).map(|(report, _)| report)
-}
-
-pub(crate) fn inspect(workspace: &Workspace, registry: &Registry) -> Result<(StatusReport, Paths)> {
     let config = workspace.config()?;
     let (history, version) =
         nex_store::history_with_latest(workspace.root()).map_err(unreadable)?;
@@ -202,16 +198,13 @@ pub(crate) fn inspect(workspace: &Workspace, registry: &Registry) -> Result<(Sta
         _ if any(State::Offline) => State::Offline,
         _ => State::Current,
     };
-    Ok((
-        StatusReport {
-            index,
-            snapshot: last.map(SnapshotEntry::from),
-            snapshots: history.iter().map(SnapshotEntry::from).collect(),
-            reasons: reasons.into_iter().collect(),
-            sources,
-        },
-        paths,
-    ))
+    Ok(StatusReport {
+        index,
+        snapshot: last.map(SnapshotEntry::from),
+        snapshots: history.iter().map(SnapshotEntry::from).collect(),
+        reasons: reasons.into_iter().collect(),
+        sources,
+    })
 }
 
 fn changes(

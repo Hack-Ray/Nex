@@ -110,15 +110,18 @@ pub fn resolve_with_rules<'a>(
 
 /// The printed form of an object, which is valid input again. `kind` is that of its database.
 pub fn qualify(config: &Config, kind: &str, source: &str, schema: &str, name: &str) -> String {
-    let source = config.name(source);
-    format!("{source}::{}.{}", quote(kind, schema), quote(kind, name))
+    qualify_as(config.name(source), kind, schema, name)
+}
+
+fn qualify_as(alias: &str, kind: &str, schema: &str, name: &str) -> String {
+    format!("{alias}::{}.{}", quote(kind, schema), quote(kind, name))
 }
 
 /// Like [`qualify`], with the parameters of a PostgreSQL function outside of the quotes.
-pub(crate) fn qualify_object(config: &Config, object: &Object) -> String {
+pub(crate) fn qualify_object(alias: &str, object: &Object) -> String {
     let base = object.base_name();
     let kind = &object.database_kind;
-    let name = qualify(config, kind, &object.source, &object.schema, base);
+    let name = qualify_as(alias, kind, &object.schema, base);
     name + &object.name[base.len()..]
 }
 

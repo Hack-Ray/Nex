@@ -1505,8 +1505,12 @@ fn digest(key: &str, value: &str) -> String {
     Fingerprint::new("saved").with(key).with(value).finish()
 }
 
-pub(crate) fn describe(config: &Config, object: &Object) -> String {
-    let name = qualify_object(config, object);
+fn describe(config: &Config, object: &Object) -> String {
+    describe_as(config.name(&object.source), object)
+}
+
+pub(crate) fn describe_as(alias: &str, object: &Object) -> String {
+    let name = qualify_object(alias, object);
     match object.database.as_str() {
         "" => name,
         database => format!("{name} in {database}"),

@@ -255,3 +255,30 @@ fn given_a_read_only_wal_directory_when_sidecars_are_missing_then_explain_recove
         id
     );
 }
+
+#[test]
+fn given_live_settings_changes_then_default_impact_still_compares_published_sources() {
+    let p = Project::new("settings");
+    fs::write(p.0.join("sample.py"), "def sample():\n    return 1\n").unwrap();
+    p.cli(&["scan"]);
+    fs::write(p.0.join("sample.py"), "def sample():\n    return 2\n").unwrap();
+    p.cli(&["scan"]);
+    let queries = [("nex_status", json!({})), ("nex_impact", json!({}))];
+    let first = p.calls(&queries);
+    let comparison = &first[1]["result"]["structuredContent"];
+    assert_eq!(comparison["stale"], false);
+    assert_eq!(comparison["data"]["base"]["id"], 1);
+    assert_eq!(comparison["snapshot"]["id"], 2);
+    assert_eq!(comparison["data"]["changes"][0]["change"], "modified");
+
+    p.cli(&["database", "local", "postgresql"]);
+    fs::create_dir(p.0.join("unpublished")).unwrap();
+    p.cli(&["add", "unpublished", "--as", "added"]);
+    let after = p.calls(&queries);
+    let status = &after[0]["result"]["structuredContent"];
+    assert_eq!(status["data"]["reasons"], json!(["settings_changed"]));
+    let stale = &after[1]["result"]["structuredContent"];
+    assert_eq!(stale["stale"], true, "{}", after[1]);
+    assert_eq!(stale["snapshot"], comparison["snapshot"]);
+    assert_eq!(stale["data"], comparison["data"]);
+}

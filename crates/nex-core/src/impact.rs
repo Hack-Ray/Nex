@@ -22,7 +22,7 @@ use crate::analysis::{Registry, LEFT_OUT};
 use crate::compare::{self, FileChange, FileState, Files, Paths, Types};
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::scan::{collect, describe, Listed, UNAVAILABLE};
+use crate::scan::{collect, describe_as, Listed, UNAVAILABLE};
 use crate::status::{unreadable, ScannedRevision, SnapshotEntry, CLOSED, EMPTY};
 use crate::workspace::Workspace;
 use crate::{Edge, Graph, Object, Query};
@@ -309,7 +309,7 @@ pub fn impact(
         Side::new(&snapshot.graph, version),
         Side::new(&now.graph, &now.version),
         registry,
-        &config,
+        Some(&config),
         &paths,
     );
     Ok(report(comparison, &snapshot.info, kept, depth, unconfirmed))
@@ -323,14 +323,7 @@ pub fn published_impact(
     base: Option<i64>,
     depth: usize,
 ) -> Result<(crate::status::StatusReport, ImpactReport)> {
-    let config = workspace.config()?;
-    let (status, paths) = crate::status::inspect(workspace, registry)?;
-    if status.reasons.contains(&"settings_changed") {
-        return Err(Error::new(
-            "settings_changed",
-            "source settings differ from the snapshot; run nex scan before comparing",
-        ));
-    }
+    let status = crate::status::status(workspace, registry)?;
     let latest = status
         .snapshot
         .as_ref()
@@ -357,12 +350,12 @@ pub fn published_impact(
             "comparison needs two versioned snapshots",
         ));
     };
-    let paths = paths.at_version(after);
+    let paths = Paths::at_version(after);
     let comparison = Comparison::new(
         Side::new(&old.graph, before),
         Side::new(&now.graph, after),
         registry,
-        &config,
+        None,
         &paths,
     );
     let impact = report(
@@ -460,7 +453,9 @@ impl<'a> Side<'a> {
 struct Comparison<'a> {
     old: Side<'a>,
     new: Side<'a>,
-    config: &'a Config,
+    /// IDs and aliases in the target of the comparison, including offline
+    /// sources for a live comparison and only published sources for MCP.
+    sources: Vec<(&'a str, &'a str)>,
     paths: &'a Paths,
     /// File types of the snapshot.
     types: Types<'a>,
@@ -473,7 +468,7 @@ struct Comparison<'a> {
     /// What each file defines now: source, file, kind and name, but not the package.
     present: HashSet<[&'a str; 4]>,
     /// Sources whose SQL files were read as those of another database.
-    switched: BTreeSet<&'a str>,
+    switched: BTreeMap<&'a str, String>,
     /// Objects that are the same although their ID differs: from old to new, and back.
     renamed: [HashMap<String, String>; 2],
 }
@@ -495,7 +490,7 @@ impl<'a> Comparison<'a> {
         old: Side<'a>,
         new: Side<'a>,
         registry: &Registry,
-        config: &'a Config,
+        live: Option<&'a Config>,
         paths: &'a Paths,
     ) -> Self {
         let mut suspects = BTreeMap::new();
@@ -537,13 +532,45 @@ impl<'a> Comparison<'a> {
                 known && b.language != now.language
             })
         });
+        let switched = switched.map(|file| {
+            let kind = match live {
+                Some(config) => config.database_kind(&file.source),
+                None => registry
+                    .entries
+                    .iter()
+                    .find(|entry| {
+                        entry.language == file.language && !entry.database_kind.is_empty()
+                    })
+                    .map_or(file.language.as_str(), |entry| &entry.database_kind),
+            };
+            (file.source.as_str(), kind.to_owned())
+        });
+        let sources = match live {
+            Some(config) => {
+                let local = crate::config::LOCAL;
+                std::iter::once((local, local))
+                    .chain(
+                        config
+                            .sources
+                            .iter()
+                            .map(|s| (s.id.as_str(), s.alias.as_str())),
+                    )
+                    .collect()
+            }
+            None => new
+                .version
+                .sources
+                .iter()
+                .map(|s| (s.id.as_str(), s.alias.as_str()))
+                .collect(),
+        };
         Self {
-            switched: switched.map(|f| &*f.source).collect(),
+            switched: switched.collect(),
             present: present.collect(),
             types: Types::new(old.version),
             old,
             new,
-            config,
+            sources,
             paths,
             unstable,
             suspects,
@@ -593,27 +620,27 @@ impl<'a> Comparison<'a> {
     }
 
     fn sources(&self) -> Vec<SourceImpact> {
-        let ids = std::iter::once(crate::config::LOCAL)
-            .chain(self.config.sources.iter().map(|s| s.id.as_str()));
         let revision = |side: &Side, id: &str| {
             let source = side.version.sources.iter().find(|s| s.id == id);
             source.map(ScannedRevision::from)
         };
-        ids.map(|id| {
-            let (base, now) = (revision(&self.old, id), revision(&self.new, id));
-            let compared = base.is_some() && now.is_some();
-            SourceImpact {
-                alias: self.config.name(id).to_owned(),
-                compared,
-                files: match compared {
-                    true => self.files(id),
-                    false => Vec::new(),
-                },
-                base,
-                now,
-            }
-        })
-        .collect()
+        self.sources
+            .iter()
+            .map(|&(id, alias)| {
+                let (base, now) = (revision(&self.old, id), revision(&self.new, id));
+                let compared = base.is_some() && now.is_some();
+                SourceImpact {
+                    alias: alias.to_owned(),
+                    compared,
+                    files: match compared {
+                        true => self.files(id),
+                        false => Vec::new(),
+                    },
+                    base,
+                    now,
+                }
+            })
+            .collect()
     }
 
     fn files(&self, source: &str) -> Vec<FileChange> {
@@ -638,7 +665,7 @@ impl<'a> Comparison<'a> {
         let (old, new) = (&self.old.version.sources, &self.new.version.sources);
         for before in old {
             let alias = self.alias(&before.id);
-            if self.config.id_of(&before.id).is_none() {
+            if self.current_alias(&before.id).is_none() {
                 let detail =
                     "the source is no longer in the settings; its objects are not compared";
                 put(Some(&alias), None, "removed_source", detail.into());
@@ -654,8 +681,7 @@ impl<'a> Comparison<'a> {
                 }
             }
         }
-        for id in &self.switched {
-            let kind = self.config.database_kind(id);
+        for (id, kind) in &self.switched {
             let detail = format!(
                 "its SQL files are for {kind} now, and were for another database in the snapshot; its database objects are not compared"
             );
@@ -811,7 +837,8 @@ impl<'a> Comparison<'a> {
     /// Both graphs have the source, and the object is more than the file itself.
     fn is_compared(&self, object: &Object) -> bool {
         let has = |side: &Side| side.version.sources.iter().any(|s| s.id == object.source);
-        let switched = !object.database_kind.is_empty() && self.switched.contains(&*object.source);
+        let switched =
+            !object.database_kind.is_empty() && self.switched.contains_key(&*object.source);
         object.kind != "file" && !switched && has(&self.old) && has(&self.new)
     }
 
@@ -1115,16 +1142,26 @@ impl<'a> Comparison<'a> {
         all
     }
 
+    fn current_alias(&self, id: &str) -> Option<&str> {
+        self.sources
+            .iter()
+            .find(|(source, _)| *source == id)
+            .map(|(_, alias)| *alias)
+    }
+
     /// The alias now, or the one in the snapshot for a source that was removed.
     fn alias(&self, id: &str) -> String {
-        match self.config.id_of(id) {
-            Some(_) => self.config.name(id).to_owned(),
-            None => {
-                let mut sources = self.old.version.sources.iter();
-                let source = sources.find(|s| s.id == id);
-                source.map_or_else(|| id.to_owned(), |s| s.alias.clone())
-            }
-        }
+        self.current_alias(id)
+            .or_else(|| {
+                self.old
+                    .version
+                    .sources
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| s.alias.as_str())
+            })
+            .unwrap_or(id)
+            .to_owned()
     }
 
     fn name(&self, id: &str) -> String {
@@ -1132,10 +1169,10 @@ impl<'a> Comparison<'a> {
         let Some(object) = self.new.objects.get(id).or_else(old) else {
             return id.to_owned();
         };
-        if object.database_kind.is_empty() || self.config.id_of(&object.source).is_none() {
+        if object.database_kind.is_empty() || self.current_alias(&object.source).is_none() {
             return format!("{}::{}", self.alias(&object.source), object.name);
         }
-        describe(self.config, object)
+        describe_as(&self.alias(&object.source), object)
     }
 }
 
