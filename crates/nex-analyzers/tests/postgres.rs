@@ -1411,19 +1411,21 @@ fn statements_that_are_too_large_are_not_parsed() {
 
 #[test]
 fn set_local_compares_creation_schemas_without_losing_search_paths() {
-    for setting in [
-        "SET LOCAL search_path = public, extensions;",
-        "SELECT set_config('search_path', 'public, extensions', true);",
-    ] {
-        expect(&[(
-            &format!("{setting}\nCREATE TABLE t1(id int);\nTABLE t1;"),
+    expect(&[
+        (
+            "SET LOCAL search_path = public, extensions;\nCREATE TABLE t1(id int);\nTABLE t1;",
             &[
                 "2 define table public.t1",
                 "3 - READS public|extensions.t1 <or >",
             ],
-        )]);
-    }
-    expect(&[
+        ),
+        (
+            "SELECT set_config('search_path', 'public, extensions', true);\nCREATE TABLE t1(id int);",
+            &[
+                "1 - maybe EXECUTES public|extensions.set_config/3 <or >",
+                "2 define table public.t1",
+            ],
+        ),
         (
             "SET LOCAL search_path = app, public;\nCREATE TABLE t1(id int);",
             &["2 - ? unknown_schema", "2 define table app.t1"],

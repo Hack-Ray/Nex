@@ -549,3 +549,35 @@ fn set_local_compares_candidates_in_the_connected_database() {
     );
     assert!(sandbox.ok(&["refs", "db::app.cc"]).is_empty());
 }
+
+#[test]
+fn set_local_leaves_trigger_and_rule_schemas_to_their_table() {
+    let sandbox = Sandbox::postgres();
+    sandbox.write("db/tables.sql", "CREATE TABLE public.orders(id int);");
+    sandbox.write(
+        "db/save_order.sql",
+        "SET LOCAL search_path = app, public;\nCREATE TRIGGER t AFTER INSERT ON orders EXECUTE FUNCTION public.audit();\nCREATE RULE r AS ON DELETE TO orders DO NOTHING;",
+    );
+    sandbox.write(
+        "db/audit.sql",
+        "CREATE FUNCTION audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;",
+    );
+    assert_eq!(sandbox.gaps(), Vec::<String>::new());
+    let relations = sandbox.relations(&["refs", "db::public.orders"]);
+    for expected in [
+        "public.t on orders FIRES_ON public.orders save_order.sql:2",
+        "public.r on orders FIRES_ON public.orders save_order.sql:3",
+    ] {
+        assert!(relations.iter().any(|r| r == expected), "{relations:?}");
+    }
+
+    sandbox.write("db/other.sql", "CREATE TABLE app.orders(id int);");
+    let detail = "ambiguous: orders may be db::app.orders or db::public.orders";
+    assert_eq!(
+        sandbox.gaps(),
+        [
+            format!("save_order.sql:2 {detail}"),
+            format!("save_order.sql:3 {detail}"),
+        ]
+    );
+}

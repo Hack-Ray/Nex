@@ -955,8 +955,22 @@ impl Scan<'_> {
             Some((owner, _)) => owner.clone(),
             None => Object::code(&origin.source, &entry.language, "file", file),
         };
+        // A PostgreSQL trigger or rule lives in the schema of its table. Resolve
+        // the two readings before assigning its ID, even if the table is in another file.
+        let mut table_schemas = HashMap::new();
+        if let Some(rules) = rules.filter(|rules| rules.kind() == crate::POSTGRESQL) {
+            for r in &analysis.references {
+                if r.kind != "FIRES_ON" || r.otherwise.is_none() || r.uncertain {
+                    continue;
+                }
+                let Some(owner) = r.from else { continue };
+                if let Found::One(table) = self.locate(index, origin, rules, &Name::reference(r))? {
+                    table_schemas.insert(owner, table.schema);
+                }
+            }
+        }
         let mut owners: Vec<Option<Object>> = Vec::new();
-        for d in &analysis.definitions {
+        for (i, d) in analysis.definitions.iter().enumerate() {
             let line = origin.line(d.line);
             let outer: Option<Object> = d.from.and_then(|i| owners[i].clone());
             let owner = match rules {
@@ -988,7 +1002,13 @@ impl Scan<'_> {
                     self.gap(&base, "embedded_definition", detail, file, line);
                     None
                 }
-                Some(rules) => Some(index.object(&origin.source, rules, d)),
+                Some(rules) => {
+                    let mut object = index.object(&origin.source, rules, d);
+                    if let Some(schema) = table_schemas.remove(&i) {
+                        object.schema = schema;
+                    }
+                    Some(object)
+                }
             };
             // What only changes an object, but not one that was found, leaves the outer one.
             let is_defined = !d.partial || owner != outer;
@@ -1013,14 +1033,7 @@ impl Scan<'_> {
         for r in &analysis.references {
             let file = r.file.as_ref().unwrap_or(file);
             let line = origin.line(r.line);
-            let name = Name {
-                database: r.database.as_deref(),
-                schemas: &r.schemas,
-                otherwise: r.otherwise.as_deref(),
-                name: &r.name,
-                targets: &r.targets,
-                arguments: r.arguments.as_ref(),
-            };
+            let name = Name::reference(r);
             let found = match rules {
                 Some(rules) => self.locate(index, origin, rules, &name)?,
                 None => index.code(self.config, &origin.source, &entry.language, r),
@@ -1246,7 +1259,18 @@ struct Name<'a> {
     arguments: Option<&'a Arguments>,
 }
 
-impl Name<'_> {
+impl<'a> Name<'a> {
+    fn reference(r: &'a Reference) -> Self {
+        Self {
+            database: r.database.as_deref(),
+            schemas: &r.schemas,
+            otherwise: r.otherwise.as_deref(),
+            name: &r.name,
+            targets: &r.targets,
+            arguments: r.arguments.as_ref(),
+        }
+    }
+
     fn shown(&self, kind: &str) -> String {
         let mut parts: Vec<_> = self.database.iter().map(|d| quote(kind, d)).collect();
         match self.schemas {
