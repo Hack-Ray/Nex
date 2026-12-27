@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
@@ -17,9 +18,10 @@ internal static class Host
     public const int StackBytes = 256 * 1024 * 1024;
 
     /// <param name="analyze">
-    /// Reads the files one by one, or all of them before the first result.
+    /// Reads the files one by one, or all of them before the first result. It passes every
+    /// result on, from any thread and in any order.
     /// </param>
-    public static int Run(string name, Served analyzer, Func<IEnumerable<Request>, IEnumerable<Result>> analyze)
+    public static int Run(string name, Served analyzer, Action<IEnumerable<Request>, Action<Result>> analyze)
     {
         var exitCode = 1;
         var thread = new Thread(() =>
@@ -27,6 +29,7 @@ internal static class Host
             try
             {
                 Talk(analyzer, analyze);
+                Timing.Report(name);
                 exitCode = 0;
             }
             catch (Exception error)
@@ -41,25 +44,64 @@ internal static class Host
         return exitCode;
     }
 
-    private static void Talk(Served analyzer, Func<IEnumerable<Request>, IEnumerable<Result>> analyze)
+    /// <summary>
+    /// A closed input does not show that nex is gone, because nex closes it as soon as it has
+    /// sent all files. The analysis can take minutes after that.
+    /// </summary>
+    private static void StopWith(int nex)
+    {
+        void Wait()
+        {
+            try
+            {
+                using var process = Process.GetProcessById(nex);
+                process.WaitForExit();
+            }
+            catch (ArgumentException)
+            {
+                // It is gone already.
+            }
+        }
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                Wait();
+            }
+            catch (Exception)
+            {
+                // Not allowed to watch it. The next result that nobody reads ends this process.
+                return;
+            }
+            Environment.Exit(1);
+        }) { IsBackground = true };
+        thread.Start();
+    }
+
+    private static void Talk(Served analyzer, Action<IEnumerable<Request>, Action<Result>> analyze)
     {
         // Not the console encodings: Windows would use a code page, or add a BOM.
         var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
         using var input = new StreamReader(Console.OpenStandardInput(), utf8);
         using var output = new StreamWriter(Console.OpenStandardOutput(), utf8) { NewLine = "\n" };
 
-        void Send<T>(T message)
+        void Send<T>(T message) => Timing.Send(() =>
         {
-            output.WriteLine(JsonSerializer.Serialize(message, Json.Options));
-            output.Flush();
-        }
+            var line = JsonSerializer.Serialize(message, Json.Options);
+            lock (output)
+            {
+                output.WriteLine(line);
+                output.Flush();
+            }
+            return true;
+        });
 
-        Request Next()
+        Request Next() => Timing.Receive(() =>
         {
             var line = input.ReadLine() ?? throw new InvalidDataException("the input ended early");
             return JsonSerializer.Deserialize<Request>(line, Json.Options)
                 ?? throw new InvalidDataException("the input contains null");
-        }
+        });
 
         var received = 0;
         IEnumerable<Request> Files()
@@ -87,12 +129,15 @@ internal static class Host
         Send(new Hello("hello", Protocol, Version, [analyzer]));
         if (hello.Type != "hello" || hello.Protocol != Protocol)
             throw new InvalidDataException($"this worker needs protocol {Protocol}");
+        Jobs.Limit = Math.Max(hello.Jobs ?? 1, 1);
+        if (hello.Process is { } nex)
+            StopWith(nex);
         var sent = 0;
-        foreach (var result in analyze(Files()))
+        analyze(Files(), result =>
         {
             Send(result);
-            sent++;
-        }
+            Interlocked.Increment(ref sent);
+        });
         // nex publishes nothing without this last message.
         OwnFiles.Check();
         Send(new End("end", sent));

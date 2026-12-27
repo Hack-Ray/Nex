@@ -761,3 +761,67 @@ fn given_a_library_that_goes_away_then_the_worker_never_finishes() {
         "{error}"
     );
 }
+
+/// The worker with its input and output, for what nex itself never does.
+fn start() -> std::process::Child {
+    use std::process::{Command, Stdio};
+    Command::new(std::env::var_os(WORKER_VARIABLE).unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Without that a scan that is killed would leave a worker behind, which analyzes on.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn given_nex_is_killed_then_the_worker_stops() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    // Any process can stand in for nex. This one waits for its input.
+    let mut nex = start();
+    let mut worker = start();
+    let mut input = worker.stdin.take().unwrap();
+    let process = nex.id();
+    writeln!(
+        input,
+        r#"{{"type":"hello","protocol":2,"jobs":2,"process":{process}}}"#
+    )
+    .unwrap();
+    let mut output = BufReader::new(worker.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert!(line.contains("hello"), "{line}");
+    assert!(worker.try_wait().unwrap().is_none());
+    nex.kill().unwrap();
+    nex.wait().unwrap();
+    // The input is still open, so nothing else tells the worker.
+    line.clear();
+    output.read_to_string(&mut line).unwrap();
+    assert_eq!(line, "");
+    assert!(!worker.wait().unwrap().success());
+    drop(input);
+}
+
+/// The threads that still work must not make an incomplete result look complete.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn given_one_of_several_jobs_fails_then_the_worker_never_finishes() {
+    use std::io::Write;
+    let mut worker = start();
+    let mut input = worker.stdin.take().unwrap();
+    writeln!(input, r#"{{"type":"hello","protocol":2,"jobs":4}}"#).unwrap();
+    for id in 0..50 {
+        let language = if id == 25 { "plsql" } else { "tsql" };
+        writeln!(input, r#"{{"type":"analyze","id":{id},"language":"{language}","database_kind":"sqlserver","file":"a.sql","parameters":"","text":"SELECT 1"}}"#).unwrap();
+    }
+    // Later writes can fail because the worker is gone.
+    let _ = writeln!(input, r#"{{"type":"end","count":50}}"#);
+    drop(input);
+    let out = worker.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(error.contains("the request is not supported"), "{error}");
+    let output = String::from_utf8(out.stdout).unwrap();
+    assert!(!output.contains(r#""type":"end""#), "{output}");
+}

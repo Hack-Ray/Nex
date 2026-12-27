@@ -3,9 +3,9 @@
 //! stdout, which belongs to the protocol.
 
 use nex_analyzers::worker::Worker;
-use nex_analyzers::{sql_server, SqlServer};
+use nex_analyzers::{sql_server, Jobs, SqlServer};
 use nex_core::analysis::{line_count, Registry, SourceAnalyzer, Unit};
-use nex_core::scan::{scan, ScanReport};
+use nex_core::scan::{scan, scan_full, ScanReport};
 use nex_core::workspace::Workspace;
 use nex_core::{contract, init, latest_graph};
 use serde_json::{json, Value};
@@ -18,12 +18,15 @@ const MODE: &str = "NEX_TEST_WORKER_MODE";
 const STARTED: &str = "NEX_TEST_WORKER_STARTED";
 const RELEASE: &str = "NEX_TEST_WORKER_RELEASE";
 const UPDATED: &str = "NEX_TEST_WORKER_UPDATED";
+/// A file that exists as long as a worker runs. Each one adds a line with its jobs to
+/// another file of that name, which ends with `log`.
+const ALONE: &str = "NEX_TEST_WORKER_ALONE";
 
 fn main() {
     if let Ok(mode) = env::var(MODE) {
         return behave(&mode);
     }
-    let tests: [(&str, fn()); 12] = [
+    let tests: [(&str, fn()); 14] = [
         ("healthy_worker_passes_the_contract", healthy),
         ("large_batches_do_not_block_the_pipes", large_batches),
         ("failures_keep_the_last_snapshot", failures),
@@ -39,6 +42,8 @@ fn main() {
         ("installed_worker_is_kept_while_it_is_in_use", kept_in_use),
         ("only_the_dotnet_of_a_worker_counts", own_runtime),
         ("abort_names_what_the_system_needs", abort_hint),
+        ("workers_run_one_at_a_time_with_all_jobs", one_at_a_time),
+        ("order_of_the_results_does_not_matter", any_order),
     ];
     for (name, test) in tests {
         test();
@@ -107,7 +112,14 @@ fn behave(mode: &str) {
     if mode == "silent" {
         thread::sleep(LONG * 5);
     }
+    let alone = env::var_os(ALONE).map(PathBuf::from);
+    if let Some(alone) = &alone {
+        // Fails when another worker still runs.
+        fs::File::create_new(alone).unwrap();
+    }
     let mut count = 0;
+    let mut jobs = 0;
+    let mut kept = Vec::new();
     for line in io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
         if request["type"] == "end" {
@@ -116,6 +128,12 @@ fn behave(mode: &str) {
         }
         if request["type"] != "analyze" {
             assert_eq!(request["protocol"], 2);
+            jobs = request["jobs"].as_u64().unwrap() as usize;
+            if let Some(alone) = &alone {
+                let log = alone.with_extension("log");
+                let mut log = fs::File::options().create(true).append(true).open(log);
+                writeln!(log.as_mut().unwrap(), "{jobs}").unwrap();
+            }
             continue;
         }
         count += 1;
@@ -154,9 +172,22 @@ fn behave(mode: &str) {
             "repeated" => say(&result.to_string()),
             "left_out" => continue,
             "chatty" => eprintln!("{}", "diagnostic ".repeat(50)),
+            // As when several threads finish in another order.
+            "mixed" => {
+                kept.push(result);
+                continue;
+            }
             _ => {}
         }
         say(&result.to_string());
+    }
+    let turn = jobs.min(kept.len());
+    kept.rotate_left(turn);
+    kept.iter()
+        .rev()
+        .for_each(|result| say(&result.to_string()));
+    if let Some(alone) = &alone {
+        fs::remove_file(alone).unwrap();
     }
     // What an update or removal does to the files of a running worker.
     if let Some(library) = env::var_os(UPDATED) {
@@ -502,4 +533,66 @@ fn abort_hint() {
         cfg!(target_os = "linux")
     );
     assert!(!message("exit_at_once").contains("libssl"));
+}
+
+/// `--jobs` limits the whole scan only because no second worker runs at the same time.
+fn one_at_a_time() {
+    let sandbox = Sandbox::new("jobs");
+    // Together more than the core hands over at once.
+    let text = "table Large\n".to_owned() + &"\n".repeat(9 * 1024 * 1024);
+    for file in ["c.sql", "d.sql", "e.sql"] {
+        fs::write(sandbox.0.join(file), &text).unwrap();
+    }
+    let alone = sandbox.0.join("alone");
+    let new = |mode| worker(mode, LONG).env(ALONE, &alone).jobs(jobs(3));
+    sandbox.scan(new("healthy")).unwrap();
+    let log = fs::read_to_string(alone.with_extension("log")).unwrap();
+    assert_eq!(log, "3\n3\n");
+
+    // After a failure no other worker starts.
+    let before = latest_graph(&sandbox.0).unwrap();
+    fs::write(sandbox.0.join("b.sql"), "table New\n").unwrap();
+    fs::write(sandbox.0.join("a.other"), "").unwrap();
+    let started = sandbox.0.join("started");
+    let other = Worker::new(
+        env::current_exe().unwrap(),
+        "other",
+        &[".other"],
+        None,
+        LONG,
+    );
+    let mut registry = Registry::default();
+    registry.register(Box::new(new("crash"))).unwrap();
+    let other = other.env(MODE, "healthy").env(STARTED, &started);
+    registry.register(Box::new(other)).unwrap();
+    let error = scan(&Workspace::open(&sandbox.0).unwrap(), &registry).unwrap_err();
+    assert_eq!(error.code, "worker_failed");
+    assert!(!started.exists());
+    assert_eq!(latest_graph(&sandbox.0).unwrap(), before);
+}
+
+fn jobs(count: usize) -> Jobs {
+    count.to_string().parse().unwrap()
+}
+
+fn any_order() {
+    let sandbox = Sandbox::new("order");
+    for i in 0..9 {
+        let text = format!("table T{i}\nreads Orders\nreads Missing{i}\n");
+        fs::write(sandbox.0.join(format!("{i}.sql")), text).unwrap();
+    }
+    let scan = |mode, count| {
+        let mut registry = Registry::default();
+        let worker = worker(mode, LONG).jobs(jobs(count));
+        registry.register(Box::new(worker)).unwrap();
+        let mut report = scan_full(&Workspace::open(&sandbox.0).unwrap(), &registry).unwrap();
+        report.snapshot = 0;
+        let report = serde_json::to_value(report).unwrap();
+        (report, latest_graph(&sandbox.0).unwrap())
+    };
+    let expected = scan("healthy", 1);
+    assert_eq!(expected.0["gaps"].as_array().unwrap().len(), 9);
+    for count in [1, 2, 4] {
+        assert_eq!(scan("mixed", count), expected, "{count} jobs");
+    }
 }
