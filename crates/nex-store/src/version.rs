@@ -295,15 +295,24 @@ pub fn snapshot(root: &Path, id: Option<i64>) -> Result<Option<Snapshot>> {
 
 /// What the last snapshot was made from, without its graph.
 pub fn latest_version(root: &Path) -> Result<Option<(SnapshotInfo, Option<Version>)>> {
+    let (mut history, latest) = history_with_latest(root)?;
+    Ok(history.pop().map(|info| (info, latest)))
+}
+
+/// Retained snapshots and the inputs of the last one, from one SQLite read
+/// transaction. A concurrent publication cannot change the previous snapshot
+/// between selecting the history and reading the latest version.
+pub fn history_with_latest(root: &Path) -> Result<(Vec<SnapshotInfo>, Option<Version>)> {
     let Some(db) = read_only(root)? else {
-        return Ok(None);
+        return Ok((Vec::new(), None));
     };
     let db = db.unchecked_transaction()?;
-    let Some(info) = list(&db)?.pop() else {
-        return Ok(None);
+    let history = list(&db)?;
+    let latest = match history.last() {
+        Some(info) => version(&db, info.id)?,
+        None => None,
     };
-    let version = version(&db, info.id)?;
-    Ok(Some((info, version)))
+    Ok((history, latest))
 }
 
 fn version(db: &Connection, id: i64) -> Result<Option<Version>> {

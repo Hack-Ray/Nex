@@ -109,9 +109,10 @@ pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport
 
 pub(crate) fn inspect(workspace: &Workspace, registry: &Registry) -> Result<(StatusReport, Paths)> {
     let config = workspace.config()?;
-    let history = nex_store::history(workspace.root()).map_err(unreadable)?;
-    let last = nex_store::latest_version(workspace.root()).map_err(unreadable)?;
-    let base = last.as_ref().and_then(|(_, version)| version.as_ref());
+    let (history, version) =
+        nex_store::history_with_latest(workspace.root()).map_err(unreadable)?;
+    let last = history.last();
+    let base = version.as_ref();
     let mut reasons = BTreeSet::new();
     match base {
         Some(base) => {
@@ -204,7 +205,7 @@ pub(crate) fn inspect(workspace: &Workspace, registry: &Registry) -> Result<(Sta
     Ok((
         StatusReport {
             index,
-            snapshot: last.as_ref().map(|(info, _)| info.into()),
+            snapshot: last.map(SnapshotEntry::from),
             snapshots: history.iter().map(SnapshotEntry::from).collect(),
             reasons: reasons.into_iter().collect(),
             sources,
