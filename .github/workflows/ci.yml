@@ -42,7 +42,11 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
-      - run: dotnet --version | grep -E '^10\.0\.'
+      - name: Select the .NET 10 SDK for Nex
+        shell: bash
+        run: |
+          cp workers/global.json .
+          dotnet --version | grep -E '^10\.0\.'
       - run: dotnet build workers/Nex.SqlServer --configuration Release --output target/sql-worker
       - run: dotnet build workers/Nex.CSharp --configuration Release --output target/csharp-worker
       - name: Test the workers

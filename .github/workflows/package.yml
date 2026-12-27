@@ -31,6 +31,11 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
+      - name: Select the .NET 10 SDK for Nex
+        shell: bash
+        run: |
+          cp workers/global.json .
+          dotnet --version | grep -E '^10\.0\.'
       - name: Reject invalid worker manifests and unknown licenses
         run: sh scripts/nex/test-package.sh
       - name: Package
@@ -66,6 +71,11 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
+      - name: Select the .NET 10 SDK for Nex
+        shell: bash
+        run: |
+          cp workers/global.json .
+          dotnet --version | grep -E '^10\.0\.'
       - name: Collect the package
         shell: bash
         run: |
