@@ -156,6 +156,54 @@ fn a_table_leads_to_the_function_the_python_service_and_its_caller() {
 }
 
 #[test]
+fn mapped_models_use_the_binding_of_the_python_service() {
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "server/src/shop/models.py",
+        r#"from django.db import models
+from sqlalchemy.orm import DeclarativeBase
+
+class Purchase(models.Model):
+    class Meta:
+        db_table = "orders"
+
+class Base(DeclarativeBase): pass
+class Order(Base):
+    __tablename__ = "orders"
+"#,
+    );
+    sandbox.write(
+        "server/src/shop/orm.py",
+        r#"from .models import Order, Purchase
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+def recent(s: Session):
+    return s.scalars(select(Order)).all()
+
+def store():
+    Purchase.objects.create(total=10)
+
+def uncertain(s: Session, entity):
+    return s.get(entity, 1)
+"#,
+    );
+    let gaps = sandbox.gaps();
+    assert!(
+        gaps.iter()
+            .any(|gap| gap.starts_with("src/shop/orm.py:12 unsupported_database_call:")),
+        "{gaps:?}"
+    );
+    let refs = sandbox.relations(&["refs", "db::orders"]);
+    for expected in [
+        "1 src.shop.orm.recent READS orders src/shop/orm.py:6",
+        "1 src.shop.orm.store WRITES orders src/shop/orm.py:9",
+    ] {
+        assert!(refs.iter().any(|line| line == expected), "{refs:?}");
+    }
+}
+
+#[test]
 fn a_second_scan_uses_the_analysis_again_and_finds_the_same() {
     let sandbox = Sandbox::new();
     let strip = |mut report: Value| {
