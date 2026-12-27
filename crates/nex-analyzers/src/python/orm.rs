@@ -16,6 +16,7 @@ pub enum Target {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Orm {
+    Metadata(Option<Rc<str>>),
     Table(Rc<str>),
     Manager(Id),
     Query(Target, Dialect),
@@ -56,6 +57,42 @@ fn table(name: &str, schema: Option<&str>) -> Option<String> {
         Some(schema) => Some(format!("{}.{name}", identifier(schema)?)),
         None => Some(name),
     }
+}
+
+fn relationship_lookup(key: &str) -> bool {
+    let Some((_, suffix)) = key.split_once("__") else {
+        return false;
+    };
+    // A single field lookup such as total__gte doesn't follow a relationship.
+    !matches!(
+        suffix,
+        "exact"
+            | "iexact"
+            | "contains"
+            | "icontains"
+            | "in"
+            | "gt"
+            | "gte"
+            | "lt"
+            | "lte"
+            | "startswith"
+            | "istartswith"
+            | "endswith"
+            | "iendswith"
+            | "range"
+            | "isnull"
+            | "regex"
+            | "iregex"
+            | "date"
+            | "year"
+            | "month"
+            | "day"
+            | "week"
+            | "week_day"
+            | "hour"
+            | "minute"
+            | "second"
+    )
 }
 
 impl<'a> Walker<'_, 'a> {
@@ -183,14 +220,29 @@ impl<'a> Walker<'_, 'a> {
         let name = suffix.rsplit('.').next()?;
         let args = &call.arguments;
         match name {
-            "Table" => {
+            "MetaData" | "Table" => {
                 if args.is_open {
                     return None;
                 }
-                let name = self.constant(&args.first_of("name", 0))?;
-                let schema = match args.value("schema", usize::MAX) {
-                    Some(value) => Some(self.constant(&value)?),
+                let position = if name == "MetaData" { 0 } else { usize::MAX };
+                let schema: Option<Rc<str>> = match args.value("schema", position) {
+                    Some(value) if single(&value) == Some(&Ty::None) => None,
+                    Some(value) => Some(self.constant(&value)?.into()),
                     None => None,
+                };
+                if name == "MetaData" {
+                    return Some(Orm::Metadata(schema).value());
+                }
+                let name = self.constant(&args.first_of("name", 0))?;
+                let schema = match schema {
+                    Some(explicit) => Some(explicit),
+                    None => {
+                        let metadata = args.first_of("metadata", 1);
+                        let Ty::Orm(Orm::Metadata(default)) = single(&metadata)? else {
+                            return None;
+                        };
+                        default.clone()
+                    }
                 };
                 Some(Orm::Table(table(&name, schema.as_deref())?.into()).value())
             }
@@ -261,7 +313,7 @@ impl<'a> Walker<'_, 'a> {
             Orm::Table(table) if matches!(name, "select" | "insert" | "update" | "delete") => {
                 return Orm::Statement(Target::Table(table.clone()), name != "select").value();
             }
-            Orm::Table(_) => return Value::unknown(),
+            Orm::Table(_) | Orm::Metadata(_) => return Value::unknown(),
             Orm::Statement(_, _) => {
                 if !matches!(
                     name,
@@ -286,6 +338,20 @@ impl<'a> Walker<'_, 'a> {
             Orm::Manager(class) => (Target::Model(*class), None),
             Orm::Query(target, dialect) => (target.clone(), dialect.clone()),
         };
+        let crosses_relation = call.arguments.values().any(|(key, value, _)| {
+            if let Some(key) = key {
+                return relationship_lookup(key);
+            }
+            matches!(
+                name,
+                "order_by" | "values" | "values_list" | "only" | "defer"
+            ) && self
+                .constant(value)
+                .is_some_and(|field| field.contains("__"))
+        });
+        if crosses_relation || call.arguments.is_open {
+            self.mapped(name, call.line);
+        }
         let method = name
             .strip_prefix('a')
             .filter(|s| {

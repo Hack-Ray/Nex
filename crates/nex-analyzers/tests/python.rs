@@ -1371,3 +1371,49 @@ fn everything_below_the_limit_fits_on_the_stack() {
         analyze(&[("a.py", text)]);
     }
 }
+
+#[test]
+fn sqlalchemy_uses_metadata_schema_unless_the_table_overrides_it() {
+    cases(&[(
+        r#"from sqlalchemy import Table, MetaData, select
+from sqlalchemy.orm import Session
+metadata = MetaData(schema="sales")
+orders = Table("orders", metadata)
+events = Table("events", metadata, schema="audit")
+def f(s: Session, schema):
+    s.execute(select(orders))
+    s.execute(events.insert())
+    unknown = Table("unknown", MetaData(schema=schema))
+    s.execute(select(unknown))
+"#,
+        &[
+            "7 f bound: SELECT * FROM \"sales\".\"orders\"",
+            "8 f bound: INSERT INTO \"audit\".\"events\" DEFAULT VALUES",
+            "10 f ? unsupported_database_call",
+        ],
+    )]);
+}
+
+#[test]
+fn django_relation_lookups_keep_the_base_table_and_flag_the_related_one() {
+    cases(&[(
+        r#"from django.db import models
+class Order(models.Model):
+    class Meta:
+        db_table = "orders"
+def f():
+    Order.objects.filter(customer__name="sample").count()
+def g():
+    Order.objects.filter(total__gte=3).update(total=10)
+def h():
+    Order.objects.values("customer__email")
+"#,
+        &[
+            "6 f ? unsupported_database_call",
+            "6 f bound: SELECT * FROM \"orders\"",
+            "8 g bound: INSERT INTO \"orders\" DEFAULT VALUES",
+            "10 h ? unsupported_database_call",
+            "10 h bound: SELECT * FROM \"orders\"",
+        ],
+    )]);
+}
