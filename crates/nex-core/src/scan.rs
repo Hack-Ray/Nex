@@ -965,6 +965,7 @@ impl Scan<'_> {
                     let name = Name {
                         database: d.database.as_deref(),
                         schemas: d.schema.as_slice(),
+                        otherwise: d.otherwise.as_deref(),
                         name: &d.name,
                         targets: std::slice::from_ref(&d.kind),
                         arguments: None,
@@ -1015,6 +1016,7 @@ impl Scan<'_> {
             let name = Name {
                 database: r.database.as_deref(),
                 schemas: &r.schemas,
+                otherwise: r.otherwise.as_deref(),
                 name: &r.name,
                 targets: &r.targets,
                 arguments: r.arguments.as_ref(),
@@ -1047,10 +1049,7 @@ impl Scan<'_> {
         Ok(())
     }
 
-    /// Find the one object that a name in SQL can mean.
-    ///
-    /// Scripts of a source refer to that source and to the database bound to it. SQL in a
-    /// program refers only to the bound database.
+    /// Find the one object that a name in SQL can mean, whichever way its text is run.
     fn locate(
         &self,
         index: &Index,
@@ -1058,6 +1057,52 @@ impl Scan<'_> {
         rules: &dyn DatabaseRules,
         name: &Name,
     ) -> Result<Found> {
+        let (first, mut all) = self.locate_in(index, origin, rules, name)?;
+        let Some(schemas) = name.otherwise else {
+            return Ok(first);
+        };
+        let other = Name { schemas, ..*name };
+        let (second, others) = self.locate_in(index, origin, rules, &other)?;
+        // One way can be sure of what the other one only suggests: a single object, or the one
+        // in the default schema if the schemas are not known.
+        let agrees = |found: &Found, others: &[String], schemas: &[String]| match found {
+            Found::One(object) => {
+                let is_default = object.schema == rules.default_schema();
+                let known = describe(self.config, object);
+                (others.len() == 1 || (is_default && schemas.is_empty())) && others.contains(&known)
+            }
+            Found::Missing(..) => false,
+        };
+        if agrees(&first, &others, schemas) {
+            return Ok(first);
+        }
+        if agrees(&second, &all, name.schemas) {
+            return Ok(second);
+        }
+        if all == others {
+            return Ok(first);
+        }
+        let mut unknown = "";
+        if all.is_empty() || others.is_empty() {
+            unknown = " or an object that is not known";
+        }
+        all.extend(others);
+        let schemas = &[];
+        let shown = Name { schemas, ..*name }.shown(rules.kind());
+        Ok(ambiguous(&shown, &mut all, unknown))
+    }
+
+    /// The same for one way, with all objects that it can be.
+    ///
+    /// Scripts of a source refer to that source and to the database bound to it. SQL in a
+    /// program refers only to the bound database.
+    fn locate_in(
+        &self,
+        index: &Index,
+        origin: &Origin,
+        rules: &dyn DatabaseRules,
+        name: &Name,
+    ) -> Result<(Found, Vec<String>)> {
         let source = origin.source.as_str();
         let kind = rules.kind();
         let (entries, confirmed) = index.find(rules, name);
@@ -1096,14 +1141,12 @@ impl Scan<'_> {
         };
         let shown = name.shown(kind);
         let ambiguous = |mut all: Vec<String>| {
-            all.sort();
-            all.dedup();
-            let detail = format!("{shown} may be {}", all.join(" or "));
-            Ok(Found::Missing("ambiguous", detail))
+            let found = ambiguous(&shown, &mut all, "");
+            Ok((found, all))
         };
         let unconfirmed = || {
             let detail = format!("{shown}; no source confirms that it is this database");
-            Found::Missing("cross_database", detail)
+            (Found::Missing("cross_database", detail), Vec::new())
         };
         let mut hits: BTreeMap<&Object, &Entry> = BTreeMap::new();
         for text in &schemas {
@@ -1148,11 +1191,15 @@ impl Scan<'_> {
         }
         if !hits.is_empty() {
             let sure: Vec<_> = hits.keys().filter(|o| confirmed.contains(**o)).collect();
+            let found = |object: &Object| {
+                let all = vec![describe(self.config, object)];
+                Ok((Found::One(object.clone()), all))
+            };
             return match (name.database, sure.as_slice()) {
                 // Scripts that do not name their database all mean the same one, but
                 // that can also be the database of another hit.
-                (None, [one]) if hits.len() == 1 => Ok(Found::One((**one).clone())),
-                (Some(_), [one]) => Ok(Found::One((**one).clone())),
+                (None, [one]) if hits.len() == 1 => found(one),
+                (Some(_), [one]) => found(one),
                 (Some(_), []) => Ok(unconfirmed()),
                 _ => ambiguous(hits.keys().map(|o| describe(self.config, o)).collect()),
             };
@@ -1166,7 +1213,10 @@ impl Scan<'_> {
         let known = |database| index.knows(source, rules, database);
         Ok(match name.database {
             Some(database) if !known(database) => unconfirmed(),
-            _ => Found::Missing("not_found", index.explain(rules, name, shown)),
+            _ => {
+                let detail = index.explain(rules, name, shown);
+                (Found::Missing("not_found", detail), Vec::new())
+            }
         })
     }
 }
@@ -1177,9 +1227,17 @@ enum Found {
     Missing(&'static str, String),
 }
 
+fn ambiguous(shown: &str, all: &mut Vec<String>, more: &str) -> Found {
+    all.sort();
+    all.dedup();
+    let detail = format!("{shown} may be {}{more}", all.join(" or "));
+    Found::Missing("ambiguous", detail)
+}
+
 struct Name<'a> {
     database: Option<&'a str>,
     schemas: &'a [String],
+    otherwise: Option<&'a [String]>,
     name: &'a str,
     targets: &'a [String],
     /// For a call of a function.

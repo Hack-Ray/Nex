@@ -109,6 +109,9 @@ pub struct Definition {
     /// The database that the script selected, when it says so.
     pub database: Option<String>,
     pub schema: Option<String>,
+    /// For a change: like [`Reference::otherwise`], with at most one schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otherwise: Option<Vec<String>>,
     /// Name under which other programs import this code, for example an assembly.
     /// Equal names in different packages are different objects.
     #[serde(default)]
@@ -177,6 +180,10 @@ pub struct Reference {
     pub database: Option<String>,
     /// Schemas in the order in which the database tries them. Empty when unknown.
     pub schemas: Vec<String>,
+    /// The same if the text is run in the other way that is possible, for example without a
+    /// transaction around it. The object is only known when both ways lead to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otherwise: Option<Vec<String>>,
     /// The package that defines the name. Without a `source`, exactly one source must
     /// have that package. Without either, code means its own source.
     #[serde(default)]
@@ -309,6 +316,8 @@ fn check(
         word(&d.kind, u8::is_ascii_lowercase)?;
         named(&[Some(&d.name), d.schema.as_ref(), d.database.as_ref()])?;
         named(&[d.package.as_ref()])?;
+        let otherwise = d.otherwise.iter().flatten();
+        named(&otherwise.map(Some).collect::<Vec<_>>())?;
     }
     for r in &result.references {
         match r.file {
@@ -321,7 +330,8 @@ fn check(
             word(target, u8::is_ascii_lowercase)?;
         }
         named(&[Some(&r.name), r.database.as_ref(), r.package.as_ref()])?;
-        named(&r.schemas.iter().map(Some).collect::<Vec<_>>())?;
+        let schemas = r.schemas.iter().chain(r.otherwise.iter().flatten());
+        named(&schemas.map(Some).collect::<Vec<_>>())?;
     }
     for f in &result.findings {
         line(f.line)?;

@@ -133,10 +133,10 @@ Unconfirmed:
 
 - **涵蓋範圍** 資料表、View、materialized view、函式、程序、彙總函式、觸發程序與規則，以及它們的讀取、寫入、執行、外部索引鍵、繼承與分割表。`LANGUAGE sql` 與 `LANGUAGE plpgsql` 的本體、`BEGIN ATOMIC` 和 `DO` 區塊都會分析，行號是檔案中的行號。語法以 PostgreSQL 18 為準。
 - **名稱大小寫** 沒加引號的名稱轉成小寫，加引號的保留原樣，超過 63 bytes 的部分截斷。查詢時也一樣，`Orders` 找的是 `orders`，`nex refs 'pg::public."Orders"'` 找的是另一張表。
-- **schema** 沒寫 schema 時，只接受唯一且位於 `public` 的物件，否則列出候選。檔案中的 `SET search_path` 與 `set_config` 會依順序套用到後面的陳述式，函式本體則只看函式自己的 `SET search_path` 子句，因為執行時由呼叫端決定。含有 `"$user"` 的其他設定視為不確定。
+- **schema** 沒寫 schema 時，只接受唯一且位於 `public` 的物件，否則列出候選。檔案中的 `SET search_path` 與 `set_config` 會依順序套用到後面的陳述式，函式本體則只看函式自己的 `SET search_path` 子句，因為執行時由呼叫端決定。含有 `"$user"` 的其他設定視為不確定。`SET LOCAL` 與 `set_config(…, true)` 只在交易中有效，檔案沒有寫 `BEGIN` 時無法確認執行時有沒有交易，因此兩種情況都會對應：找到同一個物件時照常建立關係，不同則列為 `ambiguous`。此時建立的物件若屬於不同的 schema，會記錄在 `SET LOCAL` 指定的 schema，並列為 `unknown_schema`。
 - **多載** 函式名稱包含參數型別，例如 `save_order(integer,numeric)`，查詢時可以省略。`int4` 與 `integer` 等寫法視為相同型別。呼叫依引數的個數與名稱排除不可能的多載，剩下不只一個時列為 `ambiguous`，不從引數推測型別。
 - **內建函式** 不列入。`pg_catalog` 與 `information_schema` 的物件也不列入。來源中有函式與內建函式同名而呼叫沒寫 schema 時，列為 `ambiguous`。不是內建又找不到的函式，例如擴充套件提供的函式，列為 `not_found`。
-- **暫存表** 不列入，存在期間同名的資料表會被它遮住。`COMMIT`、`ROLLBACK`、savepoint、`ON COMMIT DROP`、`DROP` 與 `DISCARD` 都會計入，函式之間互不影響。只在某個分支或迴圈中建立，或檔案沒有寫 `BEGIN` 卻有 `ROLLBACK` 或 `ON COMMIT DROP` 時，無法確認它是否還在，存取同名的資料表列為 `ambiguous`。`search_path` 也會隨交易還原。
+- **暫存表** 不列入，存在期間同名的資料表會被它遮住，建立它的查詢讀取的則是原本的資料表。`COMMIT`、`ROLLBACK`、savepoint、`ON COMMIT DROP`、`DROP` 與 `DISCARD` 都會計入，函式之間互不影響。只在某個分支或迴圈中建立、建立之前可能已經 `RETURN`、由 `PREPARE` 的陳述式建立，或檔案沒有寫 `BEGIN` 卻有 `ROLLBACK` 或 `ON COMMIT DROP` 時，無法確認它是否還在，存取同名的資料表列為 `ambiguous`。`search_path` 也會隨交易還原。
 - **缺口** `EXECUTE` 的內容是常數時照常分析，其他列為 `dynamic_sql`。其他語言的本體列為 `external_code`。`ALTER … RENAME`、`SET SCHEMA`，以及用 `ALTER FUNCTION` 修改 `search_path` 列為 `unsupported_statement`，nex 只認得原本的定義。`IMPORT FOREIGN SCHEMA` 也是，因為引入的資料表未知。
 - **語法錯誤** 只略過出錯的陳述式並列出行號。引號或註解沒有結尾時，該處以後不分析。巢狀太深的陳述式，或扣除 `VALUES` 中的常數列後仍超過 100 萬個詞彙單元的陳述式，列為 `analysis_failed`。
 - **psql 與 pg_dump** 可以直接分析 `pg_dump` 的輸出，`COPY … FROM stdin` 的資料會略過。`\copy` 視為讀寫，`\connect` 之後的物件屬於該資料庫，`\i` 列為 `included_file`，被引入的檔案若在來源內會單獨分析。用 `:name` 變數組成的物件名稱列為 `dynamic_sql`。`\if` 的每個分支都分析。

@@ -340,6 +340,93 @@ fn a_table_is_no_temporary_one_after_the_transaction() {
 }
 
 #[test]
+fn set_local_without_begin_is_a_gap_only_if_it_matters() {
+    let sandbox = Sandbox::postgres();
+    sandbox.write("db/save_order.sql", "");
+    sandbox.write("db/tables.sql", "CREATE TABLE orders (id int, total int);\nCREATE TABLE customers (id int);\nCREATE TABLE other.customers (id int);\nCREATE TABLE app.items (id int);\nCREATE TABLE app.lines (id int);\nCREATE TABLE old.lines (id int);\n");
+    let script = |schemas: &str| {
+        format!("SET LOCAL search_path = {schemas};\nDELETE FROM orders;\nDELETE FROM customers;\nDELETE FROM items;\nDELETE FROM lines;\nDELETE FROM nowhere;\n")
+    };
+    sandbox.write("db/a.sql", &script("other, public"));
+    sandbox.write("db/b.sql", &script("other"));
+    sandbox.write("db/c.sql", &script("app, public"));
+    sandbox.write("db/d.sql", &format!("BEGIN; {}", script("app, public")));
+    sandbox.write(
+        "db/e.sql",
+        "SET LOCAL search_path = app;\nCREATE TABLE made (id int);\nDELETE FROM made;\nALTER TABLE items ADD x int REFERENCES public.orders;\n",
+    );
+    sandbox.write("db/f.sql", "SET LOCAL search_path = other;\nALTER TABLE customers ADD x int;\nSET search_path = app;\nSET LOCAL search_path TO DEFAULT;\nDELETE FROM items;\n");
+    let gaps = sandbox.gaps();
+    assert_eq!(
+        gaps,
+        sandbox.gaps(),
+        "a second scan uses what the first one saved"
+    );
+    let of = |file: &str| -> Vec<_> {
+        let all = gaps.iter().filter_map(|g| g.strip_prefix(file));
+        all.map(str::to_owned).collect()
+    };
+    let customers = ":3 ambiguous: customers may be db::other.customers or db::public.customers";
+    let lost = "or an object that is not known";
+    let a = of("a.sql");
+    assert_eq!(a[0], customers, "{a:?}");
+    assert!(!a.iter().any(|g| g.starts_with(":2 ")), "{a:?}");
+    let b = of("b.sql");
+    assert_eq!(
+        b[0],
+        format!(":2 ambiguous: orders may be db::public.orders {lost}")
+    );
+    assert_eq!(b[1], customers);
+    let c = of("c.sql");
+    assert_eq!(c.len(), 2, "{c:?}");
+    assert_eq!(
+        c[0],
+        ":5 ambiguous: lines may be db::app.lines or db::old.lines"
+    );
+    assert!(c[1].starts_with(":6 not_found: "), "{c:?}");
+    let d = of("d.sql");
+    assert_eq!(d.len(), 1, "{d:?}");
+    let e = of("e.sql");
+    assert!(
+        e.len() == 1 && e[0].starts_with(":2 unknown_schema: made "),
+        "{e:?}"
+    );
+    assert_eq!(of("f.sql"), [customers.replace(":3", ":2")]);
+
+    let places = |name: &str| -> Vec<_> {
+        let all = sandbox.relations(&["refs", name]).into_iter();
+        all.map(|l| l.rsplit(' ').next().unwrap().to_owned())
+            .collect()
+    };
+    for (name, expected) in [
+        (
+            "db::orders",
+            ["a.sql:2", "c.sql:2", "d.sql:2", "e.sql:4"].as_slice(),
+        ),
+        ("db::public.customers", &["c.sql:3", "d.sql:3"]),
+        ("db::other.customers", &[]),
+        (
+            "db::app.items",
+            &["c.sql:4", "d.sql:4", "e.sql:4", "f.sql:5"],
+        ),
+        ("db::app.made", &["e.sql:3"]),
+    ] {
+        let found = places(name);
+        for place in expected {
+            assert!(found.contains(&(*place).to_owned()), "{name}: {found:?}");
+        }
+        assert!(
+            !found.iter().any(|p| p.starts_with('b')),
+            "{name}: {found:?}"
+        );
+        assert!(
+            !expected.is_empty() || found.is_empty(),
+            "{name}: {found:?}"
+        );
+    }
+}
+
+#[test]
 fn incremental_and_complete_scans_agree() {
     let sandbox = Sandbox::postgres();
     sandbox.ok(&["scan"]);

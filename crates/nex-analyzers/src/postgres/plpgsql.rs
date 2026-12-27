@@ -50,6 +50,8 @@ pub fn run(walker: &mut Walker, text: &str) {
         cursors: HashSet::new(),
         broken: false,
     };
+    // `RETURN` leads to its end.
+    body.walker.flow.enter();
     body.options();
     let mut done = false;
     while body.at < body.tokens.len() {
@@ -65,6 +67,7 @@ pub fn run(walker: &mut Walker, text: &str) {
     while body.open.pop().is_some() {
         body.walker.flow.leave(true);
     }
+    body.walker.flow.leave(true);
 }
 
 impl Body<'_, '_, '_> {
@@ -345,7 +348,7 @@ impl Body<'_, '_, '_> {
                 if when < end {
                     self.expression(when + 1, end);
                 }
-                self.jump(next < when.min(end));
+                self.jump(next < when.min(end), word == "continue");
                 self.at = end + 1;
             }
             "return" => {
@@ -356,9 +359,13 @@ impl Body<'_, '_, '_> {
                         false => self.query(next + 1, end),
                     }
                 } else {
-                    let value = next + usize::from(self.word(next, "next"));
+                    let goes_on = self.word(next, "next");
+                    let value = next + usize::from(goes_on);
                     if value < end {
                         self.expression(value, end);
+                    }
+                    if !goes_on {
+                        self.walker.flow.reaches_end(self.open.len());
                     }
                 }
                 self.at = end + 1;
@@ -425,7 +432,7 @@ impl Body<'_, '_, '_> {
     }
 
     /// `EXIT` or `CONTINUE`, out of the innermost loop or up to a label.
-    fn jump(&mut self, has_label: bool) {
+    fn jump(&mut self, has_label: bool, continues: bool) {
         let ends = |block: &Block| match has_label {
             true => !matches!(block, Block::If | Block::Case),
             false => *block == Block::Loop,
@@ -434,7 +441,10 @@ impl Body<'_, '_, '_> {
         let levels = all.filter(|(_, b)| ends(b)).map(|(level, _)| level);
         let most = if has_label { usize::MAX } else { 1 };
         for level in levels.take(most) {
-            self.walker.flow.reaches_end(level);
+            match continues {
+                true => self.walker.flow.continues(level),
+                false => self.walker.flow.reaches_end(level),
+            }
         }
     }
 
