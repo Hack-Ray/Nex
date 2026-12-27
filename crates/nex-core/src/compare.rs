@@ -36,9 +36,10 @@ pub(crate) fn emptied(base: &Version, now: &Listed) -> bool {
 }
 
 /// Read the files that a scan would analyze, but only their hashes.
-pub(crate) fn inventory(registry: &Registry, listed: &Listed) -> Vec<FileVersion> {
+/// `kind` is the database kind of the source.
+pub(crate) fn inventory(registry: &Registry, listed: &Listed, kind: &str) -> Vec<FileVersion> {
     let version = |entry: &files::Entry| {
-        let (language, claim) = claim(registry, entry);
+        let (language, claim) = claim(registry, entry, kind);
         let problem = match claim {
             Claim::Skipped(_) => return None,
             Claim::Problem(code, _) => Some(code.to_owned()),

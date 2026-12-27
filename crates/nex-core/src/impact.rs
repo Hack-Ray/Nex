@@ -405,6 +405,8 @@ struct Comparison<'a> {
     suspects: BTreeMap<(String, String), &'a str>,
     /// What each file defines now: source, file, kind and name, but not the package.
     present: HashSet<[&'a str; 4]>,
+    /// Sources whose SQL files were read as those of another database.
+    switched: BTreeSet<&'a str>,
     /// Objects that are the same although their ID differs: from old to new, and back.
     renamed: [HashMap<String, String>; 2],
 }
@@ -460,7 +462,16 @@ impl<'a> Comparison<'a> {
             let object = *new.objects.get(&d.object)?;
             Some([&*d.source, &*d.file, &*object.kind, &*object.name])
         });
+        let files = new.version.files.iter();
+        let switched = files.filter(|now| {
+            let before = old.files.get(&now.source, &now.file);
+            before.is_some_and(|b| {
+                let known = !b.language.is_empty() && !now.language.is_empty();
+                known && b.language != now.language
+            })
+        });
         Self {
+            switched: switched.map(|f| &*f.source).collect(),
             present: present.collect(),
             types: Types::new(old.version),
             old,
@@ -575,6 +586,13 @@ impl<'a> Comparison<'a> {
                     put(Some(&alias), None, "binding_changed", detail);
                 }
             }
+        }
+        for id in &self.switched {
+            let kind = self.config.database_kind(id);
+            let detail = format!(
+                "its SQL files are for {kind} now, and were for another database in the snapshot; its database objects are not compared"
+            );
+            put(Some(&self.alias(id)), None, "database_kind_changed", detail);
         }
         for source in new.iter().filter(|s| old.iter().all(|o| o.id != s.id)) {
             let detail = "the snapshot does not have this source; its objects are not compared";
@@ -726,7 +744,8 @@ impl<'a> Comparison<'a> {
     /// Both graphs have the source, and the object is more than the file itself.
     fn is_compared(&self, object: &Object) -> bool {
         let has = |side: &Side| side.version.sources.iter().any(|s| s.id == object.source);
-        object.kind != "file" && has(&self.old) && has(&self.new)
+        let switched = !object.database_kind.is_empty() && self.switched.contains(&*object.source);
+        object.kind != "file" && !switched && has(&self.old) && has(&self.new)
     }
 
     /// Something else can be the reason for what differs. `None` when nothing is.

@@ -8,14 +8,17 @@
 //! runs on all of them, so the result is the same as that of a complete scan.
 
 use crate::analysis::{
-    validate, Analysis, Definition, Fragment, Reference, Registry, Unit, INCOMPLETE, MAX_DETAIL,
+    validate, Analysis, Arguments, Definition, Fragment, Overload, Reference, Registry, Unit,
+    INCOMPLETE, MAX_DETAIL,
 };
 use crate::compare;
-use crate::config::Config;
+use crate::config::{Config, DEFAULT_KIND};
 use crate::error::{Error, Result};
 use crate::fingerprint::{self, Fingerprint};
 use crate::repository::Revision;
-use crate::resolve::{qualify, quote, resolve_with_rules, Candidate, Resolution};
+use crate::resolve::{
+    qualify, qualify_object, quote, resolve_with_rules, Candidate, Match, Resolution,
+};
 use crate::workspace::Workspace;
 use crate::{files, DatabaseRules, Edge, Gap, Graph, Object};
 use nex_store::{Analyses, DefinedAt, FileVersion, Publication, Saved, SourceVersion, Version};
@@ -164,7 +167,12 @@ fn run(workspace: &Workspace, registry: &Registry, full: bool) -> Result<ScanRep
     .map_err(|e| failed(&e))?
     .ok_or_else(|| Error::new("cancelled", "nothing was published"))?;
     let usage = |i: usize| found.usage.get(&i).copied().unwrap_or_default();
-    let analyzers = registry.entries.iter().enumerate();
+    // Of analyzers for the same files, the report has the first one and those that are used.
+    let is_used = |(i, e): &(usize, &crate::analysis::Entry)| {
+        let mut first = registry.entries[..*i].iter();
+        usage(*i) != (0, 0) || !first.any(|f| f.extensions.iter().any(|x| e.extensions.contains(x)))
+    };
+    let analyzers = registry.entries.iter().enumerate().filter(is_used);
     Ok(ScanReport {
         snapshot,
         sources: found.sources,
@@ -324,7 +332,7 @@ pub(crate) fn source_version(
     SourceVersion {
         id: id.to_owned(),
         alias: config.name(id).to_owned(),
-        location: location(root),
+        location: location(root, config.database_kind(id)),
         database: config.database_of(id).map(str::to_owned),
         repository: revision.repository.to_owned(),
         commit: revision.commit,
@@ -332,9 +340,14 @@ pub(crate) fn source_version(
     }
 }
 
-fn location(root: &Path) -> String {
+/// Where the files are and, unless it is the usual one, for which kind of database.
+fn location(root: &Path, kind: &str) -> String {
     let path = root.as_os_str().as_encoded_bytes();
-    Fingerprint::new("location").with(path).finish()
+    let mut location = Fingerprint::new("location").with(path);
+    if kind != DEFAULT_KIND {
+        location.add(kind);
+    }
+    location.finish()
 }
 
 fn summarize(graph: &Graph, version: &Version) -> String {
@@ -384,9 +397,14 @@ pub(crate) enum Claim<'a> {
     One(usize, &'a crate::analysis::Entry),
 }
 
-pub(crate) fn claim<'a>(registry: &'a Registry, entry: &files::Entry) -> (String, Claim<'a>) {
+/// `kind` is the database kind of the source.
+pub(crate) fn claim<'a>(
+    registry: &'a Registry,
+    entry: &files::Entry,
+    kind: &str,
+) -> (String, Claim<'a>) {
     let name = entry.file.rsplit('/').next().unwrap_or_default();
-    let claims = registry.for_file(name);
+    let claims = registry.for_file(name, kind);
     let language = match claims.as_slice() {
         [index] => registry.entries[*index].language.clone(),
         _ => String::new(),
@@ -514,7 +532,7 @@ impl Scan<'_> {
         entry: files::Entry,
         skipped: &mut BTreeMap<String, usize>,
     ) -> Result<bool> {
-        let (language, claim) = claim(self.registry, &entry);
+        let (language, claim) = claim(self.registry, &entry, self.config.database_kind(source));
         let object = Object::code(source, &language, "file", &entry.file);
         if let Claim::Skipped(extension) = claim {
             *skipped.entry(extension).or_default() += 1;
@@ -949,6 +967,7 @@ impl Scan<'_> {
                         schemas: d.schema.as_slice(),
                         name: &d.name,
                         targets: std::slice::from_ref(&d.kind),
+                        arguments: None,
                     };
                     let from = outer.as_ref().unwrap_or(&base);
                     match self.locate(index, origin, rules, &name)? {
@@ -998,6 +1017,7 @@ impl Scan<'_> {
                 schemas: &r.schemas,
                 name: &r.name,
                 targets: &r.targets,
+                arguments: r.arguments.as_ref(),
             };
             let found = match rules {
                 Some(rules) => self.locate(index, origin, rules, &name)?,
@@ -1006,7 +1026,8 @@ impl Scan<'_> {
             match found {
                 Found::One(object) if r.uncertain => {
                     let it = describe(self.config, &object);
-                    let detail = format!("{} may be {it} or no object", name.shown());
+                    let shown = name.shown(rules.map_or("", |rules| rules.kind()));
+                    let detail = format!("{shown} may be {it} or no object");
                     self.gap(owner(r.from), "ambiguous", detail, file, line);
                 }
                 Found::Missing(code, _) if r.uncertain && code != "ambiguous" => {}
@@ -1038,27 +1059,45 @@ impl Scan<'_> {
         name: &Name,
     ) -> Result<Found> {
         let source = origin.source.as_str();
+        let kind = rules.kind();
         let (entries, confirmed) = index.find(rules, name);
+        // All of them have this name. Functions also have parameters, which are compared here
+        // and not there.
+        let base = rules.normalize(name.name);
         let candidates: Vec<_> = entries
             .iter()
-            .map(|object| Candidate {
-                source: object.source.clone(),
-                schema: object.schema.clone(),
-                name: object.name.clone(),
+            .map(|entry| Candidate {
+                source: entry.object.source.clone(),
+                schema: entry.object.schema.clone(),
+                name: base.clone(),
             })
             .collect();
+        let qualified = |entry: &Entry| {
+            let object = &entry.object;
+            qualify(self.config, kind, &object.source, &object.schema, &base)
+        };
+        // Everything with one of these names, with parameters if it has them.
+        let listed = |names: Vec<Match>| -> Vec<String> {
+            let mut all = Vec::new();
+            for found in names {
+                let same = entries.iter().filter(|e| qualified(e) == found.qualified);
+                all.extend(same.map(|e| qualify_object(self.config, &e.object)));
+            }
+            all
+        };
         let resolve =
             |text: &str| resolve_with_rules(self.config, source, text, &candidates, |_| rules);
         let schemas: Vec<_> = match name.schemas {
-            [] => vec![quote(name.name)],
+            [] => vec![quote(kind, name.name)],
             all => all
                 .iter()
-                .map(|schema| format!("{}.{}", quote(schema), quote(name.name)))
+                .map(|schema| format!("{}.{}", quote(kind, schema), quote(kind, name.name)))
                 .collect(),
         };
-        let shown = name.shown();
+        let shown = name.shown(kind);
         let ambiguous = |mut all: Vec<String>| {
             all.sort();
+            all.dedup();
             let detail = format!("{shown} may be {}", all.join(" or "));
             Ok(Found::Missing("ambiguous", detail))
         };
@@ -1066,6 +1105,7 @@ impl Scan<'_> {
             let detail = format!("{shown}; no source confirms that it is this database");
             Found::Missing("cross_database", detail)
         };
+        let mut hits: BTreeMap<&Object, &Entry> = BTreeMap::new();
         for text in &schemas {
             let mut searches = vec![text.clone()];
             if origin.embedded.is_none() {
@@ -1073,44 +1113,60 @@ impl Scan<'_> {
                 let bound = self.config.database_of(source);
                 searches.extend(bound.map(|database| format!("{database}::{text}")));
             }
-            let mut hits: BTreeSet<&Object> = BTreeSet::new();
+            let mut here: Vec<&Entry> = Vec::new();
             for search in &searches {
                 match resolve(search)? {
                     Resolution::Resolved(found) => {
-                        hits.extend(entries.iter().copied().filter(|o| {
-                            let name = qualify(self.config, &o.source, &o.schema, &o.name);
-                            name == found.qualified
-                        }));
+                        let same = entries.iter().filter(|e| qualified(e) == found.qualified);
+                        here.extend(same.copied());
                     }
                     Resolution::Ambiguous(all) => {
-                        return ambiguous(all.into_iter().map(|m| m.qualified).collect());
+                        let mut all = listed(all);
+                        all.extend(hits.keys().map(|o| describe(self.config, o)));
+                        return ambiguous(all);
                     }
                     Resolution::NotFound => {}
                 }
             }
-            if hits.is_empty() {
-                continue;
+            // Of functions with the same parameters, the first schema has the one that is
+            // meant. Others can still fit better.
+            let hidden = |entry: &Entry| {
+                let types = entry.overload.as_ref().map(|o| &o.types);
+                let mut before = hits
+                    .values()
+                    .filter(|e| e.object.schema != entry.object.schema);
+                types.is_none() || before.any(|e| e.overload.as_ref().map(|o| &o.types) == types)
+            };
+            let new: Vec<_> = match hits.is_empty() {
+                true => here,
+                false => here.into_iter().filter(|e| !hidden(e)).collect(),
+            };
+            hits.extend(new.into_iter().map(|e| (&e.object, e)));
+            if !hits.is_empty() && name.arguments.is_none() {
+                break;
             }
-            let sure: Vec<_> = hits.iter().filter(|o| confirmed.contains(**o)).collect();
+        }
+        if !hits.is_empty() {
+            let sure: Vec<_> = hits.keys().filter(|o| confirmed.contains(**o)).collect();
             return match (name.database, sure.as_slice()) {
                 // Scripts that do not name their database all mean the same one, but
                 // that can also be the database of another hit.
                 (None, [one]) if hits.len() == 1 => Ok(Found::One((**one).clone())),
                 (Some(_), [one]) => Ok(Found::One((**one).clone())),
                 (Some(_), []) => Ok(unconfirmed()),
-                _ => ambiguous(hits.iter().map(|o| describe(self.config, o)).collect()),
+                _ => ambiguous(hits.keys().map(|o| describe(self.config, o)).collect()),
             };
         }
         // Tell apart "nowhere" and "in a source that is not bound".
         for text in &schemas {
             if let Resolution::Ambiguous(all) = resolve(text)? {
-                return ambiguous(all.into_iter().map(|m| m.qualified).collect());
+                return ambiguous(listed(all));
             }
         }
         let known = |database| index.knows(source, rules, database);
         Ok(match name.database {
             Some(database) if !known(database) => unconfirmed(),
-            _ => Found::Missing("not_found", shown),
+            _ => Found::Missing("not_found", index.explain(rules, name, shown)),
         })
     }
 }
@@ -1126,17 +1182,19 @@ struct Name<'a> {
     schemas: &'a [String],
     name: &'a str,
     targets: &'a [String],
+    /// For a call of a function.
+    arguments: Option<&'a Arguments>,
 }
 
 impl Name<'_> {
-    fn shown(&self) -> String {
-        let mut parts: Vec<_> = self.database.iter().map(|d| quote(d)).collect();
+    fn shown(&self, kind: &str) -> String {
+        let mut parts: Vec<_> = self.database.iter().map(|d| quote(kind, d)).collect();
         match self.schemas {
-            [schema] => parts.push(quote(schema)),
+            [schema] => parts.push(quote(kind, schema)),
             _ if self.database.is_some() => parts.push(String::new()),
             _ => {}
         }
-        parts.push(quote(self.name));
+        parts.push(quote(kind, self.name));
         parts.join(".")
     }
 }
@@ -1153,11 +1211,16 @@ struct Index {
     /// By source and database kind.
     databases: HashMap<(String, String), Databases>,
     /// By database kind and normalized name. Unique and sorted by ID.
-    objects: HashMap<(String, String), BTreeMap<String, Object>>,
+    objects: HashMap<(String, String), BTreeMap<String, Entry>>,
     /// By source, language, package and exact name.
     code: HashMap<[String; 4], BTreeMap<String, Object>>,
     /// Sources by language and package.
     packages: HashMap<(String, String), BTreeSet<String>>,
+}
+
+struct Entry {
+    object: Object,
+    overload: Option<Overload>,
 }
 
 #[derive(Default)]
@@ -1213,9 +1276,10 @@ impl Index {
         }
         for (source, rules, d) in database {
             let object = index.object(source, rules, d);
-            let key = (rules.kind().to_owned(), object.name.clone());
+            let key = (rules.kind().to_owned(), rules.normalize(&d.name));
             let same = index.objects.entry(key).or_default();
-            same.insert(object.id(), object);
+            let overload = d.overload.clone();
+            same.insert(object.id(), Entry { object, overload });
         }
         index
     }
@@ -1229,14 +1293,18 @@ impl Index {
             .databases(source, rules.kind())
             .is_some_and(|all| !all.single());
         let database = d.database.as_deref().filter(|_| several).unwrap_or("");
-        Object::database(
+        let object = Object::database(
             source,
             rules,
             database,
             d.schema.as_deref(),
             &d.kind,
             &d.name,
-        )
+        );
+        match &d.overload {
+            Some(overload) => object.with_parameters(&overload.types),
+            None => object,
+        }
     }
 
     fn knows(&self, source: &str, rules: &dyn DatabaseRules, database: &str) -> bool {
@@ -1245,7 +1313,7 @@ impl Index {
     }
 
     /// Objects that the name can mean, and those of them whose database is confirmed.
-    fn find(&self, rules: &dyn DatabaseRules, name: &Name) -> (Vec<&Object>, BTreeSet<&Object>) {
+    fn find(&self, rules: &dyn DatabaseRules, name: &Name) -> (Vec<&Entry>, BTreeSet<&Object>) {
         let key = (rules.kind().to_owned(), rules.normalize(name.name));
         // `None` when the scripts do not tell.
         let same_database = |object: &Object| match name.database {
@@ -1259,12 +1327,37 @@ impl Index {
         };
         let all = self.objects.get(&key).into_iter();
         let all = all.flat_map(BTreeMap::values);
+        let accepts = |e: &Entry| match (&e.overload, name.arguments) {
+            (Some(overload), Some(arguments)) => overload.accepts(arguments),
+            _ => true,
+        };
         let found: Vec<_> = all
-            .filter(|o| name.targets.contains(&o.kind) && same_database(o) != Some(false))
+            .filter(|e| name.targets.contains(&e.object.kind) && accepts(e))
+            .filter(|e| same_database(&e.object) != Some(false))
             .collect();
-        let confirmed = found.iter().copied();
-        let confirmed = confirmed.filter(|o| same_database(o) == Some(true));
-        (found.clone(), confirmed.collect())
+        let confirmed = found.iter().map(|e| &e.object);
+        let confirmed = confirmed
+            .filter(|o| same_database(o) == Some(true))
+            .collect();
+        (found, confirmed)
+    }
+
+    /// Say it when only the arguments are the reason that nothing is found.
+    fn explain(&self, rules: &dyn DatabaseRules, name: &Name, shown: String) -> String {
+        let Some(arguments) = name.arguments else {
+            return shown;
+        };
+        let any = Name {
+            arguments: None,
+            ..*name
+        };
+        match self.find(rules, &any).0.is_empty() {
+            true => shown,
+            false => {
+                let count = arguments.count;
+                format!("{shown}; none of that name takes these {count} arguments")
+            }
+        }
     }
 
     /// Names in code have no database rules. Another source is only used when the analyzer
@@ -1312,7 +1405,7 @@ fn digest(key: &str, value: &str) -> String {
 }
 
 pub(crate) fn describe(config: &Config, object: &Object) -> String {
-    let name = qualify(config, &object.source, &object.schema, &object.name);
+    let name = qualify_object(config, object);
     match object.database.as_str() {
         "" => name,
         database => format!("{name} in {database}"),

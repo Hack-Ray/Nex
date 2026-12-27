@@ -1,7 +1,9 @@
 mod graph;
 
 pub use graph::{Query, Step};
-pub use nex_store::{publish, read, DatabaseRules, Edge, Gap, Graph, Object};
+pub use nex_store::{
+    fold_postgresql, publish, read, DatabaseRules, Edge, Gap, Graph, Object, POSTGRESQL,
+};
 
 pub mod analysis;
 mod compare;

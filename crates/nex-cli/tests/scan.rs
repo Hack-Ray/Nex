@@ -390,3 +390,45 @@ fn real_worker_keeps_databases_schemas_and_modules_apart() {
     let text = sandbox.ok(&["scan"], Some(&worker));
     assert!(text.contains(r"not_found: dbo.[c\n\u{1b}]"), "{text}");
 }
+
+/// Both databases have the same names, and a SQL Server source can also be bound to the
+/// PostgreSQL one by mistake.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn sql_server_and_postgresql_do_not_mix() {
+    let worker = env::var(WORKER).expect("set NEX_SQL_WORKER to the built worker");
+    let worker = Some(worker.as_str());
+    let sandbox = Sandbox::new();
+    sandbox.ok(&["scan"], worker);
+    let refs = |name: &str| sandbox.ok(&["refs", name], worker);
+    let deps = |name: &str| sandbox.ok(&["deps", name, "--depth", "9"], worker);
+    let before = (refs("db::dbo.Orders"), deps("db::dbo.SubmitOrder"));
+
+    fs::create_dir_all(sandbox.0.join("Pg")).unwrap();
+    sandbox.write("Pg/a.sql", "CREATE SCHEMA dbo;\nCREATE TABLE dbo.orders (id int);\nCREATE PROCEDURE dbo.saveorder(a text) LANGUAGE sql\nAS 'DELETE FROM dbo.orders';\nTABLE dbo.audit;");
+    let add = "add ../Pg --as pg --database postgresql --allow-external";
+    sandbox.ok(&add.split(' ').collect::<Vec<_>>(), worker);
+    let report = sandbox.ok(&["scan"], worker);
+    // Only the other database has that table.
+    assert!(
+        report.contains("pg  a.sql:5  not_found: dbo.audit"),
+        "{report}"
+    );
+    assert_eq!(
+        (refs("db::dbo.Orders"), deps("db::dbo.SubmitOrder")),
+        before
+    );
+    let postgres = refs("pg::dbo.orders");
+    assert!(postgres.contains("\ta.sql:4") && !postgres.contains("SaveOrder.sql"));
+
+    sandbox.write("Client/own.sql", "SELECT Id FROM dbo.Orders");
+    sandbox.ok(&["bind", "local", "pg"], worker);
+    let report = sandbox.ok(&["scan"], worker);
+    // Only the bound source is searched, and it has no SQL Server table.
+    let gap = "own.sql:1  not_found: dbo.Orders";
+    assert!(report.contains(gap), "{report}");
+    assert_eq!(refs("pg::dbo.orders"), postgres);
+    sandbox.ok(&["bind", "local", "db"], worker);
+    sandbox.ok(&["scan"], worker);
+    assert!(refs("db::dbo.Orders").contains("\town.sql:1"));
+}

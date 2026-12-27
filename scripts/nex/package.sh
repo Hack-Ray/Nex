@@ -6,6 +6,7 @@ set -eu
 rid=$1
 nex=$2
 out=$3
+licenses=$(cd "$(dirname "$0")/licenses" && pwd)
 workers=$(cd "$(dirname "$0")/../../workers" && pwd)
 parts=$out.parts
 fail() { echo "package.sh: $1" >&2; exit 1; }
@@ -58,27 +59,38 @@ for notices in "$out"/licenses/*; do
     printf 'MIT License\n\n%s\n\n%s\n' "$copyright" "$permission" >"$notices/LICENSE.TXT"
 done
 
-# The same for what is compiled into nex. A package has the texts of all licenses it offers.
+# The same for what is compiled into nex, without what only runs during the build. A package
+# has the texts of all licenses it offers, or its texts are in the directory licenses here.
 case $rid in
     linux-x64) target=x86_64-unknown-linux-musl ;;
     win-x64) target=x86_64-pc-windows-msvc ;;
 esac
+tab=$(printf '\t')
 cargo metadata --format-version 1 --locked --manifest-path "$workers/../Cargo.toml" --filter-platform "$target" >"$parts/metadata"
-jq -r '.packages[] | select(.source) | [.name, .version, .license, .manifest_path] | @tsv' "$parts/metadata" |
+cargo tree --locked --manifest-path "$workers/../Cargo.toml" -p nex-cli --target "$target" --edges normal \
+    --prefix none --format '{p}' >"$parts/tree"
+tr -d '\r' <"$parts/tree" | awk '{ print $1 " " substr($2, 2) }' | sort -u >"$parts/linked"
+jq -r --rawfile linked "$parts/linked" '($linked | split("\n")) as $linked | .packages[] |
+    select(.source and ("\(.name) \(.version)" | IN($linked[]))) |
+    [.name, .version, .license, .manifest_path] | @tsv' "$parts/metadata" |
     tr -d '\r' | tr '\\' / >"$parts/crates"
-grep -q libsqlite3-sys "$parts/crates" || fail "no Rust packages found"
+for id in libsqlite3-sys pg_query; do
+    grep -q "^$id$tab" "$parts/crates" || fail "the Rust package $id was not found"
+done
 notices=$out/licenses/nex
 mkdir "$notices"
-tab=$(printf '\t')
 while IFS=$tab read -r id number license manifest; do
     case $license in
         MIT | "MIT OR Apache-2.0" | "Apache-2.0 OR MIT" | MIT/Apache-2.0 | "Unlicense OR MIT") texts=MIT ;;
+        Apache-2.0) texts=APACHE ;;
         "(MIT OR Apache-2.0) AND Unicode-3.0") texts="MIT UNICODE" ;;
         *) fail "check the license $license of $id $number" ;;
     esac
     for text in $texts; do
         file=${manifest%/*}/LICENSE-$text
         [ -f "$file" ] || file=${manifest%/*}/LICENSE
+        [ -f "$file" ] || file=$licenses/$id-$number.txt
+        [ -f "$file" ] || fail "no license text for $id $number"
         printf '==== %s %s ====\n\n' "$id" "$number"
         cat "$file"
         echo

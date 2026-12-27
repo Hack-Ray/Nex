@@ -1,10 +1,12 @@
 //! The analyzers that nex ships with. `nex scan` uses [`registry`].
 
 mod csharp;
+mod postgres;
 mod sqlserver;
 pub mod worker;
 
 pub use csharp::{csharp, CSHARP_VARIABLE};
+pub use postgres::{PostgreSql, PostgreSqlAnalyzer};
 pub use sqlserver::{sql_server, SqlServer, WORKER_VARIABLE};
 
 use nex_core::analysis::Registry;
@@ -41,6 +43,7 @@ impl FromStr for Jobs {
 pub fn registry(jobs: Jobs) -> Result<Registry> {
     let mut registry = Registry::default();
     sqlserver::register(&mut registry, jobs)?;
+    postgres::register(&mut registry)?;
     csharp::register(&mut registry, jobs)?;
     Ok(registry)
 }
