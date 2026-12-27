@@ -108,7 +108,7 @@ pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport
     let mut reasons = BTreeSet::new();
     match base {
         Some(base) => {
-            // A language that is new to nex shows in the files that it adds.
+            // A language that is new to nex only counts when it has files, see below.
             let now = analyzers(registry);
             if base.analyzers.iter().any(|(l, id)| now.get(l) != Some(id)) {
                 reasons.insert("analyzer_changed");
@@ -165,8 +165,11 @@ pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport
                 source.now = Some(revision);
                 source.state = match (base, old) {
                     (Some(base), Some(_)) => {
-                        source.changes =
-                            changes(base, registry, &listed, &paths, config.database_kind(&id));
+                        let kind = config.database_kind(&id);
+                        source.changes = changes(base, registry, &listed, &paths, kind);
+                        if compare::has_new_language(base, registry, &listed, kind) {
+                            reasons.insert("analyzer_changed");
+                        }
                         match source.changes.is_empty() {
                             true => State::Current,
                             false => State::Outdated,

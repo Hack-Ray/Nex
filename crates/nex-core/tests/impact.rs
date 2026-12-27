@@ -233,6 +233,19 @@ fn without_an_analyzer_only_changed_files_are_uncertain() {
 }
 
 #[test]
+fn a_language_that_is_new_to_nex_is_no_change_of_its_files() {
+    let sandbox = Sandbox::shop("upgrade");
+    nex_core::scan::scan(&sandbox.open(), &sandbox.older()).unwrap();
+    let report = compare(&sandbox);
+    assert_eq!(changes(&report), NOTHING);
+    assert_eq!(notes(&report), ["- - not_analyzed_before"]);
+    assert!(report.sources.iter().all(|s| s.files.is_empty()));
+    // What the snapshot knows is compared as before.
+    sandbox.write("db/new.sql", "proc New\n");
+    assert_eq!(changes(&compare(&sandbox)), ["Added db::dbo.new: "]);
+}
+
+#[test]
 fn only_real_changes_of_an_object_count() {
     let mut sandbox = Sandbox::shop("text");
     sandbox.scan();

@@ -459,7 +459,10 @@ impl<'a> Walker<'a> {
                 };
                 if first != second && partial {
                     otherwise = Some(second.into_iter().collect());
-                } else if first != second {
+                } else if !matches!(kind, "trigger" | "rule")
+                    && first.as_deref().unwrap_or("public") != second.as_deref().unwrap_or("public")
+                {
+                    // A trigger or rule belongs to its table. FIRES_ON checks both paths.
                     let detail = format!(
                         "{} is in another schema if no transaction is open, because SET LOCAL has no effect then",
                         name.name

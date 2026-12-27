@@ -2,11 +2,13 @@
 
 mod csharp;
 mod postgres;
+mod python;
 mod sqlserver;
 pub mod worker;
 
 pub use csharp::{csharp, CSHARP_VARIABLE};
 pub use postgres::{PostgreSql, PostgreSqlAnalyzer};
+pub use python::PythonAnalyzer;
 pub use sqlserver::{sql_server, SqlServer, WORKER_VARIABLE};
 
 use nex_core::analysis::Registry;
@@ -45,5 +47,6 @@ pub fn registry(jobs: Jobs) -> Result<Registry> {
     sqlserver::register(&mut registry, jobs)?;
     postgres::register(&mut registry)?;
     csharp::register(&mut registry, jobs)?;
+    python::register(&mut registry)?;
     Ok(registry)
 }

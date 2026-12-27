@@ -7,7 +7,7 @@
 //! - `plpgsql` finds the SQL in the body of a PL/pgSQL function. pg_query has a parser for
 //!   that too, but it rejects types in schemas, triggers that change NEW, and deep nesting.
 
-mod lex;
+pub(crate) mod lex;
 mod plpgsql;
 mod script;
 mod session;

@@ -179,6 +179,7 @@ fn code_unit(unit: &Unit) -> Analysis {
                 from,
                 text: text.replace('|', "\n"),
                 database_kind: (*kind != "-").then(|| (*kind).into()),
+                if_bound: false,
                 parameters: ":name".into(),
                 lines: vec![line; text.split('|').count()],
             }),
@@ -857,6 +858,7 @@ fn given_failed_or_inconsistent_analyzer_then_publish_nothing() {
                     from: Some(1),
                     text: String::new(),
                     database_kind: None,
+                    if_bound: false,
                     parameters: String::new(),
                     lines: vec![1],
                 })

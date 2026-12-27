@@ -146,6 +146,25 @@ pub(crate) struct Types<'a> {
     known: HashSet<Option<String>>,
 }
 
+/// Whether an analyzer for the language could run. A former nex may not have had one.
+fn analyzed(base: &Version, language: &str) -> bool {
+    let identity = base.analyzers.get(language);
+    identity.is_some_and(|identity| identity != UNAVAILABLE)
+}
+
+/// Whether the source has files of a language that the nex of the snapshot did not know.
+pub(crate) fn has_new_language(
+    base: &Version,
+    registry: &Registry,
+    listed: &Listed,
+    kind: &str,
+) -> bool {
+    listed.entries.iter().any(|entry| {
+        let (language, claim) = claim(registry, entry, kind);
+        matches!(claim, Claim::One(..)) && !base.analyzers.contains_key(&language)
+    })
+}
+
 fn ending(file: &str) -> Option<String> {
     file.rsplit_once('.').map(|(_, e)| e.to_lowercase())
 }
@@ -158,8 +177,8 @@ impl<'a> Types<'a> {
 
     /// Whether the snapshot would have the file if it had existed.
     pub fn had(&self, file: &FileVersion) -> bool {
-        let identity = self.base.analyzers.get(&file.language);
-        identity.is_none_or(|i| i != UNAVAILABLE) || self.known.contains(&ending(&file.file))
+        let is_known = file.language.is_empty() || analyzed(self.base, &file.language);
+        is_known || self.known.contains(&ending(&file.file))
     }
 }
 
