@@ -22,10 +22,16 @@
        depend on the .NET that runs it. These files hold only declarations. -->
   <PropertyGroup>
     <ReferenceVersion>8.0.34</ReferenceVersion>
+    <ReferenceDirectory>$(NuGetPackageRoot)/microsoft.netcore.app.ref/$(ReferenceVersion)/ref/net8.0</ReferenceDirectory>
   </PropertyGroup>
   <ItemGroup>
     <PackageDownload Include="Microsoft.NETCore.App.Ref" Version="[$(ReferenceVersion)]" />
-    <EmbeddedResource Include="$(NuGetPackageRoot)microsoft.netcore.app.ref/$(ReferenceVersion)/ref/net8.0/*.dll"
+    <EmbeddedResource Include="$(ReferenceDirectory)/*.dll"
         LogicalName="reference/%(Filename)" WithCulture="false" Visible="false" Condition="'$(NuGetPackageRoot)' != ''" />
   </ItemGroup>
+  <!-- A glob with no matches would otherwise produce a worker unable to analyze C#. -->
+  <Target Name="CheckReferenceAssemblies" BeforeTargets="CoreCompile">
+    <Error Condition="!Exists('$(ReferenceDirectory)/System.Runtime.dll')"
+           Text="Missing .NET reference assemblies in $(ReferenceDirectory). Restore Nex.CSharp before building." />
+  </Target>
 </Project>
