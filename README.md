@@ -159,7 +159,7 @@ Unconfirmed:
 
 - **預存程序** `CommandType.StoredProcedure` 加上常數名稱時建立 `EXECUTES`，常數可來自字面值、`const`、串接、`nameof`、只指派一次的區域變數，以及在宣告處給值的 `readonly` 欄位。`CommandType.Text` 的內容交給 SQL Server 分析器，證據仍指向 `.cs`。名稱或內容不固定時列為 `dynamic_sql`。
 - **看不到內容的 SQL 呼叫** 無法確認實際執行內容時，以下呼叫列為 `unsupported_database_call`。能對應到掃描來源的方法仍建立 `CALLS`，不論是否有它的 DLL。
-  - 在已辨識的連線上執行 SQL 的擴充方法與 Dapper 的 `CommandDefinition`。未還原提供者時，若有 `using Dapper;` 且連線型別名稱以 `Connection` 結尾（例如 `FbConnection`），即使其他類別也定義了 `Execute`，仍會標示這個缺口。若寫明命名空間，則需包含獨立的 `Data` 區段，例如 `FirebirdSql.Data.FirebirdClient`，避免誤報 `Other.ChatConnection`。
+  - 在已辨識的連線上執行 SQL 的擴充方法與 Dapper 的 `CommandDefinition`。有 `using Dapper;` 但未還原提供者時，若連線型別未寫命名空間且以 `Connection` 結尾（例如 `FbConnection`），即使其他類別也定義了 `Execute`，仍會標示這個缺口。寫明命名空間時，除內建提供者外也辨識 `FirebirdSql.Data.FirebirdClient.FbConnection`，其他未知型別不單憑名稱結尾判定。
   - Enterprise Library 的 `GetStoredProcCommand`（含以 `var` 接收命令）、LINQ to SQL 的 `ExecuteCommand` 與 `ExecuteQuery`（含在衍生類別中省略 `this` 的呼叫）、NHibernate 的 `CreateSQLQuery`。未還原套件時，依接收物件的型別（例如 `Database`、`DataContext`、`ISession`）判斷。若型別明確指定其他命名空間（例如 `Other.ISession`），不列為缺口。型別名稱不可得時參考匯入的命名空間與建立物件的工廠，無從辨識時可能漏報。
   - Entity Framework 直接執行 SQL 的方法（`ExecuteSqlRaw`、`ExecuteSqlInterpolated`、`ExecuteSql`、`ExecuteSqlCommand`、`FromSqlRaw`、`FromSqlInterpolated`、`FromSql`、`SqlQuery`、`SqlQueryRaw` 等，含 `Async`）。`FromSql` 與 `SqlQuery` 也是其他套件常用的名稱，因此呼叫對象的型別名稱明顯無關時不列出。
   - 名為 `ExecuteNonQuery`、`ExecuteScalar`、`ExecuteDataset` 等並收到文字的 helper。

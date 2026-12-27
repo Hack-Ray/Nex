@@ -429,10 +429,11 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
         var type = model.GetTypeInfo(receiver).Type;
         if (type is null || type.Name is "" or "var")
             return !isDefined;
-        // With a namespace, require evidence of a data provider. A chat or
-        // network connection can also expose Execute in a file using Dapper.
-        return type.Name.EndsWith("Connection", StringComparison.Ordinal)
-            && (Qualifier(type) is not { } prefix || prefix.Split('.').Contains("Data"));
+        // Known providers already went through IsConnection. A qualified name
+        // outside that set needs a specific match, not just a common suffix.
+        return Qualifier(type) is { } prefix
+            ? prefix == "FirebirdSql.Data.FirebirdClient" && type.Name == "FbConnection"
+            : type.Name.EndsWith("Connection", StringComparison.Ordinal);
     }
 
     // A missing namespace may partly be represented as an error type.
@@ -495,8 +496,10 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
                     return factory is IdentifierNameSyntax;
                 return type.Name is "ISessionFactory" or "SessionFactory" && MatchesPackage(type, package);
             }
+            // A using directive alone does not identify an unrelated factory.
+            return false;
         }
-        return _imports.Value.Contains(package);
+        return value is not MemberAccessExpressionSyntax && _imports.Value.Contains(package);
     }
 
     private static bool IsSqlName(string? name, List<ExpressionSyntax> arguments, bool hasText, bool hasUnknown)

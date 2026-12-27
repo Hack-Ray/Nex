@@ -1316,6 +1316,8 @@ Other.DataContext otherCtx = null; otherCtx.ExecuteCommand("b"); otherCtx.Execut
 Other.ISession otherSession = null; otherSession.CreateSQLQuery("d");
 Other.ChatConnection chat = null; chat.Execute("x");
 FirebirdSql.Data.FirebirdClient.FbConnection fb = null; fb.Execute("EXEC dbo.p");
+Other.Data.ChatConnection chat2 = null; chat2.Execute("x");
+Other.Data.FbConnection notFirebird = null; notFirebird.Execute("x");
 } }"#;
 
     // Then only the database APIs produce gaps. Never guess an EXECUTES target.
@@ -1372,6 +1374,30 @@ void M() { ExecuteCommand("x"); }
             "7 Shop/Local.M CALLS s:Shop/Local.ExecuteCommand(System.String)",
         ],
     );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn imports_do_not_turn_other_factories_into_database_packages() {
+    let packages = project(
+        r#"<PackageReference Include="Dapper"/>
+<PackageReference Include="NHibernate"/>
+<PackageReference Include="EnterpriseLibrary.Data"/>
+<PackageReference Include="Other"/>"#,
+    );
+    let code = r#"using NHibernate;
+using Microsoft.Practices.EnterpriseLibrary.Data;
+using Dapper;
+class A {
+Other.WorkFactory factory;
+Other.Data.ChatConnection chat;
+void M() {
+var work = factory.MakeWorkSession(); work.CreateSQLQuery("x");
+var other = Other.WorkFactory.Create(); other.CreateSQLQuery("x");
+var game = Other.GameFactory.NewGame(); game.GetStoredProcCommand("x");
+chat.Execute("x");
+} }"#;
+    expect(&[("s/A.cs", code), ("s/Shop.csproj", &packages)], &[]);
 }
 
 #[test]
