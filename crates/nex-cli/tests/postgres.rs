@@ -271,6 +271,7 @@ CREATE TABLE app.t (id int);
 CREATE TABLE \"Weird Name\".t (id int);
 CREATE TABLE u (id int);
 CREATE TABLE app.u (id int);
+CREATE OR REPLACE FUNCTION public.f(a INT4 = 1) RETURNS int LANGUAGE sql AS 'SELECT 2';
 ",
     );
     sandbox.write(
