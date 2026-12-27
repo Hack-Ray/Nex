@@ -120,7 +120,7 @@ function Assert-Healthy($step) {
 $version = Get-Names $versions
 $installed = Join-Path $versions $version
 Assert-Healthy 'after a reinstall'
-foreach ($name in 'Microsoft.SqlServer.TransactSql.ScriptDom\LICENSE.TXT', 'nex\packages.txt', 'nex\rust-library.html') {
+foreach ($name in 'Microsoft.SqlServer.TransactSql.ScriptDom\LICENSE.TXT', 'Microsoft.NETCore.App.Ref\LICENSE.TXT', 'nex\packages.txt', 'nex\rust-library.html') {
     Assert (Test-Path "$installed\licenses\$name") "licenses\$name is missing"
 }
 

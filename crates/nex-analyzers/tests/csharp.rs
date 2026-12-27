@@ -1455,6 +1455,41 @@ fn the_hash_of_a_project_has_all_files_that_it_imports() {
     assert_eq!(to("<!-- x -->", "\n  <!-- y -->\n"), none);
 }
 
+/// .NET 9 and 10 have members with the names of these. Projects for an older .NET mean their
+/// own, and a newer .NET inside of the worker must not change what is found.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn the_net_of_the_worker_does_not_change_the_results() {
+    let own = "using System; using System.Collections.Generic;
+namespace My {
+public static class Extensions {
+  public static IEnumerable<T> Shuffle<T>(this IEnumerable<T> all) => all;
+  public static IEnumerable<T> Index<T>(this IEnumerable<T> all) => all;
+  public static void TrimExcess(this Queue<int> queue, int size) { }
+}
+public class Lock { public void Take() { } } }";
+    let code =
+        "using System.Collections.Generic; using System.Linq; using System.Threading; using My;
+class A {
+  void Extend(List<int> list) { list.Shuffle().ToList(); list.Index(); }
+  void Instance(Queue<int> queue) => queue.TrimExcess(3);
+  void Type(Lock l) => l.Take();
+}";
+    let ids = "System.Collections.Generic.IEnumerable{``0}";
+    for framework in ["net48", "net8.0", "net10.0"] {
+        let project = format!("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>{framework}</TargetFramework></PropertyGroup></Project>");
+        expect(
+            &[("s/A.cs", code), ("s/My.cs", own), ("s/A.csproj", &project)],
+            &[
+                &format!("3 A/A.Extend(System.Collections.Generic.List{{System.Int32}}) CALLS s:A/My.Extensions.Index``1({ids})"),
+                &format!("3 A/A.Extend(System.Collections.Generic.List{{System.Int32}}) CALLS s:A/My.Extensions.Shuffle``1({ids})"),
+                "4 A/A.Instance(System.Collections.Generic.Queue{System.Int32}) CALLS s:A/My.Extensions.TrimExcess(System.Collections.Generic.Queue{System.Int32},System.Int32)",
+                "5 A/A.Type(My.Lock) CALLS s:A/My.Lock.Take",
+            ],
+        );
+    }
+}
+
 /// Only a library that the worker itself needs may stop the scan. Those of the user can be
 /// missing or damaged in every way.
 #[test]

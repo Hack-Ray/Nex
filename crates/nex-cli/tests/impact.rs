@@ -605,7 +605,7 @@ fn repeated_scans_find_the_same_as_full_scans() {
             &|| {
                 sandbox.write(
                     "Server/libs/Shared.dll",
-                    library("System.Collections.Immutable.dll"),
+                    library("Microsoft.CodeAnalysis.dll"),
                 )
             },
             [0, 7],
@@ -615,7 +615,7 @@ fn repeated_scans_find_the_same_as_full_scans() {
             &|| {
                 sandbox.write(
                     "Server/libs/Shared.dll",
-                    library("System.Reflection.Metadata.dll"),
+                    library("Microsoft.CodeAnalysis.CSharp.dll"),
                 )
             },
             [0, 7],

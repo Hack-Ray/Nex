@@ -38,6 +38,12 @@ echo "$version" >"$out/VERSION"
 cache=$(dotnet nuget locals global-packages --list | tr -d '\r' | sed 's/^[^:]*: *//' | tr '\\' /)
 jq -r '.targets[] | to_entries[] | select(.value.runtime or .value.native) | .key' "$out"/nex-*-worker.deps.json |
     tr -d '\r' | sed '/^nex-/d; s/^runtimepack\.//' | sort -u >"$parts/packages"
+# The declarations of .NET are embedded in a worker, so no list of files names them.
+dotnet msbuild "$workers/Nex.CSharp" -getItem:PackageDownload |
+    jq -r '.Items.PackageDownload[] | "\(.Identity)/\(.Version | ltrimstr("[") | rtrimstr("]"))"' |
+    tr -d '\r' >"$parts/embedded"
+grep -q '^Microsoft.NETCore.App.Ref/' "$parts/embedded" || fail "the declarations of .NET were not found"
+cat "$parts/embedded" >>"$parts/packages"
 [ -s "$parts/packages" ] || fail "no packages found"
 while IFS=/ read -r id number; do
     package=$cache/$(echo "$id" | tr '[:upper:]' '[:lower:]')/$number
@@ -50,7 +56,7 @@ while IFS=/ read -r id number; do
     done
 done <"$parts/packages"
 # Some packages only name the license, so add its text below their own copyright notice.
-permission=$(sed -n '/^Permission is hereby granted/,$p' "$out/licenses/System.Collections.Immutable/LICENSE.TXT")
+permission=$(sed -n '/^Permission is hereby granted/,$p' "$out/licenses/Microsoft.NETCore.App.Ref/LICENSE.TXT")
 [ -n "$permission" ] || fail "the text of the MIT license was not found"
 for notices in "$out"/licenses/*; do
     [ ! -f "$notices/LICENSE.TXT" ] || continue

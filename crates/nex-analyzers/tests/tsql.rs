@@ -720,6 +720,18 @@ fn given_a_library_that_goes_away_then_the_worker_never_finishes() {
             fs::copy(&path, folder.join(path.file_name().unwrap())).unwrap();
         }
     }
+    // Never loaded, so Windows can delete it while the worker runs, and nothing else fails.
+    let library = folder.join("Unused.dll");
+    fs::copy(folder.join("nex-sql-worker.dll"), &library).unwrap();
+    let list = folder.join("nex-sql-worker.deps.json");
+    let own = r#""nex-sql-worker.dll": {}"#;
+    let text = fs::read_to_string(&list).unwrap();
+    assert!(text.contains(own), "{text}");
+    fs::write(
+        &list,
+        text.replace(own, &format!(r#"{own}, "Unused.dll": {{}}"#)),
+    )
+    .unwrap();
     let run = |goes_away: bool| {
         let mut worker = Command::new(folder.join(installed.file_name().unwrap()))
             .stdin(Stdio::piped())
@@ -733,10 +745,8 @@ fn given_a_library_that_goes_away_then_the_worker_never_finishes() {
         writeln!(input, r#"{{"type":"hello","protocol":2}}"#).unwrap();
         output.read_line(&mut line).unwrap();
         assert!(line.contains("hello"), "{line}");
-        // Never loaded for this input, so Windows can delete it too and nothing else fails.
-        let library = folder.join("System.Collections.Immutable.dll");
         if goes_away {
-            fs::remove_file(library).unwrap();
+            fs::remove_file(&library).unwrap();
         }
         let file = r#"{"type":"analyze","id":0,"language":"tsql","database_kind":"sqlserver","file":"a.sql","parameters":"","text":"SELECT 1"}"#;
         writeln!(input, "{file}\n{{\"type\":\"end\",\"count\":1}}").unwrap();
@@ -756,10 +766,7 @@ fn given_a_library_that_goes_away_then_the_worker_never_finishes() {
     let (success, is_done, error) = run(true);
     let _ = fs::remove_dir_all(&folder);
     assert!(!success && !is_done, "{error}");
-    assert!(
-        error.contains("System.Collections.Immutable.dll is gone"),
-        "{error}"
-    );
+    assert!(error.contains("Unused.dll is gone"), "{error}");
 }
 
 /// The worker with its input and output, for what nex itself never does.
