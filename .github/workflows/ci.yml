@@ -49,6 +49,18 @@ jobs:
           dotnet --version | grep -E '^10\.0\.'
       - run: dotnet build workers/Nex.SqlServer --configuration Release --output target/sql-worker
       - run: dotnet build workers/Nex.CSharp --configuration Release --output target/csharp-worker
+      - name: Reject a partial C# reference pack
+        if: runner.os == 'Linux'
+        run: |
+          refs=$(dotnet msbuild workers/Nex.CSharp -getProperty:ReferenceDirectory)
+          partial=$(mktemp -d)
+          cp "$refs"/*.dll "$partial/"
+          rm "$partial/System.Linq.dll"
+          if dotnet build workers/Nex.CSharp --no-restore -c Release -p:ReferenceDirectory="$partial" >"$partial/log" 2>&1; then
+            echo "The worker built without System.Linq" >&2
+            exit 1
+          fi
+          grep -F 'Missing .NET reference assemblies: System.Linq.' "$partial/log"
       - name: Test the workers
         run: cargo test --locked -p nex-analyzers --test tsql --test csharp -p nex-cli --test scan --test csharp --test impact -- --ignored
         env:

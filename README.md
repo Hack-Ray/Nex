@@ -168,7 +168,7 @@ Unconfirmed:
 - **沒有專案檔的 `.cs`** 同一來源中一起分析。專案存在但沒有編譯的檔案列為 `not_compiled`。
 - **語法錯誤** 只略過該檔案，列為 `parse_error`。超過 4 MiB、巢狀超過 100 層或變數展開過大的專案檔列為 `analysis_failed`，不影響其他檔案。
 - **未涵蓋** `.razor`、`.cshtml`、`.xaml`、VB、F#、產生的原始碼、反射、相依性注入的設定，以及委派最後呼叫哪個方法。Entity Framework 的 LINQ、model 對應與 migration 執行的 SQL 不分析，也不列缺口。`.vbproj` 與 `.fsproj` 不讀取，它們引用共用 DLL 時不會列為建置候選，也沒有提示，更換 DLL 時請另外確認。
-- **.NET 的型別** 所有專案都以 .NET 8 的宣告判斷，與執行分析程式的 .NET 版本無關。專案自己的方法即使與較新 .NET 的方法同名，仍會列入。
+- **.NET 的型別** 所有專案都沿用舊版分析程式的宣告，與執行分析程式的 .NET 版本無關。除了 `System.Collections.Immutable` 與 `System.Reflection.Metadata` 沿用 Roslyn 相依的 9.0.0 版，其餘使用 .NET 8 參考組件。專案自己的方法即使與較新 .NET 的方法同名，仍會列入。
 - **外部套件** 對 .NET 與未掃描套件的呼叫不列入圖，也不算缺口。看不出型別的呼叫只有在掃描的來源中有同名成員時才列為 `unresolved_call`。
 
 ##### 更換共用 DLL
@@ -296,7 +296,7 @@ curl -fsSL https://github.com/Hack-Ray/Nex/releases/latest/download/install.sh |
 curl -fsSL https://github.com/Hack-Ray/Nex/releases/latest/download/uninstall.sh | sh
 ```
 
-- 套件包含 nex、SQL Server 與 C# 的分析程式，以及兩者共用的 .NET 10 執行環境。Linux x64 套件實測下載約 46 MB，解壓後約 115 MB。大小隨平台和修補版本而異。
+- 套件包含 nex、SQL Server 與 C# 的分析程式，以及兩者共用的 .NET 10 執行環境。Linux x64 套件實測下載約 46 MB，解壓後約 116 MB。大小隨平台和修補版本而異。
 - Windows 安裝在 `%LOCALAPPDATA%\Nex`，並將其中的 `bin` 加入使用者 PATH。Linux 安裝在 `~/.local/share/nex`，指令是 `~/.local/bin/nex` 連結。兩處的 `versions` 資料夾由安裝程式管理，更新時會刪除其中的舊版本。`versions` 本身不能是連結。要放到其他磁碟時，請將外層的 `Nex` 或 `nex` 資料夾做成連結。
 - 安裝前會核對 SHA-256。下載、解壓縮或替換失敗時，既有版本仍可使用。
 - 掃描進行中時，Linux 可以更新，該次掃描會用舊版完成，舊版留到下次安裝再刪除。Windows 會停止更新並提示先關閉 nex。兩者都不會在掃描進行中解除安裝。

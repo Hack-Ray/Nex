@@ -23,7 +23,8 @@
   <PropertyGroup>
     <ReferenceVersion>8.0.34</ReferenceVersion>
     <RoslynDependencyVersion>9.0.0</RoslynDependencyVersion>
-    <ReferenceDirectory>$(NuGetPackageRoot)/microsoft.netcore.app.ref/$(ReferenceVersion)/ref/net8.0</ReferenceDirectory>
+    <ReferencePack>$(NuGetPackageRoot)/microsoft.netcore.app.ref/$(ReferenceVersion)</ReferencePack>
+    <ReferenceDirectory>$(ReferencePack)/ref/net8.0</ReferenceDirectory>
   </PropertyGroup>
   <ItemGroup>
     <PackageDownload Include="Microsoft.NETCore.App.Ref" Version="[$(ReferenceVersion)]" />
@@ -37,9 +38,19 @@
     <EmbeddedResource Include="@(AnalysisReference)"
         LogicalName="reference/%(Filename)" WithCulture="false" Visible="false" Condition="'$(NuGetPackageRoot)' != ''" />
   </ItemGroup>
-  <!-- A glob with no matches would otherwise produce a worker unable to analyze C#. -->
+  <!-- A partially restored glob must never silently change overload resolution. -->
   <Target Name="CheckReferenceAssemblies" BeforeTargets="CoreCompile">
-    <Error Condition="!Exists('$(ReferenceDirectory)/System.Runtime.dll')"
-           Text="Missing .NET reference assemblies in $(ReferenceDirectory). Restore Nex.CSharp before building." />
+    <XmlPeek XmlInputPath="$(ReferencePack)/data/FrameworkList.xml"
+             Query="/FileList/File[@Type='Managed']/@AssemblyName">
+      <Output TaskParameter="Result" ItemName="ExpectedReference" />
+    </XmlPeek>
+    <ItemGroup>
+      <MissingReference Include="@(ExpectedReference)" />
+      <MissingReference Remove="@(AnalysisReference->'%(Filename)')" />
+    </ItemGroup>
+    <Error Condition="'@(MissingReference)' != ''"
+           Text="Missing .NET reference assemblies: @(MissingReference). Restore Nex.CSharp before building." />
+    <Error Condition="'@(AnalysisReference->Count())' != '@(ExpectedReference->Count())'"
+           Text="The embedded references do not match the .NET reference pack." />
   </Target>
 </Project>
