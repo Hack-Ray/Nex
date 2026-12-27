@@ -312,19 +312,35 @@ internal sealed partial class Solution
     {
         try
         {
-            using var stream = new FileStream(file.RealPath!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var stream = Open(file, FileShare.ReadWrite | FileShare.Delete);
             using var image = new System.Reflection.PortableExecutable.PEReader(stream);
             if (!image.HasMetadata)
                 return null;
             var metadata = image.GetMetadataReader();
             return metadata.IsAssembly ? metadata.GetString(metadata.GetAssemblyDefinition().Name) : null;
         }
-        catch (Exception error) when (error is IOException or BadImageFormatException or UnauthorizedAccessException
-            or ArgumentException or InvalidOperationException)
+        catch (Exception error) when (!OwnFiles.IsFailure(error)
+            && error is IOException or BadImageFormatException or ArgumentException or InvalidOperationException)
         {
             return null;
         }
     });
+
+    /// <summary>
+    /// A library of the user can be gone or locked. The types of those errors also stand for a
+    /// library that this worker itself needs, so they become another one.
+    /// </summary>
+    private static FileStream Open(SourceFile file, FileShare share)
+    {
+        try
+        {
+            return new FileStream(file.RealPath!, FileMode.Open, FileAccess.Read, share);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            throw new IOException("the library cannot be opened");
+        }
+    }
 
     private static void Confirm(Unit unit)
     {
@@ -347,7 +363,7 @@ internal sealed partial class Solution
         var options = Units.ToDictionary(u => u, Options);
         var trees = new SyntaxTree[work.Count];
         var names = new ConcurrentBag<(bool IsType, string Name)>();
-        Parallel.Run(work.Count, i =>
+        Jobs.Run(Enumerable.Range(0, work.Count), i =>
         {
             var (unit, file) = work[i];
             if (!_results.Try(file, () => trees[i] = CSharpSyntaxTree.ParseText(SourceText.From(file.Text), options[unit], file.FullPath)))
@@ -513,7 +529,11 @@ internal sealed partial class Solution
     {
         if (!_libraries.TryGetValue(file, out var reference))
         {
-            _results.Try(file, () => reference = MetadataReference.CreateFromFile(file.RealPath!));
+            _results.Try(file, () =>
+            {
+                using var stream = Open(file, FileShare.Read);
+                reference = MetadataReference.CreateFromStream(stream, filePath: file.RealPath);
+            });
             _libraries[file] = reference;
         }
         return reference;

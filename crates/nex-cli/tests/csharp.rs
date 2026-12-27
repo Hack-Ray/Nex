@@ -587,3 +587,66 @@ fn replacing_a_shared_library_affects_every_project_that_uses_it() {
     // Candidates never mix with what is certain to run.
     assert_eq!(sandbox.refs(&["db::dbo.Orders", "--depth", "99"]), TRACE);
 }
+
+/// Enough files that several threads work, with relations between them and gaps.
+#[test]
+#[ignore = "needs the .NET workers"]
+fn number_of_jobs_limits_the_workers_and_never_changes_the_snapshot() {
+    let sandbox = Sandbox::new();
+    sandbox.ok(&["bind", "server", "db"]);
+    sandbox.write(
+        "Server/Server.csproj",
+        "<Project Sdk=\"Microsoft.NET.Sdk\"/>",
+    );
+    for i in 0..30 {
+        let next = (i + 1) % 30;
+        let table = format!("CREATE TABLE dbo.T{i} (Id int)");
+        sandbox.write(&format!("Database/T{i}.sql"), &table);
+        let body = format!("UPDATE dbo.T{next} SET Id = 1\nEXEC dbo.Missing{i}");
+        let procedure = format!("CREATE PROCEDURE dbo.P{i} AS\n{body}");
+        sandbox.write(&format!("Database/P{i}.sql"), &procedure);
+        let run = format!("new SqlCommand(\"EXEC dbo.P{i}\", c).ExecuteNonQuery()");
+        let class = format!("using System.Data.SqlClient;\nclass A{i} {{ public static void M(SqlConnection c, string s) {{ {run}; A{next}.M(c, s); new SqlCommand(s, c).ExecuteNonQuery(); }} }}");
+        sandbox.write(&format!("Server/A{i}.cs"), &class);
+    }
+    let index = sandbox.0.join("Client/.nex/index.db");
+    let mut expected = None;
+    for jobs in [1, 2, 4] {
+        let out = Command::new(env!("CARGO_BIN_EXE_nex"))
+            .current_dir(sandbox.0.join("Client"))
+            .args(["scan", "--full", "--json", "--jobs", &jobs.to_string()])
+            .env("NEX_TIMING", "1")
+            .output()
+            .unwrap();
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{error}");
+        let lines = error
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap());
+        let workers: Vec<Value> = lines
+            .filter(|line: &Value| line["cpu_ms"].is_number())
+            .collect();
+        // Scripts, programs, and then the SQL in these.
+        assert_eq!(workers.len(), 3, "{error}");
+        for worker in &workers {
+            assert_eq!(
+                (&worker["jobs"], &worker["threads"]),
+                (&jobs.into(), &jobs.into())
+            );
+        }
+
+        let mut report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        report["snapshot"] = Value::Null;
+        assert_eq!(report["gaps"].as_array().unwrap().len(), 60, "{report}");
+        let connection = rusqlite::Connection::open(&index).unwrap();
+        let query = "SELECT fingerprint FROM versions ORDER BY snapshot DESC LIMIT 1";
+        let get = |row: &rusqlite::Row| row.get::<_, String>(0);
+        let fingerprint = connection.query_row(query, [], get).unwrap();
+        let refs = sandbox.refs(&["db::dbo.T1", "--depth", "50"]);
+        // The writer and all 30 methods, which call each other in a circle.
+        assert_eq!(refs.len(), 31, "{refs:?}");
+        let found = Some((report, fingerprint, refs));
+        assert!(expected.is_none() || found == expected, "{jobs} jobs");
+        expected = found;
+    }
+}

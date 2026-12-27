@@ -467,6 +467,32 @@ fn status_tells_what_a_scan_would_find() {
 }
 
 #[test]
+fn a_language_that_is_new_to_nex_makes_the_index_outdated_but_adds_no_files() {
+    let sandbox = Sandbox::shop("upgrade");
+    scan(&sandbox.open(), &sandbox.older()).unwrap();
+    let state = || {
+        let report = status(&sandbox.open(), &sandbox.registry()).unwrap();
+        let changes = report
+            .sources
+            .iter()
+            .map(|s| s.changes.len())
+            .sum::<usize>();
+        (report.index, report.reasons, changes)
+    };
+    assert_eq!(state(), (State::Outdated, vec!["analyzer_changed"], 0));
+    sandbox.scan();
+    assert_eq!(state(), (State::Current, vec![], 0));
+
+    // Without such files a scan would find the same.
+    fs::remove_dir_all(sandbox.folder.join("server")).unwrap();
+    sandbox.write("server/x.sql", "proc X");
+    sandbox.delete("app/main.code");
+    sandbox.delete("app/app.project");
+    scan(&sandbox.open(), &sandbox.older()).unwrap();
+    assert_eq!(state(), (State::Current, vec![], 0));
+}
+
+#[test]
 fn the_index_never_has_text_of_the_sources() {
     let sandbox = Sandbox::shop("secret");
     let secret = "hunter2secret";

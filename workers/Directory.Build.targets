@@ -1,0 +1,11 @@
+<Project>
+  <!-- Reads and writes PDB files of Windows, which the workers never do. It is the only part
+       of the runtime under terms that nex would have to pass on to its users. -->
+  <Target Name="LeaveOutDiaSymReader" AfterTargets="ResolveRuntimePackAssets">
+    <ItemGroup>
+      <DiaSymReader Include="@(RuntimePackAsset)" Condition="$([System.String]::Copy('%(Filename)').StartsWith('Microsoft.DiaSymReader.Native'))" />
+      <RuntimePackAsset Remove="@(DiaSymReader)" />
+      <ReferenceCopyLocalPaths Remove="@(DiaSymReader)" />
+    </ItemGroup>
+  </Target>
+</Project>

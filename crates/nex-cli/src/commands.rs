@@ -1,5 +1,7 @@
 //! Workspace commands: read arguments, call the settings service, print its report.
 
+use nex_analyzers::{registry, Jobs};
+use nex_core::config::DEFAULT_KIND;
 use nex_core::error::{Error, Result};
 use nex_core::impact::{impact, Change, ImpactReport, Kind, Origin, Place, User};
 use nex_core::printable;
@@ -13,13 +15,14 @@ use std::path::Path;
 
 const USAGE: &str = "Usage:
   nex init [--json]
-  nex add <path> --as <alias> [--allow-external] [--json]
+  nex add <path> --as <alias> [--database <kind>] [--allow-external] [--json]
   nex sources [--json]
   nex relocate <source> <new-path> [--allow-external] [--json]
   nex remove <source> [--json]
   nex bind <source> <database> [--json]
+  nex database <source> <sqlserver|postgresql> [--json]
   nex doctor [--json]
-  nex scan [--full] [--json]
+  nex scan [--full] [--jobs <n>] [--json]
   nex status [--json]
   nex impact [--base <snapshot>] [--depth <n>] [--json]";
 
@@ -50,8 +53,9 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
     // Reject options that the command would otherwise silently ignore.
     let given = [
         (options.alias.is_some(), &["add"][..]),
+        (options.database.is_some(), &["add"]),
         (options.allow_external, &["add", "relocate"]),
-        (options.full, &["scan"]),
+        (options.full || options.jobs.is_some(), &["scan"]),
         (
             options.base.is_some() || options.depth.is_some(),
             &["impact"],
@@ -72,7 +76,8 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
                 .alias
                 .as_deref()
                 .ok_or_else(|| usage("add needs --as <alias>"))?;
-            let change = open()?.add(Path::new(path), alias, &mut approve)?;
+            let kind = options.database.as_deref();
+            let change = open()?.add_database(Path::new(path), alias, kind, &mut approve)?;
             let text = describe(change.status, &change.source);
             report(json(&change), text)
         }
@@ -117,6 +122,11 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
             }
             report(json(&change), text)
         }
+        ("database", [source, kind]) => {
+            let change = open()?.set_database_kind(text(source)?, text(kind)?)?;
+            let text = describe(change.status, &change.source);
+            report(json(&change), text)
+        }
         ("doctor", []) => {
             let diagnosis = open()?.doctor()?;
             let mut lines: Vec<_> = diagnosis
@@ -139,22 +149,22 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
         }
         ("scan", []) => {
             let scan = if options.full { scan_full } else { scan };
-            let result = scan(&open()?, &nex_analyzers::registry()?)?;
+            let result = scan(&open()?, &registry(options.jobs.unwrap_or_default())?)?;
             report(json(&result), scanned(&result))
         }
         ("status", []) => {
-            let result = status(&open()?, &nex_analyzers::registry()?)?;
+            let result = status(&open()?, &registry(Jobs::default())?)?;
             report(json(&result), status_text(&result))
         }
         ("impact", []) => {
             let depth = options.depth.unwrap_or(usize::MAX);
-            let registry = nex_analyzers::registry()?;
+            let registry = registry(Jobs::default())?;
             let result = impact(&open()?, &registry, options.base, depth)?;
             report(json(&result), impact_text(&result))
         }
         (
-            "add" | "relocate" | "sources" | "remove" | "bind" | "doctor" | "scan" | "status"
-            | "impact",
+            "add" | "relocate" | "sources" | "remove" | "bind" | "database" | "doctor" | "scan"
+            | "status" | "impact",
             _,
         ) => Err(usage(format!("wrong number of values for {command}"))),
         ("", _) => Err(usage("a command is required")),
@@ -166,21 +176,24 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
 struct Options {
     values: Vec<OsString>,
     alias: Option<String>,
+    database: Option<String>,
     allow_external: bool,
     json: bool,
     full: bool,
     base: Option<i64>,
     depth: Option<usize>,
+    jobs: Option<Jobs>,
 }
 
 /// The value after an option that needs a number and can be used once.
 fn number<T: std::str::FromStr>(
     name: &str,
+    range: &str,
     slot: &mut Option<T>,
     value: Option<&OsString>,
 ) -> Result<()> {
     let value = value.and_then(|v| v.to_str()).and_then(|v| v.parse().ok());
-    let value = value.ok_or_else(|| usage(format!("{name} needs a number")))?;
+    let value = value.ok_or_else(|| usage(format!("{name} needs a number{range}")))?;
     match slot.replace(value) {
         Some(_) => Err(usage(format!("{name} can be used only once"))),
         None => Ok(()),
@@ -206,12 +219,24 @@ impl Options {
                 if options.alias.replace(alias.to_owned()).is_some() {
                     return Err(usage("--as can be used only once"));
                 }
+            } else if arg == "--database" {
+                let kind = args
+                    .next()
+                    .and_then(|a| a.to_str())
+                    .filter(|a| !a.starts_with('-'))
+                    .ok_or_else(|| usage("--database needs a kind, for example postgresql"))?;
+                if options.database.replace(kind.to_owned()).is_some() {
+                    return Err(usage("--database can be used only once"));
+                }
             } else if arg == "--full" {
                 options.full = true;
             } else if arg == "--base" {
-                number("--base", &mut options.base, args.next())?;
+                number("--base", "", &mut options.base, args.next())?;
             } else if arg == "--depth" {
-                number("--depth", &mut options.depth, args.next())?;
+                number("--depth", "", &mut options.depth, args.next())?;
+            } else if arg == "--jobs" {
+                let range = format!(" from 1 to {}", Jobs::MAX);
+                number("--jobs", &range, &mut options.jobs, args.next())?;
             } else if arg == "--allow-external" {
                 options.allow_external = true;
             } else if arg.to_string_lossy().starts_with('-') {
@@ -256,6 +281,7 @@ fn describe(status: Status, source: &SourceInfo) -> String {
     let action = match status {
         Status::Added => "Added",
         Status::Relocated => "Relocated",
+        Status::Changed => "Changed",
         _ => "Unchanged",
     };
     format!("{action} {}", line(source))
@@ -266,6 +292,7 @@ fn line(source: &SourceInfo) -> String {
     if let Some(database) = &source.database {
         line += &format!("  -> {}", printable(database));
     }
+    line += &kind_text(&source.database_kind);
     if source.external {
         line += "  [external]";
     }
@@ -273,6 +300,14 @@ fn line(source: &SourceInfo) -> String {
         line += "  [missing]";
     }
     line
+}
+
+/// Only when it is not the usual one.
+fn kind_text(kind: &str) -> String {
+    match kind {
+        DEFAULT_KIND => String::new(),
+        other => format!("  [{other}]"),
+    }
 }
 
 fn scanned(report: &ScanReport) -> String {
@@ -402,7 +437,8 @@ fn status_text(report: &StatusReport) -> String {
 }
 
 fn source_text(source: &SourceStatus) -> Vec<String> {
-    let mut line = format!("{}  {}", source.alias, word(source.state));
+    let kind = kind_text(&source.database_kind);
+    let mut line = format!("{}{kind}  {}", source.alias, word(source.state));
     if let Some(problem) = source.problem {
         line += &format!(": {problem}");
     }

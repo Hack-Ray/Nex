@@ -70,7 +70,7 @@ const TOOLS: &[Tool]=&[
 ];
 
 fn call(workspace: &Workspace, name: &str, args: &Value) -> Result<Value> {
-    let registry = nex_analyzers::registry()?;
+    let registry = nex_analyzers::registry(nex_analyzers::Jobs::default())?;
     let depth = args["depth"].as_u64().map(|n| n as usize);
     let (report, data) = if name == "nex_impact" {
         let (report, impact) = published_impact(

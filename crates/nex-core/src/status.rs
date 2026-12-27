@@ -55,6 +55,8 @@ impl From<&nex_store::SnapshotInfo> for SnapshotEntry {
 #[derive(Debug, Serialize)]
 pub struct SourceStatus {
     pub alias: String,
+    /// Which SQL its `.sql` files have.
+    pub database_kind: String,
     pub state: State,
     /// Why the source is offline.
     pub problem: Option<&'static str>,
@@ -112,8 +114,12 @@ pub(crate) fn inspect(workspace: &Workspace, registry: &Registry) -> Result<(Sta
     let base = last.as_ref().and_then(|(_, version)| version.as_ref());
     let mut reasons = BTreeSet::new();
     match base {
-        Some(base) if base.analyzers != analyzers(registry) => {
-            reasons.insert("analyzer_changed");
+        Some(base) => {
+            // A language that is new to nex only counts when it has files, see below.
+            let now = analyzers(registry);
+            if base.analyzers.iter().any(|(l, id)| now.get(l) != Some(id)) {
+                reasons.insert("analyzer_changed");
+            }
         }
         None if last.is_some() => {
             reasons.insert("old_snapshot");
@@ -142,6 +148,7 @@ pub(crate) fn inspect(workspace: &Workspace, registry: &Registry) -> Result<(Sta
         let old = base.and_then(|b| b.sources.iter().find(|s| s.id == id));
         let mut source = SourceStatus {
             alias: config.name(&id).to_owned(),
+            database_kind: config.database_kind(&id).to_owned(),
             state: State::Offline,
             problem: Some(CLOSED),
             scanned: old.map(ScannedRevision::from),
@@ -165,7 +172,11 @@ pub(crate) fn inspect(workspace: &Workspace, registry: &Registry) -> Result<(Sta
                 source.now = Some(revision);
                 source.state = match (base, old) {
                     (Some(base), Some(_)) => {
-                        source.changes = changes(base, registry, &listed, &paths);
+                        let kind = config.database_kind(&id);
+                        source.changes = changes(base, registry, &listed, &paths, kind);
+                        if compare::has_new_language(base, registry, &listed, kind) {
+                            reasons.insert("analyzer_changed");
+                        }
                         match source.changes.is_empty() {
                             true => State::Current,
                             false => State::Outdated,
@@ -202,7 +213,13 @@ pub(crate) fn inspect(workspace: &Workspace, registry: &Registry) -> Result<(Sta
     ))
 }
 
-fn changes(base: &Version, registry: &Registry, listed: &Listed, paths: &Paths) -> Vec<FileChange> {
-    let now = compare::inventory(registry, listed);
+fn changes(
+    base: &Version,
+    registry: &Registry,
+    listed: &Listed,
+    paths: &Paths,
+    kind: &str,
+) -> Vec<FileChange> {
+    let now = compare::inventory(registry, listed, kind);
     compare::changes(&listed.id, base, &now, paths)
 }

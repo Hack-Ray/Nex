@@ -1454,3 +1454,96 @@ fn the_hash_of_a_project_has_all_files_that_it_imports() {
     assert_eq!(to("<Three>3", "<Three>5"), none);
     assert_eq!(to("<!-- x -->", "\n  <!-- y -->\n"), none);
 }
+
+/// .NET 9 and 10 have members with the names of these. Projects for an older .NET mean their
+/// own, and a newer .NET inside of the worker must not change what is found.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn the_net_of_the_worker_does_not_change_the_results() {
+    let own = "using System; using System.Collections.Generic;
+namespace My {
+public static class Extensions {
+  public static IEnumerable<T> Shuffle<T>(this IEnumerable<T> all) => all;
+  public static IEnumerable<T> Index<T>(this IEnumerable<T> all) => all;
+  public static void TrimExcess(this Queue<int> queue, int size) { }
+}
+public class Lock { public void Take() { } } }";
+    let code =
+        "using System.Collections.Generic; using System.Linq; using System.Threading; using My;
+class A {
+  void Extend(List<int> list) { list.Shuffle().ToList(); list.Index(); }
+  void Instance(Queue<int> queue) => queue.TrimExcess(3);
+  void Type(Lock l) => l.Take();
+}";
+    let ids = "System.Collections.Generic.IEnumerable{``0}";
+    for framework in ["net48", "net8.0", "net10.0"] {
+        let project = format!("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>{framework}</TargetFramework></PropertyGroup></Project>");
+        expect(
+            &[("s/A.cs", code), ("s/My.cs", own), ("s/A.csproj", &project)],
+            &[
+                &format!("3 A/A.Extend(System.Collections.Generic.List{{System.Int32}}) CALLS s:A/My.Extensions.Index``1({ids})"),
+                &format!("3 A/A.Extend(System.Collections.Generic.List{{System.Int32}}) CALLS s:A/My.Extensions.Shuffle``1({ids})"),
+                "4 A/A.Instance(System.Collections.Generic.Queue{System.Int32}) CALLS s:A/My.Extensions.TrimExcess(System.Collections.Generic.Queue{System.Int32},System.Int32)",
+                "5 A/A.Type(My.Lock) CALLS s:A/My.Lock.Take",
+            ],
+        );
+    }
+}
+
+/// Only a library that the worker itself needs may stop the scan. Those of the user can be
+/// missing or damaged in every way.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn damaged_libraries_of_a_project_only_affect_its_calls() {
+    use std::{env, fs, path::Path};
+    let folder = env::temp_dir().join(format!("nex-damaged-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    let installed = env::var_os(CSHARP_VARIABLE).unwrap();
+    let real = fs::read(Path::new(&installed).with_file_name("nex-csharp-worker.dll")).unwrap();
+    let mut damaged = vec![Vec::new(), b"not a library".to_vec()];
+    for part in 1..20 {
+        let at = real.len() * part / 20;
+        damaged.push(real[..at].to_vec());
+        let mut hole = real.clone();
+        hole[at - 2000..at].fill(0xAB);
+        damaged.push(hole);
+    }
+    let mut units = Vec::new();
+    // The last two are missing and a folder.
+    for i in 0..damaged.len() + 2 {
+        let library = folder.join(format!("L{i}.dll"));
+        match damaged.get(i) {
+            Some(bytes) => fs::write(&library, bytes).unwrap(),
+            None if i == damaged.len() => {}
+            None => fs::create_dir(&library).unwrap(),
+        }
+        let code = format!(
+            "class C{i} : Nex.CSharp.Glob {{ void F() {{ new Nex.CSharp.Glob(null).IsMatch(null); G(); }} void G() {{ }} }}"
+        );
+        for (path, text) in [
+            (
+                folder.join(format!("P{i}/P{i}.csproj")),
+                project(&hint(&format!("../L{i}.dll"))),
+            ),
+            (folder.join(format!("P{i}/C{i}.cs")), code),
+            (library, String::new()),
+        ] {
+            let file = path.strip_prefix(&folder).unwrap().to_str().unwrap();
+            units.push(Unit {
+                source: "s".into(),
+                file: file.replace('\\', "/"),
+                path: Some(path),
+                text,
+                ..Unit::default()
+            });
+        }
+    }
+    let results = worker().analyze(&units);
+    fs::remove_dir_all(&folder).unwrap();
+    for (unit, result) in units.iter().zip(&results.unwrap()) {
+        if unit.file.ends_with(".cs") {
+            let own = result.references.iter().any(|r| r.name.contains(".G"));
+            assert!(own, "{}: {:?}", unit.file, describe(result));
+        }
+    }
+}

@@ -1,4 +1,5 @@
-# Builds the nex packages and tests install, update and uninstall with them.
+# Builds the nex packages and tests install, update, scan and uninstall with them, where no
+# .NET is installed.
 name: Package
 
 on:
@@ -9,6 +10,9 @@ permissions:
 
 env:
   RUSTUP_TOOLCHAIN: 1.100.1
+  # No compiler or build node may stay behind and keep .NET in use.
+  MSBUILDDISABLENODEREUSE: 1
+  UseSharedCompilation: false
 
 jobs:
   linux:
@@ -24,12 +28,31 @@ jobs:
       - run: cargo build --release --locked -p nex-cli --target x86_64-unknown-linux-musl
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
-      - name: Package and test
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Select the .NET 10 SDK for Nex
+        shell: bash
+        run: |
+          cp workers/global.json .
+          dotnet --version | grep -E '^10\.0\.'
+      - name: Reject invalid worker manifests and unknown licenses
+        run: sh scripts/nex/test-package.sh
+      - name: Package
         run: |
           mkdir dist
-          tar -czf dist/nex-x86_64-unknown-linux-musl.tar.gz -C target/x86_64-unknown-linux-musl/release nex
+          scripts/nex/package.sh linux-x64 target/x86_64-unknown-linux-musl/release/nex target/package
+          (cd target/package && tar --sort=name --owner=0 --group=0 -czf ../../dist/nex-x86_64-unknown-linux-musl.tar.gz -- *)
           (cd dist && sha256sum -- *.tar.gz >SHA256SUMS)
-          scripts/nex/test-install.sh dist
+          du -sb target/package dist/*.tar.gz
+      # The image has neither .NET nor ICU. The control worker needs .NET and must fail there.
+      - name: Install and scan without .NET
+        run: |
+          dotnet build workers/Nex.SqlServer --configuration Release --output target/control
+          docker run --rm --network none --volume "$PWD:/nex:ro" "$IMAGE" \
+            sh /nex/scripts/nex/test-install.sh /nex/dist /nex/target/control/nex-sql-worker
+        env:
+          IMAGE: buildpack-deps:bookworm-curl@sha256:cd11f7acb225fde8cc209fcd43d870a61a0a77cddaa7928c7f8a849ebf1c6387
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nex-linux-x64
@@ -38,19 +61,43 @@ jobs:
 
   windows:
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
       - run: cargo build --release --locked -p nex-cli --target x86_64-pc-windows-msvc
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Select the .NET 10 SDK for Nex
+        shell: bash
+        run: |
+          cp workers/global.json .
+          dotnet --version | grep -E '^10\.0\.'
+      - name: Collect the package
+        shell: bash
+        run: |
+          scripts/nex/package.sh win-x64 target/x86_64-pc-windows-msvc/release/nex.exe target/package
+          dotnet build workers/Nex.SqlServer --configuration Release --output target/control
       - name: Package
         run: |
           New-Item -ItemType Directory dist | Out-Null
           $zip = 'dist/nex-x86_64-pc-windows-msvc.zip'
-          Compress-Archive -Path target/x86_64-pc-windows-msvc/release/nex.exe -DestinationPath $zip
+          Compress-Archive -Path target/package/* -DestinationPath $zip
           "$((Get-FileHash $zip).Hash.ToLower())  $(Split-Path $zip -Leaf)" | Set-Content dist/SHA256SUMS
+          "$((Get-ChildItem target/package -Recurse -File | Measure-Object Length -Sum).Sum) bytes, $((Get-Item $zip).Length) compressed"
+      # Programs that need .NET look in this directory even when it is not in PATH. The tests
+      # below start a control worker, which must fail.
+      - name: Hide .NET
+        run: |
+          for ($try = 1; ; $try++) {
+            try { Rename-Item -LiteralPath "$env:ProgramFiles\dotnet" dotnet.hidden -ErrorAction Stop; break }
+            catch { if ($try -eq 30) { throw }; Start-Sleep -Seconds 1 }
+          }
+          if (Get-Command dotnet -ErrorAction SilentlyContinue) { throw "$((Get-Command dotnet).Source) is still there" }
+          "DOTNET_ROOT=" >> $env:GITHUB_ENV
       # Windows clients default to Restricted, so the documented "irm | iex" must work there.
       - name: Install and uninstall under the Restricted execution policy
         shell: powershell
@@ -62,10 +109,10 @@ jobs:
           }
       - name: Test in Windows PowerShell 5.1
         shell: powershell
-        run: ./scripts/nex/test-install.ps1 -Dist (Resolve-Path dist).Path
+        run: ./scripts/nex/test-install.ps1 -Dist (Resolve-Path dist).Path -Worker (Resolve-Path target/control/nex-sql-worker.exe).Path
       - name: Test in PowerShell 7
         shell: pwsh
-        run: ./scripts/nex/test-install.ps1 -Dist (Resolve-Path dist).Path
+        run: ./scripts/nex/test-install.ps1 -Dist (Resolve-Path dist).Path -Worker (Resolve-Path target/control/nex-sql-worker.exe).Path
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nex-windows-x64

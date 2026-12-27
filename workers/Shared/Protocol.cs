@@ -10,6 +10,8 @@ namespace Nex.Worker;
 internal sealed record Request(
     string Type,
     int? Protocol,
+    int? Jobs,
+    int? Process,
     int? Count,
     int? Id,
     string? Language,
@@ -22,7 +24,7 @@ internal sealed record Request(
 
 internal sealed record Served(string Language, string DatabaseKind);
 
-internal sealed record Hello(string Type, int Protocol, IReadOnlyList<Served> Analyzers);
+internal sealed record Hello(string Type, int Protocol, string Version, IReadOnlyList<Served> Analyzers);
 
 internal sealed record End(string Type, int Count);
 

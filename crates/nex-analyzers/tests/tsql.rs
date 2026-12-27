@@ -702,3 +702,149 @@ GRANT SELECT ON dbo.T TO $(Reader);
         assert!(result.definitions.is_empty() && result.surroundings.is_none());
     }
 }
+
+/// An update of nex or its removal deletes the files of a worker that runs. It loads its
+/// libraries when it first needs them, so what it still finds then is not certain.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn given_a_library_that_goes_away_then_the_worker_never_finishes() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    use std::{env, fs, path::PathBuf};
+    let installed = PathBuf::from(env::var_os(WORKER_VARIABLE).unwrap());
+    let folder = env::temp_dir().join(format!("nex-gone-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    for entry in fs::read_dir(installed.parent().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            fs::copy(&path, folder.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    // Never loaded, so Windows can delete it while the worker runs, and nothing else fails.
+    let library = folder.join("Unused.dll");
+    fs::copy(folder.join("nex-sql-worker.dll"), &library).unwrap();
+    let list = folder.join("nex-sql-worker.deps.json");
+    let own = r#""nex-sql-worker.dll": {}"#;
+    let text = fs::read_to_string(&list).unwrap();
+    assert!(text.contains(own), "{text}");
+    fs::write(
+        &list,
+        text.replace(own, &format!(r#"{own}, "Unused.dll": {{}}"#)),
+    )
+    .unwrap();
+    let run = |goes_away: bool| {
+        let mut worker = Command::new(folder.join(installed.file_name().unwrap()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = worker.stdin.take().unwrap();
+        let mut output = BufReader::new(worker.stdout.take().unwrap());
+        let mut line = String::new();
+        writeln!(input, r#"{{"type":"hello","protocol":2}}"#).unwrap();
+        output.read_line(&mut line).unwrap();
+        assert!(line.contains("hello"), "{line}");
+        if goes_away {
+            fs::remove_file(&library).unwrap();
+        }
+        let file = r#"{"type":"analyze","id":0,"language":"tsql","database_kind":"sqlserver","file":"a.sql","parameters":"","text":"SELECT 1"}"#;
+        writeln!(input, "{file}\n{{\"type\":\"end\",\"count\":1}}").unwrap();
+        drop(input);
+        let (mut rest, mut error) = (String::new(), String::new());
+        output.read_to_string(&mut rest).unwrap();
+        worker
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut error)
+            .unwrap();
+        let is_done = rest.contains(r#""type":"end""#);
+        (worker.wait().unwrap().success(), is_done, error)
+    };
+    assert_eq!(run(false), (true, true, String::new()));
+    let (success, is_done, error) = run(true);
+    let _ = fs::remove_dir_all(&folder);
+    assert!(!success && !is_done, "{error}");
+    assert!(error.contains("Unused.dll is gone"), "{error}");
+}
+
+/// The worker with its input and output, for what nex itself never does.
+fn start() -> std::process::Child {
+    use std::process::{Command, Stdio};
+    Command::new(std::env::var_os(WORKER_VARIABLE).unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Without that a scan that is killed would leave a worker behind, which analyzes on.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn given_nex_is_killed_then_the_worker_stops() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+    // Any process can stand in for nex. This one waits for its input.
+    let mut nex = start();
+    let mut worker = start();
+    let mut input = worker.stdin.take().unwrap();
+    let process = nex.id();
+    writeln!(
+        input,
+        r#"{{"type":"hello","protocol":2,"jobs":2,"process":{process}}}"#
+    )
+    .unwrap();
+    let mut output = BufReader::new(worker.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert!(line.contains("hello"), "{line}");
+    assert!(worker.try_wait().unwrap().is_none());
+    nex.kill().unwrap();
+    nex.wait().unwrap();
+    // The input is still open, so nothing else tells the worker.
+    let begin = Instant::now();
+    let status = loop {
+        if let Some(status) = worker.try_wait().unwrap() {
+            break status;
+        }
+        if begin.elapsed() > Duration::from_secs(60) {
+            worker.kill().unwrap();
+            panic!("the worker still runs");
+        }
+        sleep(Duration::from_millis(20));
+    };
+    assert!(!status.success());
+    line.clear();
+    output.read_to_string(&mut line).unwrap();
+    assert_eq!(line, "");
+    drop(input);
+}
+
+/// The threads that still work must not make an incomplete result look complete.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn given_one_of_several_jobs_fails_then_the_worker_never_finishes() {
+    use std::io::Write;
+    let mut worker = start();
+    let mut input = worker.stdin.take().unwrap();
+    writeln!(input, r#"{{"type":"hello","protocol":2,"jobs":4}}"#).unwrap();
+    for id in 0..50 {
+        let language = if id == 25 { "plsql" } else { "tsql" };
+        // Fails when the worker is gone already.
+        let _ = writeln!(
+            input,
+            r#"{{"type":"analyze","id":{id},"language":"{language}","database_kind":"sqlserver","file":"a.sql","parameters":"","text":"SELECT 1"}}"#
+        );
+    }
+    let _ = writeln!(input, r#"{{"type":"end","count":50}}"#);
+    drop(input);
+    let out = worker.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(error.contains("the request is not supported"), "{error}");
+    let output = String::from_utf8(out.stdout).unwrap();
+    assert!(!output.contains(r#""type":"end""#), "{output}");
+}
