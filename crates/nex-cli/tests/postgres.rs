@@ -537,4 +537,15 @@ fn set_local_compares_candidates_in_the_connected_database() {
         writers.contains("WRITES") && writers.contains("shop.sql:4"),
         "{writers}"
     );
+
+    // With two tables the readings really do differ, even within one database.
+    sandbox.write(
+        "db/other.sql",
+        "\\connect shop\nCREATE TABLE public.cc(id int);\n",
+    );
+    assert_eq!(
+        sandbox.gaps(),
+        ["shop.sql:4 ambiguous: shop..cc may be db::app.cc in shop or db::public.cc in shop"]
+    );
+    assert!(sandbox.ok(&["refs", "db::app.cc"]).is_empty());
 }

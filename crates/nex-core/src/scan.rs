@@ -1126,7 +1126,9 @@ impl Scan<'_> {
             let mut all = Vec::new();
             for found in names {
                 let same = entries.iter().filter(|e| qualified(e) == found.qualified);
-                all.extend(same.map(|e| qualify_object(self.config, &e.object)));
+                // Use the same database-qualified descriptions as confirmed hits. Otherwise
+                // the two readings of SET LOCAL can list the same object twice.
+                all.extend(same.map(|e| describe(self.config, &e.object)));
             }
             all
         };
