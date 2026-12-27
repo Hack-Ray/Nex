@@ -1454,3 +1454,61 @@ fn the_hash_of_a_project_has_all_files_that_it_imports() {
     assert_eq!(to("<Three>3", "<Three>5"), none);
     assert_eq!(to("<!-- x -->", "\n  <!-- y -->\n"), none);
 }
+
+/// Only a library that the worker itself needs may stop the scan. Those of the user can be
+/// missing or damaged in every way.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn damaged_libraries_of_a_project_only_affect_its_calls() {
+    use std::{env, fs, path::Path};
+    let folder = env::temp_dir().join(format!("nex-damaged-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    let installed = env::var_os(CSHARP_VARIABLE).unwrap();
+    let real = fs::read(Path::new(&installed).with_file_name("nex-csharp-worker.dll")).unwrap();
+    let mut damaged = vec![Vec::new(), b"not a library".to_vec()];
+    for part in 1..20 {
+        let at = real.len() * part / 20;
+        damaged.push(real[..at].to_vec());
+        let mut hole = real.clone();
+        hole[at - 2000..at].fill(0xAB);
+        damaged.push(hole);
+    }
+    let mut units = Vec::new();
+    // The last two are missing and a folder.
+    for i in 0..damaged.len() + 2 {
+        let library = folder.join(format!("L{i}.dll"));
+        match damaged.get(i) {
+            Some(bytes) => fs::write(&library, bytes).unwrap(),
+            None if i == damaged.len() => {}
+            None => fs::create_dir(&library).unwrap(),
+        }
+        let code = format!(
+            "class C{i} : Nex.CSharp.Glob {{ void F() {{ new Nex.CSharp.Glob(null).IsMatch(null); G(); }} void G() {{ }} }}"
+        );
+        for (path, text) in [
+            (
+                folder.join(format!("P{i}/P{i}.csproj")),
+                project(&hint(&format!("../L{i}.dll"))),
+            ),
+            (folder.join(format!("P{i}/C{i}.cs")), code),
+            (library, String::new()),
+        ] {
+            let file = path.strip_prefix(&folder).unwrap().to_str().unwrap();
+            units.push(Unit {
+                source: "s".into(),
+                file: file.replace('\\', "/"),
+                path: Some(path),
+                text,
+                ..Unit::default()
+            });
+        }
+    }
+    let results = worker().analyze(&units);
+    fs::remove_dir_all(&folder).unwrap();
+    for (unit, result) in units.iter().zip(&results.unwrap()) {
+        if unit.file.ends_with(".cs") {
+            let own = result.references.iter().any(|r| r.name.contains(".G"));
+            assert!(own, "{}: {:?}", unit.file, describe(result));
+        }
+    }
+}

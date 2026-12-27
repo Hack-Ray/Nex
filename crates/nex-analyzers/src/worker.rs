@@ -24,6 +24,9 @@
 //! The worker then exits with code 0. Results may come in any order. Anything else fails
 //! the scan: another version, unreadable or missing output, an early end, a failure exit
 //! code or silence. stderr is only passed on to the user.
+//!
+//! The hello of a worker also has `"version":"0.1.0"`, which it takes from the same
+//! `Cargo.toml` as nex when it is built. nex only accepts its own version.
 
 use nex_core::analysis::{Analysis, SourceAnalyzer, Unit};
 use nex_core::error::{Error, Result};
@@ -33,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::env::{self, consts::EXE_SUFFIX};
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -73,6 +76,7 @@ enum Request<'a> {
 enum Response {
     Hello {
         protocol: u32,
+        version: Option<String>,
         /// Not needed to recognize another version.
         #[serde(default)]
         analyzers: Vec<Served>,
@@ -93,6 +97,9 @@ struct Served {
     database_kind: String,
 }
 
+/// All packages of the workspace share it, and the workers read it from the same file.
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub struct Worker {
     program: PathBuf,
     language: &'static str,
@@ -102,6 +109,20 @@ pub struct Worker {
     /// File types that are not text, when the worker needs all files at once.
     projects: Option<&'static [&'static str]>,
     environment: Vec<(OsString, OsString)>,
+    release: Option<&'static str>,
+    /// Tells `scripts/nex/install.sh` and `uninstall.sh` not to delete an installed worker as
+    /// long as this process may start it. They lock the same file exclusively. Windows keeps
+    /// folders with open files anyway.
+    _in_use: Option<File>,
+}
+
+/// Beside every installed worker.
+const INSTALLED: &str = "VERSION";
+
+/// Without a lock the scan still notices when the worker goes away, but fails then.
+fn hold(program: &Path) -> Option<File> {
+    let file = File::open(program.with_file_name(INSTALLED)).ok()?;
+    file.try_lock_shared().is_ok().then_some(file)
 }
 
 impl Worker {
@@ -115,6 +136,7 @@ impl Worker {
         patience: Duration,
     ) -> Self {
         Self {
+            _in_use: hold(&program),
             program,
             language,
             extensions,
@@ -122,12 +144,19 @@ impl Worker {
             patience,
             projects: None,
             environment: Vec::new(),
+            release: None,
         }
     }
 
     /// The worker needs the files of all sources at once, and opens `binaries` itself.
     pub fn projects(mut self, binaries: &'static [&'static str]) -> Self {
         self.projects = Some(binaries);
+        self
+    }
+
+    /// Reject a worker that does not come from this version of nex.
+    pub fn release(mut self, version: &'static str) -> Self {
+        self.release = Some(version);
         self
     }
 
@@ -213,6 +242,18 @@ impl Worker {
                 "uses protocol {protocol} but this nex needs {PROTOCOL}; install matching versions"
             ))
             }
+            Response::Hello { version, .. }
+                if self.release.is_some_and(|r| version.as_deref() != Some(r)) =>
+            {
+                let program = self.program.display();
+                let found = version.map_or("does not tell its version".into(), |v| {
+                    format!("is version {v}")
+                });
+                return Err(format!(
+                    "at {program} {found} but this is nex {}; install or build matching versions",
+                    self.release.unwrap_or_default()
+                ));
+            }
             Response::Hello { analyzers, .. } => {
                 let wanted = |a: &Served| {
                     a.language == self.language && a.database_kind == self.database_kind()
@@ -267,9 +308,14 @@ impl SourceAnalyzer for Worker {
 
     /// The program, its libraries and settings, and the .NET that runs it.
     fn identity(&self) -> Option<String> {
+        let folder = self.program.parent()?;
+        // An installed worker brings its .NET and ignores all others.
+        let own_runtime = ["coreclr.dll", "libcoreclr.so"]
+            .iter()
+            .any(|name| folder.join(name).is_file());
         let mut all = Fingerprint::new("worker").with(PROTOCOL.to_string());
         let mut files = vec![self.program.clone()];
-        for entry in fs::read_dir(self.program.parent()?).ok()? {
+        for entry in fs::read_dir(folder).ok()? {
             let path = entry.ok()?.path();
             let is_part = |e: &OsStr| {
                 ["dll", "json", "so"]
@@ -288,14 +334,18 @@ impl SourceAnalyzer for Worker {
         let mut settings = self.environment.clone();
         settings.extend(env::vars_os().filter(|(name, _)| {
             let name = name.to_string_lossy().to_uppercase();
-            name.starts_with("DOTNET_") || name.starts_with("COMPLUS_")
+            let is_place = name.starts_with("DOTNET_ROOT");
+            (name.starts_with("DOTNET_") || name.starts_with("COMPLUS_"))
+                && !(own_runtime && is_place)
         }));
         settings.sort();
         for (name, value) in settings {
             all.add(name.as_encoded_bytes());
             all.add(value.as_encoded_bytes());
         }
-        runtimes().iter().for_each(|version| all.add(version));
+        if !own_runtime {
+            runtimes().iter().for_each(|version| all.add(version));
+        }
         Some(all.finish())
     }
 
@@ -341,14 +391,15 @@ impl SourceAnalyzer for Worker {
             Err(_) => self.patience.min(Duration::from_millis(500)),
         };
         let status = process.wait(patience)?;
+        let hint = status.map_or("", needs);
         match (received, status) {
             (Err(reason), Some(status)) if !status.success() => {
-                Err(self.failed(format!("{reason} ({status})")))
+                Err(self.failed(format!("{reason} ({status}){hint}")))
             }
             (Err(reason), _) => Err(self.failed(reason)),
             (Ok(_), None) => Err(self.failed("did not exit")),
             (Ok(_), Some(status)) if !status.success() => {
-                Err(self.failed(format!("failed at the end ({status})")))
+                Err(self.failed(format!("failed at the end ({status}){hint}")))
             }
             (Ok(results), Some(_)) => match written.recv_timeout(self.patience) {
                 Ok(Ok(())) => Ok(results),
@@ -356,6 +407,60 @@ impl SourceAnalyzer for Worker {
             },
         }
     }
+}
+
+/// .NET ends like this without a library of the system, and says on stderr which one.
+fn needs(status: ExitStatus) -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        // An abort, also as a shell reports it, and a program whose libraries are not found.
+        if status.signal() == Some(6) || matches!(status.code(), Some(134 | 127)) {
+            return "; its messages tell why. A scan needs glibc, libstdc++ and OpenSSL (libssl) on this system";
+        }
+    }
+    let _ = status;
+    ""
+}
+
+/// The worker that came with this nex.
+fn shipped(name: &str) -> Result<Option<PathBuf>> {
+    let missing = |reason: String| {
+        let message = format!("{reason}; nothing was scanned");
+        Error::new("worker_not_found", message)
+    };
+    // The real place, also when nex was started by a link.
+    let nex = env::current_exe()
+        .and_then(|nex| nex.canonicalize())
+        .map_err(|e| missing(format!("the folder of nex could not be read: {e}")))?;
+    let beside = nex.with_file_name(name);
+    if beside.is_file() {
+        return Ok(Some(nex_core::plain(&beside)));
+    }
+    // On Linux nex itself is in a folder of `versions`. Without its workers that folder is
+    // damaged, or an update removes it right now.
+    let folder = nex.parent().and_then(Path::parent);
+    if folder.is_some_and(|folder| folder.ends_with("versions")) {
+        let beside = nex_core::plain(&beside);
+        return Err(missing(format!(
+            "{} does not exist, but nex needs it; run nex again, or install it again if this stays",
+            beside.display()
+        )));
+    }
+    // On Windows `bin` has only nex, and the rest is in a folder per version. So replacing
+    // nex.exe is all it takes to switch to the workers of another version.
+    let versions = nex.parent().map(|bin| bin.with_file_name("versions"));
+    let Some(versions) = versions.filter(|folder| folder.is_dir()) else {
+        return Ok(None);
+    };
+    let installed = nex_core::plain(&versions.join(VERSION).join(name));
+    if installed.is_file() {
+        return Ok(Some(installed));
+    }
+    let installed = installed.display();
+    Err(missing(format!(
+        "{installed} does not exist, but nex {VERSION} needs it; install nex again"
+    )))
 }
 
 /// Never searches the current folder or PATH, so a scanned project cannot supply it.
@@ -374,10 +479,7 @@ pub(crate) fn find(variable: &str, name: &str) -> Result<std::result::Result<Pat
         };
     }
     let name = format!("{name}{EXE_SUFFIX}");
-    Ok(env::current_exe()
-        .ok()
-        .map(|nex| nex.with_file_name(&name))
-        .filter(|path| path.is_file())
+    Ok(shipped(&name)?
         .ok_or_else(|| format!("{name} is not next to nex and {variable} is not set")))
 }
 

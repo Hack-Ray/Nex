@@ -780,6 +780,15 @@ impl Scan<'_> {
         }
         let results = analyzer.analyze(&units)?;
         validate(analyzer.as_ref(), &units, &results)?;
+        // An update or removal of nex can take parts away from an analyzer that runs. What it
+        // found is then not certain, even when it did not notice.
+        if self.identities[index] != Some(analyzer.identity()) {
+            let language = analyzer.language();
+            return Err(Error::new(
+                "analyzer_changed",
+                format!("the {language} analyzer was replaced or removed while it ran; nothing was published\n  fix: run `nex scan` again"),
+            ));
+        }
         self.usage.entry(index).or_default().0 += units.len();
         self.save(index, &origins, &units, keys, &results)?;
         for (origin, analysis) in origins.into_iter().zip(results) {
@@ -799,8 +808,8 @@ impl Scan<'_> {
         let Ok(analyzer) = &self.registry.entries[index].analyzer else {
             return Ok(());
         };
-        // The analyzer reads binary files on its own. Save nothing if one of them, or the
-        // analyzer itself, may have been another one by then.
+        // The analyzer reads binary files on its own. Save nothing if one of them may have been
+        // another one by then.
         let is_binary = |unit: &Unit| {
             let name = unit.file.to_lowercase();
             analyzer.binaries().iter().any(|e| name.ends_with(e))
@@ -811,9 +820,7 @@ impl Scan<'_> {
                 && result.findings.iter().all(|f| f.code != "analysis_failed")
         };
         let mut binaries = origins.iter().zip(units).zip(results);
-        if self.identities[index] != Some(analyzer.identity())
-            || !binaries.all(|one| !is_binary(one.0 .1) || same(one))
-        {
+        if !binaries.all(|one| !is_binary(one.0 .1) || same(one)) {
             return Ok(());
         }
         for (key, result) in keys.into_iter().zip(results) {

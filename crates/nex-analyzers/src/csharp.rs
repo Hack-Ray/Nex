@@ -1,7 +1,7 @@
 //! C# projects, read by the Roslyn worker in `workers/Nex.CSharp`. It never builds them.
 //! Everything specific to .NET is there.
 
-use crate::worker::{find, Worker};
+use crate::worker::{find, Worker, VERSION};
 use nex_core::analysis::Registry;
 use nex_core::error::Result;
 use std::path::PathBuf;
@@ -25,7 +25,9 @@ const EXTENSIONS: &[&str] = &[
 const PATIENCE: Duration = Duration::from_secs(1800);
 
 pub fn csharp(program: PathBuf) -> Worker {
-    Worker::new(program, LANGUAGE, EXTENSIONS, None, PATIENCE).projects(&[".dll"])
+    Worker::new(program, LANGUAGE, EXTENSIONS, None, PATIENCE)
+        .projects(&[".dll"])
+        .release(VERSION)
 }
 
 pub(crate) fn register(registry: &mut Registry) -> Result<()> {
