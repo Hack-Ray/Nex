@@ -1,0 +1,393 @@
+//! Keep model identity through imports, assignments and query chains. Only the table
+//! and direction go to the SQL analyzer. A statement builder alone runs no query.
+
+use super::calls::Call;
+use super::libraries::Dialect;
+use super::solve::Key;
+use super::value::{Id, Own, Ty, Value};
+use super::walk::Walker;
+use std::rc::Rc;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Target {
+    Model(Id),
+    Table(Rc<str>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Orm {
+    Table(Rc<str>),
+    Manager(Id),
+    Query(Target, Dialect),
+    Statement(Target, bool),
+}
+
+impl Orm {
+    fn value(self) -> Value {
+        Ty::Orm(self).into()
+    }
+}
+
+fn single(value: &Value) -> Option<&Ty> {
+    let [ty] = value.iter().as_slice() else {
+        return None;
+    };
+    Some(ty)
+}
+
+fn target(ty: &Ty) -> Option<Target> {
+    match ty {
+        Ty::Class(id, _) | Ty::Instance(id, _) => Some(Target::Model(*id)),
+        Ty::Orm(Orm::Table(table)) => Some(Target::Table(table.clone())),
+        _ => None,
+    }
+}
+
+fn identifier(name: &str) -> Option<String> {
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return None;
+    }
+    Some(format!("\"{}\"", name.replace('"', "\"\"")))
+}
+
+fn table(name: &str, schema: Option<&str>) -> Option<String> {
+    let name = identifier(name)?;
+    match schema {
+        Some(schema) => Some(format!("{}.{name}", identifier(schema)?)),
+        None => Some(name),
+    }
+}
+
+impl<'a> Walker<'_, 'a> {
+    fn field(&mut self, id: Id, name: &'static str) -> Option<Value> {
+        let field = self.known(Key::Attribute(id, name));
+        let declared = self.project.index.classes[id].own.contains(name);
+        (declared || !field.is_empty()).then_some(field)
+    }
+
+    fn django_table(&mut self, id: Id) -> Option<String> {
+        let mut app = None;
+        if let Some(meta) = self.field(id, "Meta") {
+            let Ty::Class(meta, _) = single(&meta)? else {
+                return None;
+            };
+            if let Some(name) = self.field(*meta, "db_table") {
+                return identifier(&self.constant(&name)?);
+            }
+            if let Some(label) = self.field(*meta, "app_label") {
+                app = Some(self.constant(&label)?);
+            }
+            if self.field(*meta, "abstract").is_some() || self.field(*meta, "proxy").is_some() {
+                return None;
+            }
+        }
+        let model = &self.project.index.classes[id];
+        let module = &self.project.files[model.file].module;
+        let app = app.as_deref().or_else(|| {
+            let parts = module.split('.');
+            let mut last = None;
+            for part in parts {
+                if part == "models" {
+                    return last;
+                }
+                last = Some(part);
+            }
+            None
+        })?;
+        let name = model.name.rsplit('.').next()?.to_lowercase();
+        identifier(&format!("{app}_{name}"))
+    }
+
+    fn alchemy_table(&mut self, id: Id) -> Option<String> {
+        if let Some(explicit) = self.field(id, "__table__") {
+            let Ty::Orm(Orm::Table(name)) = single(&explicit)? else {
+                return None;
+            };
+            return Some(name.to_string());
+        }
+        let name = self.field(id, "__tablename__")?;
+        let name = self.constant(&name)?;
+        let Some(args) = self.field(id, "__table_args__") else {
+            return identifier(&name);
+        };
+        let options = match single(&args)? {
+            Ty::Tuple(parts) => single(parts.last()?)?,
+            other => other,
+        };
+        let Ty::Map(options) = options else {
+            return None;
+        };
+        if !options.rest.is_empty() {
+            return None;
+        }
+        let schema = match options.named.get("schema") {
+            Some(value) => Some(self.constant(value)?),
+            None => None,
+        };
+        table(&name, schema.as_deref())
+    }
+
+    fn orm_access(
+        &mut self,
+        target: &Target,
+        dialect: &Dialect,
+        write: bool,
+        name: &str,
+        line: u32,
+    ) {
+        let resolved = match target {
+            Target::Table(name) => Some(name.to_string()),
+            Target::Model(id) => {
+                let order = self.state.order(*id);
+                self.found
+                    .read
+                    .extend(order.classes.iter().copied().map(Key::Bases));
+                let django = order.foreign.iter().any(|ty| matches!(ty,
+                    Ty::External(path) if matches!(&**path, "django.db.models.Model" | "django.db.models.base.Model")
+                ));
+                if django {
+                    self.django_table(*id)
+                } else {
+                    self.alchemy_table(*id)
+                }
+            }
+        };
+        let Some(table) = resolved else {
+            self.mapped(name, line);
+            return;
+        };
+        // As for COPY, synthesize a minimal statement for the existing binding and parser.
+        let sql = if write {
+            format!("INSERT INTO {table} DEFAULT VALUES")
+        } else {
+            format!("SELECT * FROM {table}")
+        };
+        self.orm_sql(dialect, sql, line);
+    }
+
+    pub fn orm_builder(&mut self, path: &str, call: &Call<'a>) -> Option<Value> {
+        if matches!(
+            path,
+            "django.apps.apps.get_model" | "django.apps.registry.apps.get_model"
+        ) {
+            self.mapped("get_model", call.line);
+            return Some(Value::external("django.db.models.Model"));
+        }
+        let suffix = path.strip_prefix("sqlalchemy.")?;
+        if suffix.contains('(') {
+            return None;
+        }
+        let name = suffix.rsplit('.').next()?;
+        let args = &call.arguments;
+        match name {
+            "Table" => {
+                if args.is_open {
+                    return None;
+                }
+                let name = self.constant(&args.first_of("name", 0))?;
+                let schema = match args.value("schema", usize::MAX) {
+                    Some(value) => Some(self.constant(&value)?),
+                    None => None,
+                };
+                Some(Orm::Table(table(&name, schema.as_deref())?.into()).value())
+            }
+            "select" | "update" | "delete" | "insert" => {
+                let values = args.positions();
+                if args.is_open || values.is_empty() {
+                    return None;
+                }
+                let mut result = Value::default();
+                for value in values {
+                    let target = target(single(&value)?)?;
+                    result.add(Ty::Orm(Orm::Statement(target, name != "select")));
+                }
+                Some(result)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn execute_orm(&mut self, value: &Value, dialect: &Dialect, name: &str, line: u32) -> bool {
+        let mut handled = false;
+        for ty in value.iter() {
+            if let Ty::Orm(Orm::Statement(target, write)) = ty {
+                self.orm_access(target, dialect, *write, name, line);
+                handled = true;
+            }
+        }
+        handled
+    }
+
+    pub fn session_orm(&mut self, dialect: &Dialect, name: &str, call: &Call<'a>) -> Value {
+        let key = match name {
+            "get" | "get_one" => "entity",
+            "bulk_insert_mappings" | "bulk_update_mappings" => "mapper",
+            "add_all" => "instances",
+            "bulk_save_objects" => "objects",
+            _ => "instance",
+        };
+        let mut value = call.arguments.first_of(key, 0);
+        if matches!(name, "add_all" | "bulk_save_objects") {
+            value = self.items(&value);
+        }
+        if name == "query" && call.arguments.positions().len() != 1 {
+            self.mapped(name, call.line);
+            return Value::external("sqlalchemy.orm.Query()");
+        }
+        value.each(|ty| {
+            let Some(target) = target(ty) else {
+                self.mapped(name, call.line);
+                return Value::external("sqlalchemy.orm.Query()");
+            };
+            if name == "query" {
+                return Orm::Query(target, dialect.clone()).value();
+            }
+            let write = !matches!(name, "get" | "get_one" | "refresh");
+            self.orm_access(&target, dialect, write, name, call.line);
+            match target {
+                Target::Model(id) if matches!(name, "get" | "get_one" | "merge") => {
+                    Ty::Instance(id, Own::Exact).into()
+                }
+                _ => Value::other(),
+            }
+        })
+    }
+
+    pub fn orm_method(&mut self, orm: &Orm, name: &str, call: &Call<'a>) -> Value {
+        let (target, dialect) = match orm {
+            Orm::Table(table) if matches!(name, "select" | "insert" | "update" | "delete") => {
+                return Orm::Statement(Target::Table(table.clone()), name != "select").value();
+            }
+            Orm::Table(_) => return Value::unknown(),
+            Orm::Statement(_, _) => {
+                if !matches!(
+                    name,
+                    "filter"
+                        | "filter_by"
+                        | "where"
+                        | "values"
+                        | "returning"
+                        | "order_by"
+                        | "group_by"
+                        | "having"
+                        | "limit"
+                        | "offset"
+                        | "distinct"
+                        | "execution_options"
+                        | "with_for_update"
+                ) {
+                    self.mapped(name, call.line);
+                }
+                return orm.clone().value();
+            }
+            Orm::Manager(class) => (Target::Model(*class), None),
+            Orm::Query(target, dialect) => (target.clone(), dialect.clone()),
+        };
+        let method = name
+            .strip_prefix('a')
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "get"
+                        | "create"
+                        | "update"
+                        | "delete"
+                        | "save"
+                        | "first"
+                        | "last"
+                        | "count"
+                        | "exists"
+                        | "get_or_create"
+                        | "update_or_create"
+                        | "bulk_create"
+                        | "bulk_update"
+                )
+            })
+            .unwrap_or(name);
+        let reads = matches!(
+            method,
+            "get"
+                | "get_or_create"
+                | "update_or_create"
+                | "first"
+                | "last"
+                | "count"
+                | "exists"
+                | "aggregate"
+                | "one"
+                | "one_or_none"
+                | "scalar"
+                | "latest"
+                | "earliest"
+                | "refresh_from_db"
+                | "in_bulk"
+        );
+        let writes = matches!(
+            method,
+            "create"
+                | "save"
+                | "bulk_create"
+                | "bulk_update"
+                | "update"
+                | "delete"
+                | "get_or_create"
+                | "update_or_create"
+        );
+        if reads {
+            self.orm_access(&target, &dialect, false, name, call.line);
+        }
+        if writes {
+            self.orm_access(&target, &dialect, true, name, call.line);
+        }
+        if reads || writes {
+            return match target {
+                Target::Model(id)
+                    if matches!(
+                        method,
+                        "get"
+                            | "first"
+                            | "last"
+                            | "one"
+                            | "one_or_none"
+                            | "latest"
+                            | "earliest"
+                            | "create"
+                    ) =>
+                {
+                    Ty::Instance(id, Own::Exact).into()
+                }
+                _ => Value::other(),
+            };
+        }
+        if !matches!(
+            method,
+            "filter"
+                | "filter_by"
+                | "exclude"
+                | "all"
+                | "order_by"
+                | "distinct"
+                | "values"
+                | "values_list"
+                | "only"
+                | "defer"
+                | "iterator"
+                | "select_for_update"
+                | "limit"
+                | "offset"
+                | "where"
+                | "using"
+        ) {
+            self.mapped(name, call.line);
+        }
+        Orm::Query(target, dialect).value()
+    }
+
+    pub fn read_query(&mut self, value: &Value, line: u32) {
+        for ty in value.iter() {
+            if let Ty::Orm(Orm::Query(target, dialect)) = ty {
+                self.orm_access(target, dialect, false, "query", line);
+            }
+        }
+    }
+}

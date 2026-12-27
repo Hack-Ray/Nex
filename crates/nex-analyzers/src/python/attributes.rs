@@ -391,6 +391,21 @@ impl<'a> Walker<'_, 'a> {
         for foreign in &order.foreign {
             match foreign {
                 Ty::External(path) => {
+                    if matches!(
+                        &**path,
+                        "django.db.models.Model" | "django.db.models.base.Model"
+                    ) {
+                        let manager = Ty::Orm(super::orm::Orm::Manager(class));
+                        match (is_object, name) {
+                            (false, "objects" | "_default_manager" | "_base_manager") => {
+                                return manager.into()
+                            }
+                            (true, "save" | "asave" | "delete" | "adelete" | "refresh_from_db") => {
+                                return Ty::Bound(Rc::new(manager), name.into()).into();
+                            }
+                            _ => {}
+                        }
+                    }
                     let is_connection =
                         matches!(libraries::instance(path), Some(Db::Connection(_)));
                     let object = Ty::Instance(class, own);

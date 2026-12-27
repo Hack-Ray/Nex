@@ -537,6 +537,7 @@ impl<'a> Walker<'_, 'a> {
             return Value::unknown();
         }
         match object {
+            Ty::Orm(orm) => self.orm_method(orm, name, call),
             Ty::Db(db) => self.run_method(db, name, db.method(name), call),
             Ty::Text(text) => match name {
                 "format" | "format_map" => {
@@ -685,6 +686,9 @@ impl<'a> Walker<'_, 'a> {
     }
 
     fn call_external(&mut self, path: &str, call: &Call<'a>) -> Value {
+        if let Some(builder) = self.orm_builder(path, call) {
+            return builder;
+        }
         if let Some(item) = libraries::item(path) {
             return self.call_item(path, item, call);
         }

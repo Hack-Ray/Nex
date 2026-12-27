@@ -23,6 +23,9 @@ impl<'a> Walker<'_, 'a> {
     pub fn eval(&mut self, expr: &'a Expr) -> Value {
         let value = self.callee(expr);
         let value = self.settle(value);
+        if let Expr::Call(call) = expr {
+            self.read_query(&value, self.line(&call.func));
+        }
         if matches!(expr, Expr::Name(_) | Expr::Attribute(_)) {
             let line = match expr {
                 Expr::Attribute(attribute) => self.line(&attribute.attr),
@@ -43,7 +46,14 @@ impl<'a> Walker<'_, 'a> {
         match expr {
             Expr::Name(name) => self.load(&name.id),
             Expr::Attribute(node) => {
-                let object = self.eval(&node.value);
+                // Only the final operation of a chain decides whether a QuerySet reads
+                // or writes. Keep intermediate calls lazy, e.g. filter(...).delete().
+                let object = if node.value.is_call_expr() {
+                    let value = self.callee(&node.value);
+                    self.settle(value)
+                } else {
+                    self.eval(&node.value)
+                };
                 let object = self
                     .member_of_enum(&node.value, &node.attr)
                     .unwrap_or(object);
@@ -589,6 +599,7 @@ impl<'a> Walker<'_, 'a> {
                 ) => external("sqlalchemy", &format!(".{name}")),
                 _ => external(path, &format!(".{name}")),
             },
+            Ty::Orm(_) => Ty::Bound(Rc::new(ty.clone()), name.into()).into(),
             Ty::Db(db) => match (db.attribute(name), db.method(name)) {
                 (Some(db), _) => db.into(),
                 (_, Does::Nothing) => Value::other(),

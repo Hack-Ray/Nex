@@ -79,14 +79,7 @@ impl<'a> Walker<'_, 'a> {
                 self.run_made(&dialect, name, sql, call);
                 Value::other()
             }
-            Does::Maps => {
-                self.mapped(name, call.line);
-                match name {
-                    // An object of a mapped class.
-                    "get" | "get_one" | "merge" => Value::unknown(),
-                    _ => Value::external("sqlalchemy.orm.Query()"),
-                }
-            }
+            Does::Maps => self.session_orm(&dialect, name, call),
             Does::Nothing => Value::other(),
             Does::Something | Does::Unlisted => Value::unknown(),
         }
@@ -179,6 +172,11 @@ impl<'a> Walker<'_, 'a> {
             self.not_constant(name, call.line);
             return result;
         };
+        let handled = self.execute_orm(value, dialect, name, call.line);
+        let value = value.only(|ty| !matches!(ty, Ty::Orm(super::orm::Orm::Statement(..))));
+        if handled && value.is_empty() {
+            return result;
+        }
         let is_built = |ty: &&Ty| matches!(ty, Ty::External(p) if libraries::is_alchemy(p));
         let is_text = |ty: &Ty| matches!(ty, Ty::Text(_) | Ty::Statement(_) | Ty::ManyTexts);
         let result = match value.iter().all(is_text) {
@@ -237,6 +235,11 @@ impl<'a> Walker<'_, 'a> {
         if is_open {
             self.not_constant(name, call.line);
         }
+    }
+
+    pub fn orm_sql(&mut self, dialect: &Dialect, sql: String, line: u32) {
+        let text = Text::at(sql, (self.file, line));
+        self.run_text(dialect, &text, Style::Native, line);
     }
 
     fn run_text(&mut self, dialect: &Dialect, text: &Text, style: Style, line: u32) {
@@ -379,6 +382,7 @@ impl<'a> Walker<'_, 'a> {
         let is_statement = |ty: &Ty| match ty {
             Ty::Text(text) | Ty::Statement(text) => text.is_statement(),
             Ty::External(path) => libraries::is_query(path),
+            Ty::Orm(super::orm::Orm::Statement(..)) => true,
             _ => false,
         };
         if !needs_sql_argument && !libraries::runs_sql(name) {
@@ -393,6 +397,7 @@ impl<'a> Walker<'_, 'a> {
             Ty::Statement(_) => true,
             Ty::Text(text) => text.is_sql(),
             Ty::External(path) => libraries::is_query(path),
+            Ty::Orm(super::orm::Orm::Statement(..)) => true,
             _ => false,
         };
         let mut values = call.arguments.values();

@@ -94,7 +94,7 @@ pub fn report<'a>(
             .findings
             .extend(together(&found.unresolved, "unresolved_call", unresolved));
         let mapped =
-            |names: &str, _| format!("nex does not analyze queries that a mapper builds: {names}");
+            |names: &str, _| format!("nex could not resolve the mapped tables for: {names}");
         result
             .findings
             .extend(together(&found.mapped, "unsupported_database_call", mapped));
