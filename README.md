@@ -158,7 +158,11 @@ Unconfirmed:
 | `BUILD_CANDIDATE` | 專案引用另一個專案或 DLL。更換後可能需要重新建置，不代表一定會呼叫 |
 
 - **預存程序** `CommandType.StoredProcedure` 加上常數名稱時建立 `EXECUTES`，常數可來自字面值、`const`、串接、`nameof`、只指派一次的區域變數，以及在宣告處給值的 `readonly` 欄位。`CommandType.Text` 的內容交給 SQL Server 分析器，證據仍指向 `.cs`。名稱或內容不固定時列為 `dynamic_sql`。
-- **看不到內容的 SQL 呼叫** 以下呼叫無法得知實際執行的內容，列為 `unsupported_database_call`，不需要還原套件：在連線上執行 SQL 的擴充方法與 Dapper 的 `CommandDefinition`；Entity Framework 直接執行 SQL 的方法（`ExecuteSqlRaw`、`ExecuteSqlInterpolated`、`ExecuteSql`、`ExecuteSqlCommand`、`FromSqlRaw`、`FromSqlInterpolated`、`FromSql`、`SqlQuery`、`SqlQueryRaw` 等，含 `Async`）；名為 `ExecuteNonQuery`、`ExecuteScalar`、`ExecuteDataset` 等並收到文字的 helper。方法定義在掃描的來源中時一律建立 `CALLS`，不論是否有它的 DLL。`FromSql` 與 `SqlQuery` 也是其他套件常用的名稱，因此呼叫對象的型別名稱明顯無關時不列出。
+- **看不到內容的 SQL 呼叫** 無法確認實際執行內容時，以下呼叫列為 `unsupported_database_call`。能對應到掃描來源的方法仍建立 `CALLS`，不論是否有它的 DLL。
+  - 在已辨識的連線上執行 SQL 的擴充方法與 Dapper 的 `CommandDefinition`。有 `using Dapper;` 但未還原提供者時，若連線型別未寫命名空間且以 `Connection` 結尾（例如 `FbConnection`），即使其他類別也定義了 `Execute`，仍會標示這個缺口。寫明命名空間時，除內建提供者外也辨識 `FirebirdSql.Data.FirebirdClient.FbConnection`，其他未知型別不單憑名稱結尾判定。
+  - Enterprise Library 的 `GetStoredProcCommand`（含以 `var` 接收命令）、LINQ to SQL 的 `ExecuteCommand` 與 `ExecuteQuery`（含在衍生類別中省略 `this` 的呼叫）、NHibernate 的 `CreateSQLQuery`。未還原套件時，依接收物件的型別（例如 `Database`、`DataContext`、`ISession`）判斷。若型別明確指定其他命名空間（例如 `Other.ISession`），不列為缺口。型別名稱不可得時參考匯入的命名空間與建立物件的工廠，無從辨識時可能漏報。
+  - Entity Framework 直接執行 SQL 的方法（`ExecuteSqlRaw`、`ExecuteSqlInterpolated`、`ExecuteSql`、`ExecuteSqlCommand`、`FromSqlRaw`、`FromSqlInterpolated`、`FromSql`、`SqlQuery`、`SqlQueryRaw` 等，含 `Async`）。`FromSql` 與 `SqlQuery` 也是其他套件常用的名稱，因此呼叫對象的型別名稱明顯無關時不列出。
+  - 名為 `ExecuteNonQuery`、`ExecuteScalar`、`ExecuteDataset` 等並收到文字的 helper。
 - **資料庫** 支援 `System.Data.SqlClient` 與 `Microsoft.Data.SqlClient`，沒有還原套件也能辨識。其他類別即使叫做 `SqlCommand` 也不算。來源要先用 `nex bind` 綁定資料庫，否則列為候選。
 - **方法識別** 組件名稱加上完整簽章，例如 `Shop.Server:Shop.OrderService.Save(Shop.Order)`。同名方法、多載與不同組件的同名型別都會分開。
 - **跨來源** 呼叫其他來源的方法時，組件名稱與簽章都要相符。兩個來源建置同名組件時列為 `ambiguous`，來源的簽章與使用中的 DLL 不同時列為 `not_found`，不會猜測。
@@ -169,7 +173,7 @@ Unconfirmed:
 - **語法錯誤** 只略過該檔案，列為 `parse_error`。超過 4 MiB、巢狀超過 100 層或變數展開過大的專案檔列為 `analysis_failed`，不影響其他檔案。
 - **未涵蓋** `.razor`、`.cshtml`、`.xaml`、VB、F#、產生的原始碼、反射、相依性注入的設定，以及委派最後呼叫哪個方法。Entity Framework 的 LINQ、model 對應與 migration 執行的 SQL 不分析，也不列缺口。`.vbproj` 與 `.fsproj` 不讀取，它們引用共用 DLL 時不會列為建置候選，也沒有提示，更換 DLL 時請另外確認。
 - **.NET 的型別** 所有專案都沿用舊版分析程式的宣告，與執行分析程式的 .NET 版本無關。除了 `System.Collections.Immutable` 與 `System.Reflection.Metadata` 沿用 Roslyn 相依的 9.0.0 版，其餘使用 .NET 8 參考組件。專案自己的方法即使與較新 .NET 的方法同名，仍會列入。
-- **外部套件** 對 .NET 與未掃描套件的呼叫不列入圖，也不算缺口。看不出型別的呼叫只有在掃描的來源中有同名成員時才列為 `unresolved_call`。
+- **外部套件** 除了上述資料庫呼叫，對 .NET 與未掃描套件的呼叫不列入圖，也不算缺口。看不出型別的呼叫只有在掃描的來源中有同名成員時才列為 `unresolved_call`。
 
 ##### 更換共用 DLL
 

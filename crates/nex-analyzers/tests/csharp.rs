@@ -1218,6 +1218,11 @@ fn sql_that_packages_run_is_a_gap() {
         ("c.Execute(new CommandDefinition(\"dbo.a\", commandType: CommandType.StoredProcedure));", "CommandDefinition"),
         ("CommandDefinition d = new(\"dbo.a\"); c.Query<Order>(d);", "CommandDefinition"),
         ("c.Execute(new CommandDefinition(parameters: null, commandText: p));", "CommandDefinition"),
+        // Factory methods instead of explicit receiver types or namespace imports.
+        ("var x = DatabaseFactory.CreateDatabase(); var cmd = x.GetStoredProcCommand(p); x.ExecuteNonQuery(cmd);", "GetStoredProcCommand"),
+        ("var x = factory.OpenSession(); x?.CreateSQLQuery(p);", "CreateSQLQuery"),
+        ("NHibernate.ISessionFactory f = null; var x = f.OpenSession(); x.CreateSQLQuery(p);", "CreateSQLQuery"),
+        ("var x = Microsoft.Practices.EnterpriseLibrary.Data.DatabaseFactory.CreateDatabase(); x.GetStoredProcCommand(p);", "GetStoredProcCommand"),
         // Helpers of a package, without any type of a database.
         ("SqlHelper.ExecuteNonQuery(\"connection\", \"dbo.a\", 1);", "ExecuteNonQuery"),
         ("SqlHelper.ExecuteDataset(Settings.Text, Names.Save, 1);", "ExecuteDataset"),
@@ -1231,6 +1236,10 @@ fn sql_that_packages_run_is_a_gap() {
         "Order o = null; o.FromSql(\"a\"); \"a\".ExecuteSql(\"b\"); var x = nameof(db.Database.ExecuteSqlRaw);",
         "db.Orders.Where(o => o != null).ToList(); db.SaveChanges(); db.Database.Migrate(\"a\");",
         "new CommandDefinition();",
+        "Other.WorkFactory factory = null; var work = factory.OpenSession(); work.CreateSQLQuery(\"x\");",
+        "var work = Other.WorkFactory.OpenSession(); work.CreateSQLQuery(\"x\");",
+        "var database = Other.GameFactory.CreateDatabase(); database.GetStoredProcCommand(\"x\");",
+        "var database = Other.DatabaseFactory.CreateDatabase(); database.GetStoredProcCommand(\"x\");",
     ];
     let code = |body: &str| {
         format!("{CONTEXT}class A {{ System.Data.SqlClient.SqlConnection c; Shop db;\nasync System.Threading.Tasks.Task M(string p) {{\n{body}\n}} }}")
@@ -1261,6 +1270,134 @@ fn sql_that_packages_run_is_a_gap() {
         let found = describe(&results[2 * (cases.len() + i)]);
         assert_eq!(found, [""; 0], "{body}");
     }
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn missing_database_packages_are_gaps_even_with_local_namesakes() {
+    // Given missing packages and local methods with exactly the same names.
+    let packages = project(
+        r#"<PackageReference Include="Dapper"/>
+<PackageReference Include="NHibernate"/>
+<PackageReference Include="EnterpriseLibrary.Data"/>"#,
+    );
+    let own = "class Generated : System.Data.Linq.DataContext { }
+class Repo {
+public object GetStoredProcCommand(string s) => null;
+public void Execute(string s) { }
+public void ExecuteCommand(string s) { }
+public void ExecuteQuery(string s) { }
+public void CreateSQLQuery(string s) { }
+}";
+    // When the calls target a package, our own code, or an unrelated API.
+    let code = r#"using Dapper;
+using Microsoft.Practices.EnterpriseLibrary.Data;
+using System.Data.Linq;
+using NHibernate;
+class A {
+Database db; FbConnection c; DataContext ctx; ISession session; Other.Tool tool; Generated derived;
+void M(Repo r) {
+var cmd = db.GetStoredProcCommand("dbo.p");
+db.ExecuteNonQuery(cmd);
+c.Execute("EXEC dbo.p");
+ctx.ExecuteCommand("EXEC dbo.p");
+ctx.ExecuteQuery<int>("EXEC dbo.p");
+session.CreateSQLQuery("EXEC dbo.p");
+r.GetStoredProcCommand("a");
+r.Execute("b");
+r.ExecuteCommand("c");
+r.ExecuteQuery("d");
+r.CreateSQLQuery("e");
+tool.GetStoredProcCommand("a"); tool.Execute("b");
+tool.ExecuteCommand("c"); tool.ExecuteQuery<int>("d"); tool.CreateSQLQuery("e");
+derived.ExecuteQuery<int>("EXEC dbo.p");
+Other.Database otherDb = null; otherDb.GetStoredProcCommand("a");
+Other.DataContext otherCtx = null; otherCtx.ExecuteCommand("b"); otherCtx.ExecuteQuery<int>("c");
+Other.ISession otherSession = null; otherSession.CreateSQLQuery("d");
+Other.ChatConnection chat = null; chat.Execute("x");
+FirebirdSql.Data.FirebirdClient.FbConnection fb = null; fb.Execute("EXEC dbo.p");
+Other.Data.ChatConnection chat2 = null; chat2.Execute("x");
+Other.Data.FbConnection notFirebird = null; notFirebird.Execute("x");
+} }"#;
+
+    // Then only the database APIs produce gaps. Never guess an EXECUTES target.
+    let names = [
+        "GetStoredProcCommand",
+        "Execute",
+        "ExecuteCommand",
+        "ExecuteQuery",
+        "CreateSQLQuery",
+    ];
+    let mut expected = Vec::new();
+    for (line, name) in [8, 10, 11, 12, 13].into_iter().zip(names) {
+        expected.push(format!(
+            "{line} Shop/A.M(Repo) ? unsupported_database_call: {name} runs SQL in code that is not analyzed"
+        ));
+    }
+    for (line, name) in (14..).zip(names) {
+        expected.push(format!(
+            "{line} Shop/A.M(Repo) CALLS s:Shop/Repo.{name}(System.String)"
+        ));
+    }
+    expected.push(
+        "21 Shop/A.M(Repo) ? unsupported_database_call: ExecuteQuery runs SQL in code that is not analyzed"
+            .into(),
+    );
+    expected.push(
+        "26 Shop/A.M(Repo) ? unsupported_database_call: Execute runs SQL in code that is not analyzed"
+            .into(),
+    );
+    let results = analyze(&[
+        ("s/A.cs", code),
+        ("s/Repo.cs", own),
+        ("s/Shop.csproj", &packages),
+    ]);
+    assert_eq!(describe(&results[0]), expected);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn implicit_linq_to_sql_receiver_respects_local_methods() {
+    let code = r#"using System.Data.Linq;
+class Derived : DataContext {
+void M() { ExecuteCommand("x"); ExecuteQuery<int>("x"); }
+}
+class Local : DataContext {
+void ExecuteCommand(string text) { }
+void M() { ExecuteCommand("x"); }
+}"#;
+    expect(
+        &[("s/A.cs", code), SHOP],
+        &[
+            "3 Shop/Derived.M ? unsupported_database_call: ExecuteCommand runs SQL in code that is not analyzed",
+            "3 Shop/Derived.M ? unsupported_database_call: ExecuteQuery runs SQL in code that is not analyzed",
+            "7 Shop/Local.M CALLS s:Shop/Local.ExecuteCommand(System.String)",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn imports_do_not_turn_other_factories_into_database_packages() {
+    let packages = project(
+        r#"<PackageReference Include="Dapper"/>
+<PackageReference Include="NHibernate"/>
+<PackageReference Include="EnterpriseLibrary.Data"/>
+<PackageReference Include="Other"/>"#,
+    );
+    let code = r#"using NHibernate;
+using Microsoft.Practices.EnterpriseLibrary.Data;
+using Dapper;
+class A {
+Other.WorkFactory factory;
+Other.Data.ChatConnection chat;
+void M() {
+var work = factory.MakeWorkSession(); work.CreateSQLQuery("x");
+var other = Other.WorkFactory.Create(); other.CreateSQLQuery("x");
+var game = Other.GameFactory.NewGame(); game.GetStoredProcCommand("x");
+chat.Execute("x");
+} }"#;
+    expect(&[("s/A.cs", code), ("s/Shop.csproj", &packages)], &[]);
 }
 
 #[test]

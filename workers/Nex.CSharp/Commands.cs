@@ -327,10 +327,10 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
     private static readonly HashSet<string> Dapper =
         ["Execute", "Query", "QueryFirst", "QueryFirstOrDefault", "QuerySingle", "QuerySingleOrDefault", "QueryMultiple"];
 
-    /// <summary>Then these methods of a value whose type is unknown are clear enough.</summary>
-    private readonly Lazy<bool> _importsDapper = new(() => model.SyntaxTree.GetRoot()
+    /// <summary>Evidence for package APIs when the assemblies are missing.</summary>
+    private readonly Lazy<HashSet<string>> _imports = new(() => model.SyntaxTree.GetRoot()
         .DescendantNodes(n => n is CompilationUnitSyntax or BaseNamespaceDeclarationSyntax)
-        .OfType<UsingDirectiveSyntax>().Any(u => u.NamespaceOrType.ToString() == "Dapper"));
+        .OfType<UsingDirectiveSyntax>().Select(u => u.NamespaceOrType.ToString()).ToHashSet(StringComparer.Ordinal));
 
     /// <summary>A class that looks like a command, but whose provider is not known.</summary>
     public bool IsUnknownCommand(BaseObjectCreationExpressionSyntax node, string type, int? owner)
@@ -374,9 +374,9 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
         // `SqlMapper.Execute(connection, ...)` is the same as `connection.Execute(...)`.
         var isDapper = name is not null && (name.StartsWith("Execute", StringComparison.Ordinal) || name.StartsWith("Query", StringComparison.Ordinal))
             && (onConnection || arguments.Any(IsConnection)
-                || (hasText && method is null && !isDefined && Dapper.Contains(WithoutAsync(name)) && receiver is not null
-                    && IsUnknown(receiver) && _importsDapper.Value));
+                || (hasText && Dapper.Contains(WithoutAsync(name)) && IsDapperCall(receiver, method, isDefined)));
         if (!hasType && !(hasText && (onConnection || isDapper || IsCommandMaker(node, method))) && !(hasUnknown && isDapper)
+            && !((hasText || hasUnknown) && IsPackageSql(node, name, receiver, method))
             && !(IsSqlName(name, arguments, hasText, hasUnknown)
                 && (method is not null || (IsUnknownReceiver(node, receiver, name!) && (isLast || !isDefined || IsDatabase(receiver))))))
             return false;
@@ -418,6 +418,89 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
     /// <summary>Whether a value may be a text. A definition has its own gap.</summary>
     private bool IsUnknown(ExpressionSyntax expression) => model.GetTypeInfo(expression).Type is null or { TypeKind: TypeKind.Error, Name: not Definition }
         && expression is not (LiteralExpressionSyntax or AnonymousFunctionExpressionSyntax);
+
+    private bool IsDapperCall(ExpressionSyntax? receiver, IMethodSymbol? method, bool isDefined)
+    {
+        if (method is not null)
+            return method.ContainingNamespace.ToDisplayString() == "Dapper";
+        if (receiver is null || !IsUnknown(receiver) || !_imports.Value.Contains("Dapper"))
+            return false;
+        // An unrelated Execute in the solution says nothing about an unknown provider.
+        var type = model.GetTypeInfo(receiver).Type;
+        if (type is null || type.Name is "" or "var")
+            return !isDefined;
+        // Known providers already went through IsConnection. A qualified name
+        // outside that set needs a specific match, not just a common suffix.
+        return Qualifier(type) is { } prefix
+            ? prefix == "FirebirdSql.Data.FirebirdClient" && type.Name == "FbConnection"
+            : type.Name.EndsWith("Connection", StringComparison.Ordinal);
+    }
+
+    // A missing namespace may partly be represented as an error type.
+    // ContainingSymbol retains the entire qualifier in that case.
+    private static string? Qualifier(ITypeSymbol type) =>
+        type.ContainingSymbol is { } symbol and not INamespaceSymbol { IsGlobalNamespace: true }
+            ? symbol.ToDisplayString() : null;
+
+    private static bool MatchesPackage(ITypeSymbol type, string package) =>
+        Qualifier(type) is not { } prefix || prefix == package || prefix.StartsWith(package + ".", StringComparison.Ordinal);
+
+    /// <summary>Match the declaring package or the missing receiver type, never just a method name.</summary>
+    private bool IsPackageSql(InvocationExpressionSyntax node, string? name, ExpressionSyntax? receiver, IMethodSymbol? method)
+    {
+        var package = name switch
+        {
+            "GetStoredProcCommand" => "Microsoft.Practices.EnterpriseLibrary.Data",
+            "ExecuteCommand" or "ExecuteQuery" => "System.Data.Linq",
+            "CreateSQLQuery" => "NHibernate",
+            _ => null,
+        };
+        if (package is null)
+            return false;
+        if (method is not null)
+            return method.ContainingNamespace.ToDisplayString() == package;
+        // A generated LINQ to SQL context can inherit the method from a
+        // missing DataContext and call it with or without an explicit this.
+        var type = receiver is not null ? model.GetTypeInfo(receiver).Type
+            : node.Expression is SimpleNameSyntax ? model.GetEnclosingSymbol(node.SpanStart)?.ContainingType : null;
+        while (type is not null && type.TypeKind != TypeKind.Error)
+            type = type.BaseType;
+        if (type is null)
+            return false;
+        if (type.Name is "" or "var")
+            return receiver is not null && IsPackageValue(receiver, package);
+        if (!MatchesPackage(type, package))
+            return false;
+        return name switch
+        {
+            "GetStoredProcCommand" => type.Name.EndsWith("Database", StringComparison.Ordinal),
+            "ExecuteCommand" or "ExecuteQuery" => type.Name.EndsWith("DataContext", StringComparison.Ordinal),
+            "CreateSQLQuery" => type.Name is "ISession" or "IStatelessSession" or "Session" or "StatelessSession",
+            _ => false,
+        };
+    }
+
+    private bool IsPackageValue(ExpressionSyntax receiver, string package)
+    {
+        var value = model.GetSymbolInfo(receiver).Symbol is { } symbol ? TextValue.FixedValue(symbol) : receiver;
+        if (value is InvocationExpressionSyntax call && Receiver(call.Expression) is { } factory)
+        {
+            var maker = NameOf(call.Expression);
+            if (package == "Microsoft.Practices.EnterpriseLibrary.Data" && maker == "CreateDatabase")
+                return factory.ToString() is "DatabaseFactory" or "Microsoft.Practices.EnterpriseLibrary.Data.DatabaseFactory"
+                    or "global::Microsoft.Practices.EnterpriseLibrary.Data.DatabaseFactory";
+            if (package == "NHibernate" && maker is "OpenSession" or "OpenStatelessSession")
+            {
+                var type = solution.Model(factory.SyntaxTree).GetTypeInfo(factory).Type;
+                if (type is null || type.Name is "" or "var")
+                    return factory is IdentifierNameSyntax;
+                return type.Name is "ISessionFactory" or "SessionFactory" && MatchesPackage(type, package);
+            }
+            // A using directive alone does not identify an unrelated factory.
+            return false;
+        }
+        return value is not MemberAccessExpressionSyntax && _imports.Value.Contains(package);
+    }
 
     private static bool IsSqlName(string? name, List<ExpressionSyntax> arguments, bool hasText, bool hasUnknown)
     {
