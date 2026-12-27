@@ -40,7 +40,7 @@ impl Project {
         String::from_utf8(result.stdout).unwrap()
     }
 
-    fn calls(&self, calls: &[(&str, Value)]) -> Vec<Value> {
+    fn exchange(&self, requests: &[Value]) -> Vec<Value> {
         let mut child = self
             .command()
             .args(["mcp", "--stdio", "--workspace"])
@@ -50,25 +50,30 @@ impl Project {
             .spawn()
             .unwrap();
         let mut input = child.stdin.take().unwrap();
-        for request in [
-            json!({"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
-            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-            json!({"jsonrpc":"2.0","id":0,"method":"tools/list"}),
-        ] {
-            writeln!(input, "{request}").unwrap();
-        }
-        for (i, (name, args)) in calls.iter().enumerate() {
-            let request = json!({"jsonrpc":"2.0","id":i+1,"method":"tools/call","params":{"name":name,"arguments":args}});
+        for request in requests {
             writeln!(input, "{request}").unwrap();
         }
         drop(input);
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
         let lines = String::from_utf8(output.stdout).unwrap();
-        let mut replies: Vec<Value> = lines
+        lines
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+            .collect()
+    }
+
+    fn calls(&self, calls: &[(&str, Value)]) -> Vec<Value> {
+        let mut requests = vec![
+            json!({"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":0,"method":"tools/list"}),
+        ];
+        for (i, (name, args)) in calls.iter().enumerate() {
+            let request = json!({"jsonrpc":"2.0","id":i+1,"method":"tools/call","params":{"name":name,"arguments":args}});
+            requests.push(request);
+        }
+        let mut replies = self.exchange(&requests);
         assert_eq!(replies.len(), calls.len() + 2);
         assert_eq!(replies[0]["id"], "init");
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
@@ -96,6 +101,21 @@ impl Project {
         }
         replies.split_off(2)
     }
+}
+
+#[test]
+fn given_a_new_session_when_initialization_is_invalid_then_queries_stay_disabled() {
+    let p = Project::new("handshake");
+    let replies = p.exchange(&[
+        json!({"jsonrpc":"2.0","id":null,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+    ]);
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[0]["error"]["code"], -32600);
+    assert_eq!(replies[1]["error"]["code"], -32002);
+    assert_eq!(replies[2]["result"], json!({}));
 }
 
 #[test]

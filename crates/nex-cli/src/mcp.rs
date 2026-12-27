@@ -58,15 +58,55 @@ impl Tool {
     }
 }
 
-const TOOLS: &[Tool]=&[
-    Tool{name:"nex_status",description:"Check snapshot freshness without analysis",required:&[],optional:&[]},
-    Tool{name:"nex_find",description:"Find objects by case-insensitive ID substring",required:&["query"],optional:&[]},
-    Tool{name:"nex_deps",description:"Dependencies of an object (default depth 1)",required:&["object"],optional:&["depth"]},
-    Tool{name:"nex_refs",description:"Users of an object (default depth 1)",required:&["object"],optional:&["depth"]},
-    Tool{name:"nex_path",description:"Shortest dependency path between objects",required:&["from","to"],optional:&["depth"]},
-    Tool{name:"nex_explain",description:"Explain a dependency path with evidence",required:&["from","to"],optional:&["depth"]},
-    Tool{name:"nex_impact",description:"Compare a retained base (default previous) with the latest published snapshot, excluding live edits",required:&[],optional:&["base","depth"]},
-    Tool{name:"nex_gaps",description:"List unresolved references in the snapshot",required:&[],optional:&[]},
+const TOOLS: &[Tool] = &[
+    Tool {
+        name: "nex_status",
+        description: "Check snapshot freshness without analysis",
+        required: &[],
+        optional: &[],
+    },
+    Tool {
+        name: "nex_find",
+        description: "Find objects by case-insensitive ID or name substring",
+        required: &["query"],
+        optional: &[],
+    },
+    Tool {
+        name: "nex_deps",
+        description: "Dependencies of an object (default depth 1)",
+        required: &["object"],
+        optional: &["depth"],
+    },
+    Tool {
+        name: "nex_refs",
+        description: "Users of an object (default depth 1)",
+        required: &["object"],
+        optional: &["depth"],
+    },
+    Tool {
+        name: "nex_path",
+        description: "Shortest dependency path between objects",
+        required: &["from", "to"],
+        optional: &["depth"],
+    },
+    Tool {
+        name: "nex_explain",
+        description: "Explain a dependency path with evidence",
+        required: &["from", "to"],
+        optional: &["depth"],
+    },
+    Tool {
+        name: "nex_impact",
+        description: "Compare the previous or specified base with the latest published snapshot",
+        required: &[],
+        optional: &["base", "depth"],
+    },
+    Tool {
+        name: "nex_gaps",
+        description: "List unresolved references in the snapshot",
+        required: &[],
+        optional: &[],
+    },
 ];
 
 fn call(workspace: &Workspace, name: &str, args: &Value) -> Result<Value> {
@@ -90,30 +130,70 @@ fn call(workspace: &Workspace, name: &str, args: &Value) -> Result<Value> {
                 .as_ref()
                 .ok_or_else(|| Error::new("not_scanned", "run nex scan first"))?;
             let graph = workspace.graph_at(snapshot.id)?;
-            match name {
-                "nex_find"=>{
-                    let needle=args["query"].as_str().unwrap().to_lowercase();
-                    let objects:Vec<_>=graph.objects.iter().filter(|o|o.id().to_lowercase().contains(&needle)||o.name.to_lowercase().contains(&needle))
-                    .map(|o|json!({"id":o.id(),"name":o.name,"source":o.source,"kind":o.kind})).collect();
-                    json!(objects)
-                }
-                "nex_gaps"=>json!(graph.gaps.iter().map(|g|json!({"from":g.from,"reference":g.reference,"file":g.file,"line":g.line})).collect::<Vec<_>>()),
-                _=>{
-                    let command=&name[4..];
-                    let (names,default)=if let Some(object)=args["object"].as_str(){(vec![object],1)}else{
-                        (vec![args["from"].as_str().unwrap(),args["to"].as_str().unwrap()],usize::MAX)
-                    };
-                    let steps=query::steps(&graph,&workspace.config()?,command,&names,depth.unwrap_or(default))?;
-                    json!(steps.iter().map(|s|{
-                        let e=s.edge;
-                        json!({"depth":s.depth,"from":e.from,"to":e.to,"kind":e.kind,"file":e.file,"line":e.line})
-                    }).collect::<Vec<_>>())
-                }
-            }
+            graph_query(workspace, &graph, name, args, depth)?
         };
         (report, data)
     };
     Ok(json!({"snapshot":report.snapshot,"stale":report.index!=State::Current,"data":data}))
+}
+
+// Argument names and types have already been checked against the tool schema.
+fn graph_query(
+    workspace: &Workspace,
+    graph: &nex_core::Graph,
+    name: &str,
+    args: &Value,
+    depth: Option<usize>,
+) -> Result<Value> {
+    let text = |key: &str| args[key].as_str().expect("validated string");
+    let rows: Vec<Value> = match name {
+        "nex_find" => {
+            let needle = text("query").to_lowercase();
+            graph
+                .objects
+                .iter()
+                .filter_map(|object| {
+                    let id = object.id();
+                    if !id.to_lowercase().contains(&needle)
+                        && !object.name.to_lowercase().contains(&needle)
+                    {
+                        return None;
+                    }
+                    Some(json!({
+                        "id": id, "name": object.name, "source": object.source, "kind": object.kind
+                    }))
+                })
+                .collect()
+        }
+        "nex_gaps" => graph
+            .gaps
+            .iter()
+            .map(|gap| {
+                json!({
+                    "from": gap.from, "reference": gap.reference, "file": gap.file, "line": gap.line
+                })
+            })
+            .collect(),
+        _ => {
+            let (names, default) = match name {
+                "nex_deps" | "nex_refs" => (vec![text("object")], 1),
+                _ => (vec![text("from"), text("to")], usize::MAX),
+            };
+            let config = workspace.config()?;
+            let steps = query::steps(graph, &config, &name[4..], &names, depth.unwrap_or(default))?;
+            steps
+                .into_iter()
+                .map(|step| {
+                    let edge = step.edge;
+                    json!({
+                        "depth": step.depth, "from": edge.from, "to": edge.to,
+                        "kind": edge.kind, "file": edge.file, "line": edge.line
+                    })
+                })
+                .collect()
+        }
+    };
+    Ok(Value::Array(rows))
 }
 
 #[derive(PartialEq)]
@@ -131,14 +211,15 @@ fn respond(workspace: &Workspace, state: &mut StateOfSession, request: Value) ->
     use StateOfSession::*;
     let id = &request["id"];
     let method = request["method"].as_str();
+    let notification = request.get("id").is_none();
     if request["jsonrpc"] != "2.0"
         || method.is_none()
-        || !(id.is_null() || id.is_string() || id.is_i64() || id.is_u64())
+        || !(notification || id.is_string() || id.is_i64() || id.is_u64())
     {
         return Some(error(&Value::Null, -32600, "Invalid request"));
     }
     let method = method?;
-    if request.get("id").is_none() {
+    if notification {
         if method == "notifications/initialized" && *state == Initializing {
             *state = Ready;
         }
