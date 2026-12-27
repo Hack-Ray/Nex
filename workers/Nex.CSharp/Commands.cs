@@ -376,7 +376,7 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
             && (onConnection || arguments.Any(IsConnection)
                 || (hasText && Dapper.Contains(WithoutAsync(name)) && IsDapperCall(receiver, method, isDefined)));
         if (!hasType && !(hasText && (onConnection || isDapper || IsCommandMaker(node, method))) && !(hasUnknown && isDapper)
-            && !((hasText || hasUnknown) && IsPackageSql(name, receiver, method))
+            && !((hasText || hasUnknown) && IsPackageSql(node, name, receiver, method))
             && !(IsSqlName(name, arguments, hasText, hasUnknown)
                 && (method is not null || (IsUnknownReceiver(node, receiver, name!) && (isLast || !isDefined || IsDatabase(receiver))))))
             return false;
@@ -426,12 +426,26 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
         if (receiver is null || !IsUnknown(receiver) || !_imports.Value.Contains("Dapper"))
             return false;
         // An unrelated Execute in the solution says nothing about an unknown provider.
-        var type = model.GetTypeInfo(receiver).Type?.Name;
-        return type is null or "" or "var" ? !isDefined : type.EndsWith("Connection", StringComparison.Ordinal);
+        var type = model.GetTypeInfo(receiver).Type;
+        if (type is null || type.Name is "" or "var")
+            return !isDefined;
+        // With a namespace, require evidence of a data provider. A chat or
+        // network connection can also expose Execute in a file using Dapper.
+        return type.Name.EndsWith("Connection", StringComparison.Ordinal)
+            && (Qualifier(type) is not { } prefix || prefix.Split('.').Contains("Data"));
     }
 
+    // A missing namespace may partly be represented as an error type.
+    // ContainingSymbol retains the entire qualifier in that case.
+    private static string? Qualifier(ITypeSymbol type) =>
+        type.ContainingSymbol is { } symbol and not INamespaceSymbol { IsGlobalNamespace: true }
+            ? symbol.ToDisplayString() : null;
+
+    private static bool MatchesPackage(ITypeSymbol type, string package) =>
+        Qualifier(type) is not { } prefix || prefix == package || prefix.StartsWith(package + ".", StringComparison.Ordinal);
+
     /// <summary>Match the declaring package or the missing receiver type, never just a method name.</summary>
-    private bool IsPackageSql(string? name, ExpressionSyntax? receiver, IMethodSymbol? method)
+    private bool IsPackageSql(InvocationExpressionSyntax node, string? name, ExpressionSyntax? receiver, IMethodSymbol? method)
     {
         var package = name switch
         {
@@ -444,32 +458,18 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
             return false;
         if (method is not null)
             return method.ContainingNamespace.ToDisplayString() == package;
-        if (receiver is null)
-            return false;
-
-        // A generated LINQ to SQL context can derive from a missing DataContext.
-        var type = model.GetTypeInfo(receiver).Type;
+        // A generated LINQ to SQL context can inherit the method from a
+        // missing DataContext and call it with or without an explicit this.
+        var type = receiver is not null ? model.GetTypeInfo(receiver).Type
+            : node.Expression is SimpleNameSyntax ? model.GetEnclosingSymbol(node.SpanStart)?.ContainingType : null;
         while (type is not null && type.TypeKind != TypeKind.Error)
             type = type.BaseType;
         if (type is null)
             return false;
         if (type.Name is "" or "var")
-        {
-            if (_imports.Value.Contains(package))
-                return true;
-            // A factory can also be fully qualified, with no using directive.
-            var value = model.GetSymbolInfo(receiver).Symbol is { } symbol ? TextValue.FixedValue(symbol) : receiver;
-            return value is InvocationExpressionSyntax call && (name, NameOf(call.Expression)) is
-                ("GetStoredProcCommand", "CreateDatabase") or ("CreateSQLQuery", "OpenSession" or "OpenStatelessSession");
-        }
-        // For a missing qualified type, Roslyn can represent part of its namespace
-        // as an error type. ContainingSymbol retains the entire qualifier.
-        if (type.ContainingSymbol is { } qualifier and not INamespaceSymbol { IsGlobalNamespace: true })
-        {
-            var prefix = qualifier.ToDisplayString();
-            if (prefix != package && !prefix.StartsWith(package + ".", StringComparison.Ordinal))
-                return false;
-        }
+            return receiver is not null && IsPackageValue(receiver, package);
+        if (!MatchesPackage(type, package))
+            return false;
         return name switch
         {
             "GetStoredProcCommand" => type.Name.EndsWith("Database", StringComparison.Ordinal),
@@ -477,6 +477,26 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
             "CreateSQLQuery" => type.Name is "ISession" or "IStatelessSession" or "Session" or "StatelessSession",
             _ => false,
         };
+    }
+
+    private bool IsPackageValue(ExpressionSyntax receiver, string package)
+    {
+        var value = model.GetSymbolInfo(receiver).Symbol is { } symbol ? TextValue.FixedValue(symbol) : receiver;
+        if (value is InvocationExpressionSyntax call && Receiver(call.Expression) is { } factory)
+        {
+            var maker = NameOf(call.Expression);
+            if (package == "Microsoft.Practices.EnterpriseLibrary.Data" && maker == "CreateDatabase")
+                return factory.ToString() is "DatabaseFactory" or "Microsoft.Practices.EnterpriseLibrary.Data.DatabaseFactory"
+                    or "global::Microsoft.Practices.EnterpriseLibrary.Data.DatabaseFactory";
+            if (package == "NHibernate" && maker is "OpenSession" or "OpenStatelessSession")
+            {
+                var type = solution.Model(factory.SyntaxTree).GetTypeInfo(factory).Type;
+                if (type is null || type.Name is "" or "var")
+                    return factory is IdentifierNameSyntax;
+                return type.Name is "ISessionFactory" or "SessionFactory" && MatchesPackage(type, package);
+            }
+        }
+        return _imports.Value.Contains(package);
     }
 
     private static bool IsSqlName(string? name, List<ExpressionSyntax> arguments, bool hasText, bool hasUnknown)
