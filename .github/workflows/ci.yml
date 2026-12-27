@@ -42,6 +42,7 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
+      - run: dotnet --version | grep -E '^10\.0\.'
       - run: dotnet build workers/Nex.SqlServer --configuration Release --output target/sql-worker
       - run: dotnet build workers/Nex.CSharp --configuration Release --output target/csharp-worker
       - name: Test the workers
@@ -75,7 +76,7 @@ jobs:
         shell: bash
         run: |
           echo '{"sdk":{"version":"8.0.100","rollForward":"latestFeature"}}' >global.json
-          dotnet --version
+          dotnet --version | grep -E '^8\.0\.'
       - run: dotnet build XScanner.sln --configuration Release
       - name: Publish, install and uninstall
         shell: powershell
