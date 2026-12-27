@@ -522,3 +522,19 @@ fn a_dump_with_mistakes_still_gives_the_rest_and_no_secret() {
         assert!(!bytes.windows(8).any(|w| w == b"secret-1"));
     }
 }
+
+#[test]
+fn set_local_compares_candidates_in_the_connected_database() {
+    let sandbox = Sandbox::postgres();
+    sandbox.write("db/save_order.sql", "");
+    sandbox.write(
+        "db/shop.sql",
+        "\\connect shop\nCREATE TABLE app.cc(id int);\nSET LOCAL search_path = app, public;\nDELETE FROM cc;\n",
+    );
+    assert_eq!(sandbox.gaps(), Vec::<String>::new());
+    let writers = sandbox.ok(&["refs", "db::app.cc"]);
+    assert!(
+        writers.contains("WRITES") && writers.contains("shop.sql:4"),
+        "{writers}"
+    );
+}
