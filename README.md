@@ -6,7 +6,7 @@ Nex 是從 XScanner 2.0 延伸的本機依賴分析工具。第一個目標是�
 
 ## Nex 開發計畫
 
-Rust 版尚未發布，現有使用者請繼續使用 `xscanner` 和 `.xscanner/`。從原始碼建置後，目前可以設定來源、掃描 SQL Server 腳本與 C# 專案、查詢依賴，並找出修改會影響的程式。`--jobs` 和 MCP 仍是預定介面。
+Rust 版尚未發布，現有使用者請繼續使用 `xscanner` 和 `.xscanner/`。從原始碼建置後，目前可以設定來源、掃描 SQL Server 腳本與 C# 專案、查詢依賴，並找出修改會影響的程式。MCP 仍是預定介面。
 
 ### 設定來源（已可使用）
 
@@ -147,6 +147,8 @@ nex refs server::libs/Shared.dll --depth 9
 - **關係** 每次都用全部分析結果重新對應，結果與完整掃描相同。
 - **判斷方式** 比對檔案內容，不看修改時間。更新 worker 或 .NET 執行環境後會全部重新分析。
 - **完整掃描** `nex scan --full` 不使用保存的分析。原本有檔案的來源變成空資料夾時，`nex scan` 會停止，確定要清空才用 `--full`。
+- **併發** `nex scan --jobs <n>` 限制同時分析的檔案數，可用 1 到 64，預設 2。數字較大時較快，但使用更多 CPU，結果完全相同。超出範圍或不是數字時不會掃描。`nex impact` 固定使用 2。成本見[量測結果](docs/PERFORMANCE.zh-TW.md)。
+- **中斷** 掃描被中斷時不發布，正在執行的 worker 也會停止。
 - **保存的內容** `.nex/index.db` 保存物件名稱、關係、相對路徑、行號、缺口說明與內容的雜湊，不保存腳本或程式的原文。C# 內的 SQL 也只保存分析結果與雜湊，因此更新 SQL worker 後會連同 C# 重新分析一次。雜湊無法還原內容，但拿到索引又知道檔案其他內容的人，可以逐一試出其中的簡短密碼。請像原始碼一樣保管 `.nex`，不要提交或分享。
 
 `nex status` 不分析程式，只比對目前的檔案與最近的快照。輸出（合成範例）
@@ -224,7 +226,7 @@ added  db::dbo.archiveorder  procs/ArchiveOrder.sql:1
 | `nex status` | 查看各來源版本與索引狀態 |
 | `nex scan` | 更新索引，只分析有變動的部分 |
 | `nex impact` | 查看目前的修改影響誰，包含已刪除的物件 |
-| `nex scan --jobs 2` | 預定。限制並行分析數 |
+| `nex scan --jobs 2` | 限制同時分析的檔案數，預設 2 |
 | `nex mcp --stdio --workspace .` | 預定。讓本機 Agent 唯讀查詢已發布的快照 |
 
 ### 安裝與解除安裝
@@ -267,8 +269,8 @@ curl -fsSL https://github.com/Hack-Ray/Nex/releases/latest/download/uninstall.sh
 ### 實作方向
 
 - **Rust 核心** 管理 CLI、來源、排程、跨來源解析、圖查詢、SQLite 快照與 MCP。每個工作區使用獨立的 `.nex/`，保留既有 XScanner 資料。
-- **分析器** 掃描時才啟動 .NET worker，使用 Roslyn 和 ScriptDom 解析 C# 與 T-SQL。T-SQL 分批處理，C# 一次處理所有來源。第一階段以本機 SQL 腳本為主。分析器以註冊方式接入，共用 `crates/nex-core/src/analysis.rs` 的輸出契約與 `contract.rs` 的測試。worker 的協定寫在 `crates/nex-analyzers/src/worker.rs`。
-- **效能** 無變更時沿用保存的分析。掃描中斷保留上一份完整快照。用相同輸入比對 XScanner 與 Nex 的時間、CPU、峰值記憶體及解析結果。
+- **分析器** 掃描時才啟動 .NET worker，使用 Roslyn 和 ScriptDom 解析 C# 與 T-SQL。T-SQL 分批處理，C# 一次處理所有來源。同一時間只執行一個 worker，`--jobs` 限制它同時分析的檔案數。第一階段以本機 SQL 腳本為主。分析器以註冊方式接入，共用 `crates/nex-core/src/analysis.rs` 的輸出契約與 `contract.rs` 的測試。worker 的協定寫在 `crates/nex-analyzers/src/worker.rs`。
+- **效能** 無變更時沿用保存的分析。掃描中斷保留上一份完整快照。XScanner 與 Nex 的時間、CPU、峰值記憶體及解析結果記錄在 [docs/PERFORMANCE.zh-TW.md](docs/PERFORMANCE.zh-TW.md)，用 `scripts/nex/measure.py` 重新量測。
 - **Agent** 查詢固定工作區與快照，回傳相對路徑、行號及缺口。MCP 不執行掃描或任意 SQL。連接外部模型前請確認哪些專案資訊可分享。
 
 ---

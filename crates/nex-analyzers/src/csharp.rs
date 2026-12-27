@@ -2,6 +2,7 @@
 //! Everything specific to .NET is there.
 
 use crate::worker::{find, Worker, VERSION};
+use crate::Jobs;
 use nex_core::analysis::Registry;
 use nex_core::error::Result;
 use std::path::PathBuf;
@@ -30,9 +31,9 @@ pub fn csharp(program: PathBuf) -> Worker {
         .release(VERSION)
 }
 
-pub(crate) fn register(registry: &mut Registry) -> Result<()> {
+pub(crate) fn register(registry: &mut Registry, jobs: Jobs) -> Result<()> {
     match find(CSHARP_VARIABLE, "nex-csharp-worker")? {
-        Ok(program) => registry.register(Box::new(csharp(program))),
+        Ok(program) => registry.register(Box::new(csharp(program).jobs(jobs))),
         Err(reason) => registry.unavailable(LANGUAGE, "", &[".cs", ".csproj"], reason),
     }
 }

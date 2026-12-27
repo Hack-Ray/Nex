@@ -2,6 +2,7 @@
 //! Everything specific to T-SQL is here or in that worker.
 
 use crate::worker::{find, Worker, VERSION};
+use crate::Jobs;
 use nex_core::analysis::Registry;
 use nex_core::error::Result;
 use nex_core::DatabaseRules;
@@ -33,9 +34,9 @@ pub fn sql_server(program: PathBuf) -> Worker {
     Worker::new(program, "tsql", EXTENSIONS, Some(&SqlServer), PATIENCE).release(VERSION)
 }
 
-pub(crate) fn register(registry: &mut Registry) -> Result<()> {
+pub(crate) fn register(registry: &mut Registry, jobs: Jobs) -> Result<()> {
     match find(WORKER_VARIABLE, "nex-sql-worker")? {
-        Ok(program) => registry.register(Box::new(sql_server(program))),
+        Ok(program) => registry.register(Box::new(sql_server(program).jobs(jobs))),
         Err(reason) => registry.unavailable("tsql", SqlServer.kind(), EXTENSIONS, reason),
     }
 }

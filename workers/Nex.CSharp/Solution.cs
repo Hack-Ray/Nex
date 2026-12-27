@@ -363,7 +363,7 @@ internal sealed partial class Solution
         var options = Units.ToDictionary(u => u, Options);
         var trees = new SyntaxTree[work.Count];
         var names = new ConcurrentBag<(bool IsType, string Name)>();
-        Parallel.Run(work.Count, i =>
+        Jobs.Run(Enumerable.Range(0, work.Count), i =>
         {
             var (unit, file) = work[i];
             if (!_results.Try(file, () => trees[i] = CSharpSyntaxTree.ParseText(SourceText.From(file.Text), options[unit], file.FullPath)))

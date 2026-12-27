@@ -4,7 +4,7 @@
 //! Names and values are those of [`nex_core::analysis`].
 //!
 //! ```text
-//! nex     {"type":"hello","protocol":2}
+//! nex     {"type":"hello","protocol":2,"jobs":2,"process":4711}
 //! nex     {"type":"analyze","id":0,"language":"tsql","database_kind":"sqlserver",
 //!          "file":"SaveOrder.sql","parameters":"","text":"CREATE PROCEDURE ..."}
 //! nex     {"type":"end","count":1}
@@ -14,6 +14,10 @@
 //!          "surroundings":"e3b0c442..."}
 //! worker  {"type":"end","count":1}
 //! ```
+//!
+//! `jobs` is the most files that the worker may analyze at the same time. nex never runs two
+//! workers at once, so this limits the whole scan. `process` is the ID of nex. A worker that
+//! outlives it stops, because nobody would read its results.
 //!
 //! An analyzer that needs all files at once also gets `"source"`, an ID, and `"path"`, the
 //! place of the file. For a binary file `text` is empty; the worker may read it there.
@@ -25,14 +29,19 @@
 //! the scan: another version, unreadable or missing output, an early end, a failure exit
 //! code or silence. stderr is only passed on to the user.
 //!
+//! With the environment variable `NEX_TIMING`, nex and the worker each write one line of JSON
+//! to stderr that tells what the call cost. `scripts/nex/measure.py` reads them.
+//!
 //! The hello of a worker also has `"version":"0.1.0"`, which it takes from the same
 //! `Cargo.toml` as nex when it is built. nex only accepts its own version.
 
+use crate::Jobs;
 use nex_core::analysis::{Analysis, SourceAnalyzer, Unit};
 use nex_core::error::{Error, Result};
 use nex_core::fingerprint::{self, Fingerprint};
 use nex_core::DatabaseRules;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::env::{self, consts::EXE_SUFFIX};
 use std::ffi::{OsStr, OsString};
@@ -53,6 +62,8 @@ const MAX_LINE: u64 = 256 * 1024 * 1024;
 enum Request<'a> {
     Hello {
         protocol: u32,
+        jobs: usize,
+        process: u32,
     },
     Analyze {
         id: usize,
@@ -110,10 +121,44 @@ pub struct Worker {
     projects: Option<&'static [&'static str]>,
     environment: Vec<(OsString, OsString)>,
     release: Option<&'static str>,
+    jobs: Jobs,
     /// Tells `scripts/nex/install.sh` and `uninstall.sh` not to delete an installed worker as
     /// long as this process may start it. They lock the same file exclusively. Windows keeps
     /// folders with open files anyway.
     _in_use: Option<File>,
+}
+
+/// What one call of a worker cost. Its own work and the pipes make up the rest.
+struct Timing {
+    begin: Instant,
+    /// Writing the requests as JSON.
+    encode: Duration,
+    /// Until the first answer. .NET has started then.
+    start: Cell<Option<Duration>>,
+    /// Reading the results as JSON.
+    decode: Cell<Duration>,
+}
+
+impl Timing {
+    fn decoded(&self, begin: Instant) {
+        self.decode.set(self.decode.get() + begin.elapsed());
+        if self.start.get().is_none() {
+            self.start.set(Some(self.begin.elapsed()));
+        }
+    }
+
+    fn report(&self, language: &str, files: usize) {
+        if env::var_os("NEX_TIMING").is_none_or(|v| v.is_empty()) {
+            return;
+        }
+        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        let line = serde_json::json!({
+            "timing": language, "files": files, "total_ms": ms(self.begin.elapsed()),
+            "encode_ms": ms(self.encode), "decode_ms": ms(self.decode.get()),
+            "start_ms": ms(self.start.get().unwrap_or_default()),
+        });
+        eprintln!("{line}");
+    }
 }
 
 /// Beside every installed worker.
@@ -145,6 +190,7 @@ impl Worker {
             projects: None,
             environment: Vec::new(),
             release: None,
+            jobs: Jobs::default(),
         }
     }
 
@@ -157,6 +203,11 @@ impl Worker {
     /// Reject a worker that does not come from this version of nex.
     pub fn release(mut self, version: &'static str) -> Self {
         self.release = Some(version);
+        self
+    }
+
+    pub fn jobs(mut self, jobs: Jobs) -> Self {
+        self.jobs = jobs;
         self
     }
 
@@ -203,7 +254,11 @@ impl Worker {
             bytes.push(b'\n');
             Ok(())
         };
-        push(&Request::Hello { protocol: PROTOCOL })?;
+        push(&Request::Hello {
+            protocol: PROTOCOL,
+            jobs: self.jobs.0,
+            process: std::process::id(),
+        })?;
         for (id, unit) in units.iter().enumerate() {
             push(&Request::Analyze {
                 id,
@@ -221,7 +276,11 @@ impl Worker {
         Ok(bytes)
     }
 
-    fn next(&self, lines: &Lines) -> std::result::Result<Option<Response>, String> {
+    fn next(
+        &self,
+        lines: &Lines,
+        timing: &Timing,
+    ) -> std::result::Result<Option<Response>, String> {
         let line = match lines.recv_timeout(self.patience) {
             Ok(line) => line.map_err(|e| format!("could not be read: {e}"))?,
             Err(RecvTimeoutError::Disconnected) => return Ok(None),
@@ -229,14 +288,22 @@ impl Worker {
                 return Err(format!("did not answer for {:?}", self.patience))
             }
         };
-        serde_json::from_slice(&line)
+        let begin = Instant::now();
+        let response = serde_json::from_slice(&line);
+        timing.decoded(begin);
+        response
             .map(Some)
             .map_err(|e| format!("sent an invalid line: {e}"))
     }
 
-    fn receive(&self, lines: &Lines, count: usize) -> std::result::Result<Vec<Analysis>, String> {
+    fn receive(
+        &self,
+        lines: &Lines,
+        count: usize,
+        timing: &Timing,
+    ) -> std::result::Result<Vec<Analysis>, String> {
         let early = || "stopped before it was finished".to_owned();
-        match self.next(lines)?.ok_or_else(early)? {
+        match self.next(lines, timing)?.ok_or_else(early)? {
             Response::Hello { protocol, .. } if protocol != PROTOCOL => {
                 return Err(format!(
                 "uses protocol {protocol} but this nex needs {PROTOCOL}; install matching versions"
@@ -266,7 +333,7 @@ impl Worker {
         }
         let mut results: Vec<Option<Analysis>> = (0..count).map(|_| None).collect();
         loop {
-            match self.next(lines)?.ok_or_else(early)? {
+            match self.next(lines, timing)?.ok_or_else(early)? {
                 Response::Result { id, analysis } => match results.get_mut(id) {
                     Some(slot @ None) => *slot = Some(analysis),
                     _ => return Err(format!("sent an unexpected result {id}")),
@@ -275,7 +342,7 @@ impl Worker {
                 _ => return Err("lost count of its results".into()),
             }
         }
-        if self.next(lines)?.is_some() {
+        if self.next(lines, timing)?.is_some() {
             return Err("continued after the end".into());
         }
         let complete: Option<Vec<_>> = results.into_iter().collect();
@@ -354,7 +421,14 @@ impl SourceAnalyzer for Worker {
         if units.is_empty() {
             return Ok(Vec::new());
         }
+        let begin = Instant::now();
         let requests = self.requests(units)?;
+        let timing = Timing {
+            begin,
+            encode: begin.elapsed(),
+            start: Cell::default(),
+            decode: Cell::default(),
+        };
         let mut process = self.start()?;
         let mut stdin = process.0.stdin.take().expect("stdin is piped");
         let stdout = process.0.stdout.take().expect("stdout is piped");
@@ -384,7 +458,7 @@ impl SourceAnalyzer for Worker {
                 }
             }
         });
-        let received = self.receive(&lines, units.len());
+        let received = self.receive(&lines, units.len(), &timing);
         // After a failure the exit code can still explain it, but is not worth waiting for.
         let patience = match &received {
             Ok(_) => self.patience,
@@ -402,7 +476,10 @@ impl SourceAnalyzer for Worker {
                 Err(self.failed(format!("failed at the end ({status}){hint}")))
             }
             (Ok(results), Some(_)) => match written.recv_timeout(self.patience) {
-                Ok(Ok(())) => Ok(results),
+                Ok(Ok(())) => {
+                    timing.report(self.language, units.len());
+                    Ok(results)
+                }
                 _ => Err(self.failed("did not read all files")),
             },
         }
