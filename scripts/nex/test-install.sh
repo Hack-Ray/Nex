@@ -102,7 +102,7 @@ healthy() {
     [ -z "$(ls -A "$root/tmp")" ] || fail "$1: remains in the temporary directory"
 }
 healthy "after a reinstall"
-for file in Microsoft.SqlServer.TransactSql.ScriptDom/LICENSE.TXT nex/packages.txt nex/rust-library.html nex/musl.txt; do
+for file in Microsoft.SqlServer.TransactSql.ScriptDom/LICENSE.TXT Microsoft.NETCore.App.Ref/LICENSE.TXT System.Collections.Immutable/LICENSE.TXT System.Reflection.Metadata/LICENSE.TXT nex/packages.txt nex/rust-library.html nex/musl.txt; do
     [ -s "$share"/versions/*/licenses/$file ] || fail "licenses/$file is missing"
 done
 

@@ -14,7 +14,7 @@
 ## 環境
 
 - 2026-12-27，nex 在 commit `7965f4b`，release 建置。workers 以 `dotnet build --configuration Release` 建置。
-- 共用的雲端容器：Intel Xeon 2.10 GHz，4 個 vCPU、16 GB 記憶體，Ubuntu 24.04，.NET 8.0.34。同一台主機上的其他工作可能影響數字。
+- 共用的雲端容器：Intel Xeon 2.10 GHz，4 個 vCPU、16 GB 記憶體，Ubuntu 24.04，.NET 8.0.34。nex 現在改用 .NET 10，以下數字尚未以 .NET 10 重新量測。同一台主機上的其他工作可能影響數字。
 - 每種設定五次，每輪由不同的設定開始。檔案系統的快取沒有清除，「冷掃」指沒有保存的分析。
 - **Windows 未量測。** 量測程式支援 Windows，但上述數字全部來自 Linux。
 
