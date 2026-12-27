@@ -36,15 +36,25 @@ echo "$version" >"$out/VERSION"
 
 # The notices come from the packages themselves. An unknown license stops the packaging.
 cache=$(dotnet nuget locals global-packages --list | tr -d '\r' | sed 's/^[^:]*: *//' | tr '\\' /)
-jq -r '.targets[] | to_entries[] | select(.value.runtime or .value.native) | .key' "$out"/nex-*-worker.deps.json |
-    tr -d '\r' | sed '/^nex-/d; s/^runtimepack\.//' | sort -u >"$parts/packages"
+# Check each manifest separately. With set -e only the last command of a pipeline
+# decides its status, so a failed jq or msbuild must not feed a successful sort.
+for worker in nex-sql-worker nex-csharp-worker; do
+    jq -e '.runtimeOptions | .tfm == "net10.0" and any(.includedFrameworks[];
+        .name == "Microsoft.NETCore.App" and (.version | startswith("10.0.")))' \
+        "$out/$worker.runtimeconfig.json" >/dev/null || fail "$worker must include .NET 10"
+    jq -er '.targets[] | to_entries[] | select(.value.runtime or .value.native) | .key' \
+        "$out/$worker.deps.json" >"$parts/$worker.packages" || fail "cannot read $worker dependencies"
+done
+cat "$parts"/nex-*-worker.packages | tr -d '\r' >"$parts/runtime"
+sed '/^nex-/d; s/^runtimepack\.//' "$parts/runtime" | sort -u >"$parts/packages"
+[ -s "$parts/packages" ] || fail "no packages found"
 # The declarations of .NET are embedded in a worker, so no list of files names them.
-dotnet msbuild "$workers/Nex.CSharp" -getItem:PackageDownload |
-    jq -r '.Items.PackageDownload[] | "\(.Identity)/\(.Version | ltrimstr("[") | rtrimstr("]"))"' |
-    tr -d '\r' >"$parts/embedded"
+dotnet msbuild "$workers/Nex.CSharp" -getItem:PackageDownload >"$parts/downloads.json"
+jq -er '.Items.PackageDownload[] | "\(.Identity)/\(.Version | ltrimstr("[") | rtrimstr("]"))"' \
+    "$parts/downloads.json" >"$parts/downloads"
+tr -d '\r' <"$parts/downloads" >"$parts/embedded"
 grep -q '^Microsoft.NETCore.App.Ref/' "$parts/embedded" || fail "the declarations of .NET were not found"
 cat "$parts/embedded" >>"$parts/packages"
-[ -s "$parts/packages" ] || fail "no packages found"
 while IFS=/ read -r id number; do
     package=$cache/$(echo "$id" | tr '[:upper:]' '[:lower:]')/$number
     notices=$out/licenses/$id
