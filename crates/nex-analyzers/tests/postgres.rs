@@ -22,7 +22,8 @@ fn analyze(text: &str) -> Analysis {
 }
 
 /// `<line> <owner> <what>`, sorted, where definitions have no owner. Functions show their
-/// parameters, and calls the number of arguments.
+/// parameters, and calls the number of arguments. After `or` are the other schemas that are
+/// possible.
 fn describe(result: &Analysis) -> Vec<String> {
     let join = |database: &Option<String>, schemas: &[String], name: &str| {
         let database = database.iter().map(|d| format!("{d}/")).collect::<String>();
@@ -35,6 +36,10 @@ fn describe(result: &Analysis) -> Vec<String> {
     let owner = |from: Option<usize>| {
         from.map_or("-".into(), |index| result.definitions[index].name.clone())
     };
+    let other = |schemas: &Option<Vec<String>>| {
+        let schemas = schemas.as_ref().map(|all| all.join("|"));
+        schemas.map_or(String::new(), |all| format!(" <or {all}>"))
+    };
     let mut lines: Vec<(u32, String)> = Vec::new();
     for d in &result.definitions {
         assert!(d.content.is_some(), "{} has no hash", d.name);
@@ -46,14 +51,16 @@ fn describe(result: &Analysis) -> Vec<String> {
             .map(|o| format!("({})", o.types.join(",")));
         let name = join(&d.database, &schema, &d.name) + &types.unwrap_or_default();
         let inside = d.from.map(|_| owner(d.from) + " ").unwrap_or_default();
-        lines.push((d.line, format!("{inside}{verb} {} {name}", d.kind)));
+        let other = other(&d.otherwise);
+        lines.push((d.line, format!("{inside}{verb} {} {name}{other}", d.kind)));
     }
     for r in &result.references {
         let name = join(&r.database, &r.schemas, &r.name);
         let maybe = if r.uncertain { "maybe " } else { "" };
         let count = r.arguments.as_ref().map(|a| format!("/{}", a.count));
         let count = count.unwrap_or_default();
-        let text = format!("{} {maybe}{} {name}{count}", owner(r.from), r.kind);
+        let other = other(&r.otherwise);
+        let text = format!("{} {maybe}{} {name}{count}{other}", owner(r.from), r.kind);
         lines.push((r.line, text));
     }
     for f in &result.findings {
@@ -1156,6 +1163,215 @@ fn transactions_and_branches_take_back_the_search_path() {
         &["4 f READS t.a", "5 f ? unknown_schema",
             "5 f WRITES a", "6 f READS a"],
     )]);
+}
+
+#[test]
+fn a_query_does_not_see_the_temporary_table_that_it_makes() {
+    for (statement, reads) in [
+        ("SELECT * INTO TEMP a FROM a", 1),
+        ("WITH c AS (TABLE a) SELECT * INTO TEMP a FROM c, a", 2),
+        ("SELECT 1 INTO TEMP a UNION ALL SELECT x FROM a", 1),
+        (
+            "SELECT 1 INTO TEMP a UNION SELECT 2 UNION SELECT x FROM a",
+            1,
+        ),
+        ("SELECT * INTO TEMP a FROM b WHERE x IN (TABLE a)", 1),
+        ("CREATE TEMP TABLE a AS TABLE a", 1),
+        ("CREATE TEMP TABLE a AS WITH c AS (TABLE a) TABLE c", 1),
+        ("CREATE TEMP TABLE IF NOT EXISTS a AS TABLE a", 1),
+        ("CREATE TEMP VIEW a AS TABLE a", 1),
+        ("EXPLAIN ANALYZE CREATE TEMP TABLE a AS TABLE a", 1),
+        ("EXPLAIN (ANALYZE, BUFFERS) SELECT * INTO TEMP a FROM a", 1),
+        ("PREPARE p AS TABLE a; CREATE TEMP TABLE a AS EXECUTE p", 1),
+        ("DO $$ BEGIN CREATE TEMP TABLE a AS TABLE a; END $$", 1),
+        (
+            "DO $$ BEGIN EXECUTE 'CREATE TEMP TABLE a AS TABLE a'; END $$",
+            1,
+        ),
+    ] {
+        let found = describe(&analyze(&format!("{statement}; DELETE FROM a;")));
+        let of_a: Vec<_> = found.iter().filter(|l| l.ends_with(" a")).collect();
+        assert_eq!(of_a, vec!["1 - READS a"; reads], "{statement}");
+    }
+    expect(&[
+        (
+            "CREATE TEMP TABLE a (LIKE a);\nDELETE FROM a;",
+            &["1 - REFERENCES a"],
+        ),
+        (
+            "CREATE TEMP TABLE a () INHERITS (a);\nDELETE FROM a;",
+            &["1 - INHERITS a"],
+        ),
+        // Without ANALYZE nothing is made, and PREPARE makes nothing yet.
+        (
+            "EXPLAIN SELECT * INTO TEMP a FROM a;\nDELETE FROM a;\nEXPLAIN (ANALYZE off) CREATE TEMP TABLE a AS TABLE a;\nDELETE FROM a;",
+            &["1 - READS a", "2 - WRITES a", "3 - READS a", "4 - WRITES a"],
+        ),
+        (
+            "PREPARE p AS SELECT * INTO TEMP a FROM a;\nDELETE FROM a;",
+            &["1 - READS a", "2 - maybe WRITES a"],
+        ),
+        (
+            "SELECT * INTO a FROM b UNION TABLE a;",
+            &["1 - READS a", "1 - READS b", "1 define table a"],
+        ),
+    ]);
+}
+
+#[test]
+fn return_leads_to_the_end_of_a_block() {
+    let temporary = "CREATE TEMP TABLE a (x int);";
+    let maybe = "maybe WRITES a";
+    for (code, expected) in [
+        ("IF b THEN RETURN; END IF; {t}", maybe),
+        ("{t} IF b THEN RETURN; END IF;", ""),
+        ("{t} IF b THEN RETURN; END IF; DROP TABLE a;", maybe),
+        ("IF b THEN {t} RETURN; END IF; {t}", ""),
+        ("BEGIN IF b THEN RETURN; END IF; END; {t}", maybe),
+        (
+            "FOR i IN 1..2 LOOP IF b THEN RETURN; END IF; END LOOP; {t}",
+            maybe,
+        ),
+        ("CASE x WHEN 1 THEN RETURN; ELSE NULL; END CASE; {t}", maybe),
+        (
+            "BEGIN NULL; EXCEPTION WHEN OTHERS THEN RETURN; END; {t}",
+            maybe,
+        ),
+        // RETURN is no error, so the table stays.
+        ("BEGIN {t} RETURN; EXCEPTION WHEN OTHERS THEN {t} END;", ""),
+        // The path is not known either.
+        ("IF b THEN RETURN; END IF; SET search_path = s;", "WRITES a"),
+        // These do not end the body.
+        ("RETURN NEXT; {t}", ""),
+        ("RETURN QUERY SELECT 1; {t}", ""),
+        ("LOOP EXIT; END LOOP; {t}", ""),
+        ("LOOP CONTINUE WHEN b; END LOOP; {t}", ""),
+        ("IF b THEN RAISE EXCEPTION 'x'; END IF; {t}", ""),
+        ("EXECUTE $x$DO 'BEGIN RETURN; END'$x$; {t}", ""),
+        ("<<l>> BEGIN EXIT l WHEN b; {t} END;", maybe),
+        (
+            "BEGIN {t} RAISE EXCEPTION 'x'; EXCEPTION WHEN OTHERS THEN NULL; END;",
+            maybe,
+        ),
+    ] {
+        let code = code.replace("{t}", temporary);
+        let found = analyze(&format!("DO $$ BEGIN {code} END $$;\nDELETE FROM a;"));
+        let found = describe(&found);
+        let found: Vec<_> = found
+            .iter()
+            .filter_map(|l| l.strip_prefix("2 - "))
+            .collect();
+        let expected: Vec<_> = Some(expected)
+            .filter(|e| !e.is_empty())
+            .into_iter()
+            .collect();
+        assert_eq!(found, expected, "{code}");
+    }
+    // The next round of a loop starts from every CONTINUE, but not from EXIT.
+    let round = |jump: &str| {
+        let text =
+            "BEGIN\n {t} LOOP\n DELETE FROM a; DROP TABLE a; {jump} WHEN b; {t}\n END LOOP; END";
+        let text = text.replace("{t}", temporary).replace("{jump}", jump);
+        let found = describe(&analyze(&body(&text)));
+        found.contains(&"5 f maybe READS a".to_owned())
+    };
+    assert!(round("CONTINUE"));
+    assert!(!round("EXIT"));
+}
+
+/// Tools that run migrations put a file in a transaction. Without one SET LOCAL does nothing.
+#[test]
+fn set_local_counts_only_in_a_transaction() {
+    let both = "WRITES x.a <or >";
+    for (before, expected) in [
+        ("SET LOCAL search_path = x;", both),
+        ("SELECT set_config('search_path', 'x', true);", both),
+        ("DO $$ BEGIN SET LOCAL search_path = x; END $$;", both),
+        (
+            "DO $$ BEGIN PERFORM set_config('search_path', 'x', true); END $$;",
+            both,
+        ),
+        (
+            "SET LOCAL search_path = y; SET LOCAL search_path = x;",
+            both,
+        ),
+        ("SET LOCAL search_path = x; BEGIN;", both),
+        ("SET LOCAL search_path = x; DO $$ BEGIN NULL; END $$;", both),
+        ("COMMIT; SET LOCAL search_path = x;", both),
+        (
+            "SET search_path = s; SET LOCAL search_path = x;",
+            "WRITES x.a <or s>",
+        ),
+        (
+            "SET search_path = s; SET LOCAL search_path TO DEFAULT;",
+            "WRITES a <or s>",
+        ),
+        // It is known to count, or to be over.
+        ("BEGIN; SET LOCAL search_path = x;", "WRITES x.a"),
+        (
+            "BEGIN; DO $$ BEGIN SET LOCAL search_path = x; END $$;",
+            "WRITES x.a",
+        ),
+        (
+            "SET LOCAL search_path = y; BEGIN; SET LOCAL search_path = x;",
+            "WRITES x.a",
+        ),
+        ("BEGIN; SET LOCAL search_path = x; COMMIT;", "WRITES a"),
+        ("SET LOCAL search_path = x; COMMIT;", "WRITES a"),
+        ("SET LOCAL search_path = x; ROLLBACK;", "WRITES a"),
+        ("SET LOCAL search_path = x; BEGIN; COMMIT;", "WRITES a"),
+        ("SET LOCAL search_path = x; BEGIN; ROLLBACK;", "WRITES a"),
+        (
+            "SET LOCAL search_path = y; SET search_path = x;",
+            "WRITES x.a",
+        ),
+        ("SET LOCAL lock_timeout = '5s';", "WRITES a"),
+        // Both ways lead to the same schema.
+        (
+            "SET search_path = x; SET LOCAL search_path = x;",
+            "WRITES x.a",
+        ),
+        ("SET LOCAL search_path = public;", "WRITES public.a"),
+    ] {
+        let found = describe(&analyze(&format!("{before}\nDELETE FROM a;")));
+        assert_eq!(
+            found.last().unwrap(),
+            &format!("2 - {expected}"),
+            "{before}"
+        );
+    }
+    let script = "SET LOCAL search_path = x, public;\nCREATE TABLE a (b int REFERENCES c);\nALTER TABLE a ADD y int;\nALTER TABLE c ADD y int;\nCREATE FUNCTION f() RETURNS void LANGUAGE sql AS 'TABLE a';";
+    expect(&[
+        (
+            script,
+            &[
+                "2 - ? unknown_schema",
+                "2 a REFERENCES x|public.c <or >",
+                "2 define table x.a",
+                "3 change table x.a <or >",
+                "4 change table c",
+                "5 - ? unknown_schema",
+                "5 define function x.f()",
+                "5 f READS a",
+            ],
+        ),
+        (
+            &format!("BEGIN; {script}"),
+            &[
+                "2 a REFERENCES x|public.c",
+                "2 define table x.a",
+                "3 change table x.a",
+                "4 change table c",
+                "5 define function x.f()",
+                "5 f READS a",
+            ],
+        ),
+        // The caller of a function always has a transaction.
+        (
+            "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN SET LOCAL search_path = x; DELETE FROM a; END $$;",
+            &["1 define function f()", "1 f WRITES x.a"],
+        ),
+    ]);
 }
 
 #[test]

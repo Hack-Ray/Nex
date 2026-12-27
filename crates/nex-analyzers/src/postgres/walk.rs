@@ -36,6 +36,8 @@ pub enum Path {
     Schemas(Vec<String>),
     /// Something sets it to a value that is not known.
     Unknown,
+    /// The first one if `SET LOCAL` still counts, or else the second one.
+    Either(Box<[Path; 2]>),
 }
 
 impl Path {
@@ -64,6 +66,26 @@ impl Path {
             _ => t.of(text).trim_matches(['"', '\'']).replace("\"\"", "\""),
         };
         Self::new(&names.map(name).collect::<Vec<_>>())
+    }
+
+    /// This one, but maybe the other one.
+    pub fn or(self, other: &Self) -> Self {
+        let public = |path: &Self| match path {
+            Self::Schemas(all) => all.as_slice() == ["public"],
+            path => *path == Self::Default,
+        };
+        match self {
+            path if path == *other || (public(&path) && public(other)) => path,
+            Self::Either(_) => self,
+            path => Self::Either(Box::new([path, other.clone()])),
+        }
+    }
+
+    fn readings(&self) -> (&Self, Option<&Self>) {
+        match self {
+            Self::Either(both) => (&both[0], Some(&both[1])),
+            path => (path, None),
+        }
     }
 
     fn schemas(&self) -> Vec<String> {
@@ -422,26 +444,29 @@ impl<'a> Walker<'a> {
         if self.is_unclear(&name, line) {
             return None;
         }
-        let schema = name.schema.or_else(|| self.new_schema.clone());
-        let schema = match (schema, self.flow.session.path()) {
-            (Some(schema), _) => Some(schema),
-            (None, Path::Default) => None,
-            (None, Path::Schemas(all)) if all.len() == 1 || !partial => all.first().cloned(),
-            (None, Path::Schemas(all)) => {
-                let mut known = self.found.definitions.iter();
-                let known = known.find(|d| {
-                    let schema = d.schema.as_ref();
-                    !d.partial
-                        && d.kind == kind
-                        && d.name == name.name
-                        && schema.is_some_and(|s| all.contains(s))
-                });
-                known.and_then(|d| d.schema.clone())
-            }
-            (None, Path::Unknown) => {
-                let detail = format!("search_path does not tell the schema of {}", name.name);
-                self.report("unknown_schema", detail, line);
-                return None;
+        let mut otherwise = None;
+        let schema = match name.schema.or_else(|| self.new_schema.clone()) {
+            Some(schema) => Some(schema),
+            None => {
+                let (path, other) = self.flow.session.path().readings();
+                let schema = |path| self.schema_in(path, kind, &name.name, partial);
+                let first = schema(path);
+                let second = other.map_or_else(|| first.clone(), schema);
+                let (Some(first), Some(second)) = (first, second) else {
+                    let detail = format!("search_path does not tell the schema of {}", name.name);
+                    self.report("unknown_schema", detail, line);
+                    return None;
+                };
+                if first != second && partial {
+                    otherwise = Some(second.into_iter().collect());
+                } else if first != second {
+                    let detail = format!(
+                        "{} is in another schema if no transaction is open, because SET LOCAL has no effect then",
+                        name.name
+                    );
+                    self.report("unknown_schema", detail, line);
+                }
+                first
             }
         };
         self.found.definitions.push(Definition {
@@ -449,6 +474,7 @@ impl<'a> Walker<'a> {
             kind: kind.into(),
             database: name.database.or_else(|| self.database.clone().flatten()),
             schema,
+            otherwise,
             package: None,
             name: name.name,
             line,
@@ -457,6 +483,32 @@ impl<'a> Walker<'a> {
             overload,
         });
         Some(self.found.definitions.len() - 1)
+    }
+
+    /// Where a path leads to for an object that this file defines or changes, or `None` if
+    /// nobody can know. No schema means the default one.
+    fn schema_in(
+        &self,
+        path: &Path,
+        kind: &str,
+        name: &str,
+        partial: bool,
+    ) -> Option<Option<String>> {
+        let Path::Schemas(all) = path else {
+            return (*path == Path::Default).then_some(None);
+        };
+        if all.len() == 1 || !partial {
+            return Some(all.first().cloned());
+        }
+        let mut known = self.found.definitions.iter();
+        let known = known.find(|d| {
+            let schema = d.schema.as_ref();
+            !d.partial
+                && d.kind == kind
+                && d.name == name
+                && schema.is_some_and(|s| all.contains(s))
+        });
+        Some(known.and_then(|d| d.schema.clone()))
     }
 
     /// A gap when nobody can know which object the name means.
@@ -485,20 +537,25 @@ impl<'a> Walker<'a> {
         if name.schema.as_deref().is_some_and(is_system) || self.is_unclear(&name, line) {
             return;
         }
-        let schemas = match name.schema {
-            Some(schema) => vec![schema],
+        let (schemas, otherwise) = match name.schema {
+            Some(schema) => (vec![schema], None),
             None => {
                 self.bare.insert(self.found.references.len());
                 // Elements of CREATE SCHEMA see the new schema first.
-                let new = self.new_schema.iter().cloned();
-                match self.flow.session.path().schemas() {
-                    all if all.is_empty() && self.new_schema.is_some() => {
-                        new.chain(["public".into()]).collect()
+                let schemas = |path: &Path| {
+                    let new = self.new_schema.iter().cloned();
+                    match path.schemas() {
+                        all if all.is_empty() && self.new_schema.is_some() => {
+                            new.chain(["public".into()]).collect()
+                        }
+                        all => new.chain(all).collect::<Vec<_>>(),
                     }
-                    all => new.chain(all).collect(),
-                }
+                };
+                let (path, other) = self.flow.session.path().readings();
+                (schemas(path), other.map(schemas))
             }
         };
+        let otherwise = otherwise.filter(|other| *other != schemas);
         self.found.references.push(Reference {
             uncertain,
             from: self.owner,
@@ -506,6 +563,7 @@ impl<'a> Walker<'a> {
             targets: targets.iter().map(|&t| t.into()).collect(),
             database: name.database.or_else(|| self.database.clone().flatten()),
             schemas,
+            otherwise,
             name: name.name,
             line,
             arguments,
@@ -751,10 +809,19 @@ impl<'a> Walker<'a> {
                     self.flow.session.discard_temporary();
                 }
             }
-            NodeEnum::ExplainStmt(s) => s.query.iter().for_each(|q| self.utility(q)),
+            NodeEnum::ExplainStmt(s) => {
+                let before = self.save();
+                s.query.iter().for_each(|q| self.utility(q));
+                if !elements(&s.options).any(is_analyze) {
+                    self.restore(before);
+                }
+            }
             NodeEnum::PrepareStmt(s) => {
                 self.prepared.insert(s.name.clone());
+                // What it changes happens with EXECUTE, if ever.
+                let before = self.flow.session.clone();
                 s.query.iter().for_each(|q| self.utility(q));
+                self.flow.session = self.flow.session.merge(&before);
             }
             NodeEnum::ExecuteStmt(s) => {
                 if !self.prepared.contains(&s.name) {
@@ -1358,11 +1425,20 @@ impl<'a> Walker<'a> {
     }
 
     fn select(&mut self, s: &SelectStmt) {
+        self.parts(s);
+        // The query cannot see the table that it makes. The first SELECT of a UNION names it.
+        let mut first = s;
+        while let Some(side) = &first.larg {
+            first = side;
+        }
+        self.select_into(&first.into_clause);
+    }
+
+    fn parts(&mut self, s: &SelectStmt) {
         let visible = self.expressions.len();
         self.with(&s.with_clause);
-        self.select_into(&s.into_clause);
         for side in [&s.larg, &s.rarg].into_iter().flatten() {
-            self.select(side);
+            self.parts(side);
         }
         for part in [
             &s.distinct_clause,
@@ -1666,6 +1742,17 @@ fn is_known(kind: i32) -> bool {
     ]
     .iter()
     .any(|known| *known as i32 == kind)
+}
+
+/// `ANALYZE` without `false` is what lets EXPLAIN run its statement.
+fn is_analyze(option: &DefElem) -> bool {
+    let value = option.arg.as_deref();
+    let off = match value.and_then(|v| v.node.as_ref()) {
+        Some(NodeEnum::Integer(i)) => i.ival == 0,
+        Some(NodeEnum::String(s)) => matches!(&*s.sval.to_ascii_lowercase(), "false" | "off"),
+        _ => false,
+    };
+    option.defname == "analyze" && !off
 }
 
 fn is_temporary(table: &RangeVar) -> bool {

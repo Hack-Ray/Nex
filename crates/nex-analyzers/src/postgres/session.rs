@@ -55,10 +55,14 @@ impl State {
         }
     }
 
-    fn commit(&mut self) {
+    fn end_path(&mut self) {
         if let Some(path) = self.path_after.take() {
             self.path = path;
         }
+    }
+
+    fn commit(&mut self) {
+        self.end_path();
         if self.temporary.values().any(|t| t.stays != Some(true)) {
             let all = Rc::make_mut(&mut self.temporary);
             all.retain(|_, table| table.stays != Some(false));
@@ -92,7 +96,8 @@ impl Session {
         Self { now, before, open }
     }
 
-    fn merge(&self, other: &Self) -> Self {
+    /// What is known when either of two ways led here.
+    pub fn merge(&self, other: &Self) -> Self {
         Self {
             now: self.now.merge(&other.now),
             before: self.before.merge(&other.before),
@@ -110,6 +115,15 @@ impl Session {
             self.now.path_after.get_or_insert(before);
         } else {
             self.now.path_after = None;
+        }
+        self.doubt_path();
+    }
+
+    /// What only lasts for a transaction may already be over if the script did not begin it.
+    fn doubt_path(&mut self) {
+        if let Some(after) = self.now.path_after.as_ref().filter(|_| !self.open) {
+            let path = std::mem::take(&mut self.now.path);
+            self.now.path = path.or(after);
         }
     }
 
@@ -149,6 +163,7 @@ impl Session {
             }
         }
         self.before = self.now.clone();
+        self.before.end_path();
         self.open = true;
     }
 
@@ -170,6 +185,8 @@ impl Session {
 /// `IF`, `CASE`, a loop or a block with `EXCEPTION`.
 struct Branch {
     entry: Session,
+    /// After each `CONTINUE` of a loop.
+    again: Vec<Session>,
     /// After the ways that came to their end.
     joined: Option<Session>,
     /// One of the ways is always taken.
@@ -198,6 +215,7 @@ impl Flow {
 
     pub fn leave_body(&mut self, (outer, savepoints): (Session, Vec<(String, State)>)) {
         (self.session.before, self.session.open) = (outer.before, outer.open);
+        self.session.doubt_path();
         self.savepoints = savepoints;
     }
 
@@ -247,6 +265,7 @@ impl Flow {
     pub fn enter(&mut self) {
         self.branches.push(Branch {
             entry: self.session.clone(),
+            again: Vec::new(),
             joined: None,
             complete: false,
             savepoints: self.savepoints.len(),
@@ -283,6 +302,14 @@ impl Flow {
         }
     }
 
+    /// The same where the next round of a loop starts.
+    pub fn continues(&mut self, level: usize) {
+        self.reaches_end(level);
+        if let Some(branch) = self.branches.iter_mut().rev().nth(level) {
+            branch.again.push(self.session.clone());
+        }
+    }
+
     /// `always` if one of the ways was taken for sure.
     pub fn leave(&mut self, always: bool) {
         self.reaches_end(0);
@@ -303,11 +330,12 @@ impl Flow {
             return Vec::new();
         };
         let before = &branch.entry;
-        if Rc::ptr_eq(&before.now.temporary, &self.session.now.temporary) {
-            return Vec::new();
-        }
+        let ends = branch.again.iter().chain([&self.session]);
+        let same = |end: &&Session| Rc::ptr_eq(&before.now.temporary, &end.now.temporary);
+        let ends: Vec<_> = ends.filter(|end| !same(end)).collect();
         let names = before.now.temporary.keys().filter(|name| {
-            before.hides(name) == Some(true) && self.session.hides(name) != Some(true)
+            let gone = |end: &&Session| end.hides(name) != Some(true);
+            before.hides(name) == Some(true) && ends.iter().any(gone)
         });
         names.cloned().collect()
     }
