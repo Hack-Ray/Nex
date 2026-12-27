@@ -404,7 +404,13 @@ pub(crate) fn claim<'a>(
     kind: &str,
 ) -> (String, Claim<'a>) {
     let name = entry.file.rsplit('/').next().unwrap_or_default();
-    let claims = registry.for_file(name, kind);
+    let mut claims = registry.for_file(name, kind);
+    if entry.is_installed {
+        claims.retain(|&index| {
+            let analyzer = registry.entries[index].analyzer.as_ref();
+            !analyzer.is_ok_and(|a| a.skips_packages())
+        });
+    }
     let language = match claims.as_slice() {
         [index] => registry.entries[*index].language.clone(),
         _ => String::new(),
@@ -669,7 +675,7 @@ impl Scan<'_> {
 
     /// A damaged result is like none. So is one with a fragment whose own result is missing,
     /// for example after an update of its analyzer: only the program has the text.
-    fn recall(&self, file: &str, key: &str) -> Option<Recalled> {
+    fn recall(&self, source: &str, file: &str, key: &str) -> Option<Recalled> {
         let saved = self.saved.get(key)?;
         if saved.digest != digest(key, &saved.value) {
             return None;
@@ -679,7 +685,7 @@ impl Scan<'_> {
             return None;
         }
         let one = |(fragment, text): (&Fragment, &String)| {
-            let Some(index) = self.for_fragment(fragment) else {
+            let Some(index) = self.for_fragment(source, fragment) else {
                 return Some(None);
             };
             let unit = Unit {
@@ -702,7 +708,7 @@ impl Scan<'_> {
     /// For a unit that does not depend on others. Of its text only the lines count.
     fn recall_one(&self, index: usize, unit: &Unit, key: &str) -> Option<Recalled> {
         let analyzer = self.registry.entries[index].analyzer.as_ref().ok()?;
-        let one = self.recall(&unit.file, key)?;
+        let one = self.recall(&unit.source, &unit.file, key)?;
         let units = std::slice::from_ref(unit);
         let valid = validate(
             analyzer.as_ref(),
@@ -718,11 +724,18 @@ impl Scan<'_> {
         self.accept(index, origin, one.analysis, Some(one.fragments))
     }
 
+    /// The kind of the database, unless only a binding could tell it and there is none.
+    fn kind_of<'f>(&self, source: &str, fragment: &'f Fragment) -> Option<&'f str> {
+        let bound = self.config.database_of(source);
+        let kind = fragment.database_kind.as_deref()?;
+        let is_bound = || bound.is_some_and(|id| self.config.database_kind(id) == kind);
+        (!fragment.if_bound || is_bound()).then_some(kind)
+    }
+
     /// The analyzer that can process the SQL now.
-    fn for_fragment(&self, fragment: &Fragment) -> Option<usize> {
-        let index = self
-            .registry
-            .for_database(fragment.database_kind.as_deref()?)?;
+    fn for_fragment(&self, source: &str, fragment: &Fragment) -> Option<usize> {
+        let kind = self.kind_of(source, fragment)?;
+        let index = self.registry.for_database(kind)?;
         let entry = &self.registry.entries[index];
         entry.analyzer.is_ok().then_some(index)
     }
@@ -758,7 +771,7 @@ impl Scan<'_> {
         if analyzer.needs_all_files() {
             // The files explain each other: use the results for all of them or for none.
             let all = units.iter().zip(&keys);
-            let all = all.map(|(unit, key)| self.recall(&unit.file, key.as_ref()?));
+            let all = all.map(|(unit, key)| self.recall(&unit.source, &unit.file, key.as_ref()?));
             if let Some(all) = all.collect::<Option<Vec<_>>>() {
                 let (kept, results): (Vec<_>, Vec<_>) = all
                     .into_iter()
@@ -886,7 +899,7 @@ impl Scan<'_> {
         owner: Object,
         fragment: &Fragment,
     ) -> Option<(usize, Origin)> {
-        let kind = fragment.database_kind.as_deref();
+        let kind = self.kind_of(&origin.source, fragment);
         let index = kind.and_then(|kind| self.registry.for_database(kind));
         let problem = match (kind, index.map(|i| &self.registry.entries[i].analyzer)) {
             (None | Some(""), _) => Some((
@@ -906,7 +919,8 @@ impl Scan<'_> {
             index: origin.index,
             embedded: Some((owner, fragment.lines.clone())),
         };
-        self.for_fragment(fragment).map(|index| (index, origin))
+        self.for_fragment(&origin.source, fragment)
+            .map(|index| (index, origin))
     }
 
     fn gap(&mut self, from: &Object, code: &str, mut detail: String, file: &str, line: u32) {

@@ -1,0 +1,994 @@
+//! Follows the statements of a module or function in their order, with the values that names
+//! have at each place. Of branches every way counts.
+
+use super::modules::{Import, Module, Modules};
+use super::solve::{Key, Project, State, Unit};
+use super::source::File;
+use super::value::{Entries, Id, Own, Ty, Value};
+use ruff_python_ast::visitor::{self, Visitor};
+use ruff_python_ast::{
+    self as ast, Alias, Expr, Operator, Parameters, Pattern, Stmt, StmtClassDef, StmtFunctionDef,
+    StmtImport, StmtImportFrom, StmtTry, Suite,
+};
+use ruff_text_size::Ranged;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
+
+/// Bodies of loops in loops are walked again only up to this depth.
+const MAX_LOOPS: usize = 3;
+
+/// SQL that a function runs.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Sql {
+    pub owner: Option<usize>,
+    pub text: String,
+    pub lines: Vec<u32>,
+    pub kind: Rc<str>,
+    /// The program does not show the kind, but the binding of its source can confirm it.
+    pub if_bound: bool,
+    pub parameters: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Use {
+    pub line: u32,
+    pub owner: Option<usize>,
+    pub kind: &'static str,
+    /// The function that is used.
+    pub func: Id,
+}
+
+/// What one walk finds. Owners are definitions of the file.
+#[derive(Default)]
+pub struct Found<'a> {
+    pub given: BTreeMap<Key<'a>, Value>,
+    pub read: HashSet<Key<'a>>,
+    /// Something had no value yet.
+    pub is_open: bool,
+    pub uses: BTreeSet<Use>,
+    pub sql: BTreeSet<Sql>,
+    /// Line, owner, code and detail.
+    pub findings: BTreeSet<(u32, Option<usize>, &'static str, String)>,
+    /// Calls that nothing explains, by their line.
+    pub unresolved: BTreeSet<(Option<usize>, u32, String)>,
+    /// Calls of an object-relational mapper.
+    pub mapped: BTreeSet<(Option<usize>, u32, String)>,
+}
+
+pub type Names<'a> = HashMap<&'a str, Value>;
+
+pub struct Walker<'p, 'a> {
+    pub project: &'p Project<'a>,
+    pub state: &'p State<'a>,
+    pub file: usize,
+    pub source: &'a File<'a>,
+    /// The definition that the code belongs to.
+    pub owner: Option<usize>,
+    pub home: Option<Id>,
+    pub func: Option<Id>,
+    pub found: Found<'a>,
+    /// Names in the innermost function, class or module, as they are here.
+    names: Names<'a>,
+    /// Names and their values before each change.
+    changes: Vec<(&'a str, Option<Value>)>,
+    /// Nothing comes after a `return`.
+    is_dead: bool,
+    /// Everything that the names of the function ever were, for inner functions.
+    ever: Names<'a>,
+    outer: Vec<Rc<Names<'a>>>,
+    globals: HashSet<&'a str>,
+    in_class: bool,
+    loops: usize,
+    inner: Vec<(Id, Vec<Rc<Names<'a>>>)>,
+    returns: Value,
+    pub yields: Value,
+}
+
+/// The names that one way through a branch changes.
+struct Way<'a> {
+    names: BTreeMap<&'a str, Option<Value>>,
+    is_dead: bool,
+}
+
+impl<'p, 'a> Walker<'p, 'a> {
+    pub fn new(project: &'p Project<'a>, state: &'p State<'a>) -> Self {
+        Self {
+            project,
+            state,
+            file: 0,
+            source: &project.files[0],
+            owner: None,
+            home: None,
+            func: None,
+            found: Found::default(),
+            names: Names::new(),
+            changes: Vec::new(),
+            is_dead: false,
+            ever: Names::new(),
+            outer: Vec::new(),
+            globals: HashSet::new(),
+            in_class: false,
+            loops: 0,
+            inner: Vec::new(),
+            returns: Value::default(),
+            yields: Value::default(),
+        }
+    }
+
+    pub fn run(mut self, unit: Unit) -> Found<'a> {
+        match unit {
+            Unit::Module(file) => {
+                self.enter(file);
+                self.block(&self.source.body);
+                for (name, value) in std::mem::take(&mut self.names) {
+                    self.give(Key::Global(file, name), value);
+                }
+            }
+            Unit::Function(id) => {
+                self.enter(self.project.index.funcs[id].file);
+                self.owner = Some(self.project.index.funcs[id].definition);
+                self.home = Some(id);
+                self.inner.push((id, Vec::new()));
+            }
+        }
+        while let Some((id, outer)) = self.inner.pop() {
+            self.function(id, outer);
+        }
+        self.found
+    }
+
+    fn enter(&mut self, file: usize) {
+        self.file = file;
+        self.source = &self.project.files[file];
+    }
+
+    pub fn line(&self, node: &impl Ranged) -> u32 {
+        self.source.line(node.range().start())
+    }
+
+    pub fn report(&mut self, code: &'static str, detail: String, line: u32) {
+        self.found.findings.insert((line, self.owner, code, detail));
+    }
+
+    pub fn give(&mut self, key: Key<'a>, value: Value) {
+        let known = self.found.given.entry(key).or_default();
+        *known = std::mem::take(known).or(value);
+    }
+
+    /// What is not known yet stays empty. In the end it is unknown.
+    pub fn read(&mut self, key: Key<'a>) -> Value {
+        self.found.read.insert(key);
+        self.settle(self.state.get(key).cloned().unwrap_or_default())
+    }
+
+    pub fn settle(&mut self, value: Value) -> Value {
+        if !value.is_empty() {
+            return value;
+        }
+        self.found.is_open = true;
+        match self.state.is_complete {
+            true => Value::unknown(),
+            false => value,
+        }
+    }
+
+    // ---- Names ---------------------------------------------------------------------------
+
+    pub fn name(&self, name: &str) -> Option<&Value> {
+        let outer = || self.outer.iter().rev().find_map(|names| names.get(name));
+        self.names.get(name).or_else(outer)
+    }
+
+    pub fn bind(&mut self, name: &'a str, mut value: Value) {
+        if self.globals.contains(name) {
+            return self.give(Key::Global(self.file, name), value);
+        }
+        if let Some(home) = self.home {
+            if self.project.index.funcs[home].shared.contains(name) {
+                value = value.or(Value::unknown());
+            }
+            if self.project.index.funcs[home].has_inner {
+                let ever = self.ever.entry(name).or_default();
+                *ever = std::mem::take(ever).or(value.clone());
+            }
+        }
+        self.set(name, Some(value));
+    }
+
+    fn set(&mut self, name: &'a str, value: Option<Value>) {
+        let before = match value {
+            Some(value) => self.names.insert(name, value),
+            None => self.names.remove(name),
+        };
+        self.changes.push((name, before));
+    }
+
+    fn give_names(&mut self, target: &'a Expr, value: Value) {
+        match target {
+            Expr::Name(name) => self.bind(&name.id, value),
+            Expr::Starred(starred) => self.give_names(&starred.value, value.many()),
+            Expr::Tuple(ast::ExprTuple { elts, .. }) | Expr::List(ast::ExprList { elts, .. }) => {
+                let rest = elts.iter().position(Expr::is_starred_expr);
+                let items = self.items(&value);
+                for (at, target) in elts.iter().enumerate() {
+                    let exact = |ty: &Ty| match ty {
+                        Ty::Tuple(all) if rest.is_none() && all.len() == elts.len() => {
+                            all[at].clone()
+                        }
+                        _ => items.clone(),
+                    };
+                    let value = value.each(exact);
+                    self.give_names(target, value);
+                }
+            }
+            Expr::Attribute(attribute) => {
+                let object = self.eval(&attribute.value);
+                let line = self.line(&attribute.attr);
+                self.give_attribute(&object, &attribute.attr, value, line);
+            }
+            Expr::Subscript(subscript) => {
+                let key = self.eval(&subscript.slice);
+                let mut entries = Entries::default();
+                match self.constant(&key) {
+                    Some(key) => drop(entries.named.insert(key.into(), value.clone())),
+                    None => entries.rest = value.clone(),
+                }
+                self.extend(&subscript.value, &value, Some(entries));
+            }
+            _ => {}
+        }
+    }
+
+    fn give_attribute(&mut self, object: &Value, name: &'a str, value: Value, line: u32) {
+        for ty in object.iter() {
+            match ty {
+                Ty::Instance(class, _) | Ty::Class(class) => {
+                    self.set_property(*class, name, line);
+                    let value = value.seen_from(None);
+                    self.give(Key::Attribute(*class, name), value);
+                }
+                Ty::Module(module) => {
+                    if let Some(file) = self.project.modules.file(module) {
+                        self.give(Key::Global(file, name), value.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `container.append(value)` and `container[key] = value`, where `entries` has the key.
+    pub fn extend(&mut self, container: &'a Expr, value: &Value, entries: Option<Entries>) {
+        let more = |known: &Value| {
+            let one = |ty: &Ty| match (ty, &entries) {
+                (Ty::Tuple(all), _) => {
+                    let all = all.iter().cloned().fold(value.clone(), Value::or);
+                    all.many()
+                }
+                (Ty::Many(all), _) => (**all).clone().or(value.clone()).many(),
+                (Ty::Map(known), Some(more)) => {
+                    let mut all = (**known).clone();
+                    for (key, value) in &more.named {
+                        let old = all.named.entry(key.clone()).or_default();
+                        *old = std::mem::take(old).or(value.clone());
+                    }
+                    all.rest = all.rest.or(more.rest.clone());
+                    Value::entries(all)
+                }
+                (other, _) => other.clone().into(),
+            };
+            known.each(one)
+        };
+        match container {
+            Expr::Name(name) if self.names.contains_key(name.id.as_str()) => {
+                let known = more(&self.names[name.id.as_str()]);
+                self.bind(&name.id, known);
+            }
+            Expr::Name(name) if self.name(&name.id).is_none() => {
+                let key = Key::Global(self.file, name.id.as_str());
+                let known = more(&self.read(key));
+                self.give(key, known);
+            }
+            Expr::Attribute(attribute) => {
+                let object = self.eval(&attribute.value);
+                for ty in object.iter() {
+                    if let Ty::Instance(class, _) | Ty::Class(class) = ty {
+                        let key = Key::Attribute(*class, attribute.attr.as_str());
+                        let known = more(&self.read(key));
+                        self.give(key, known);
+                    }
+                }
+            }
+            _ => drop(self.eval(container)),
+        }
+    }
+
+    // ---- Branches ------------------------------------------------------------------------
+
+    /// Go one way and come back.
+    fn way(&mut self, walk: impl FnOnce(&mut Self)) -> Way<'a> {
+        let mark = self.changes.len();
+        walk(self);
+        let mut names = BTreeMap::new();
+        for (name, before) in self.changes.split_off(mark).into_iter().rev() {
+            let now = match before {
+                Some(value) => self.names.insert(name, value),
+                None => self.names.remove(name),
+            };
+            // The first one of these is the last value.
+            names.entry(name).or_insert(now);
+        }
+        let is_dead = std::mem::take(&mut self.is_dead);
+        Way { names, is_dead }
+    }
+
+    /// Go on after all ways. Unless one of them is always taken, nothing may have happened.
+    fn meet(&mut self, ways: Vec<Way<'a>>, is_complete: bool) {
+        if is_complete && !ways.is_empty() && ways.iter().all(|way| way.is_dead) {
+            self.is_dead = true;
+            return;
+        }
+        let live = ways.into_iter().filter(|way| !way.is_dead);
+        let mut count = usize::from(!is_complete);
+        let mut names: BTreeMap<&str, (usize, Value)> = BTreeMap::new();
+        for way in live {
+            count += 1;
+            for (name, value) in way.names {
+                let known = names.entry(name).or_default();
+                known.0 += 1;
+                let value = value.unwrap_or_default();
+                known.1 = std::mem::take(&mut known.1).or(value);
+            }
+        }
+        for (name, (changed, value)) in names {
+            let before = self.names.get(name).filter(|_| changed < count);
+            let value = before.cloned().unwrap_or_default().or(value);
+            self.set(name, Some(value));
+        }
+    }
+
+    fn looped(&mut self, body: &'a Suite, mut start: impl FnMut(&mut Self)) {
+        self.loops += 1;
+        if self.loops > MAX_LOOPS {
+            let mut assigned = Assigned::default();
+            assigned.visit_body(body);
+            for name in assigned.names {
+                if let Some(value) = self.names.get(name).cloned() {
+                    self.widen(name, value);
+                }
+            }
+        }
+        for pass in 0..3 {
+            let way = self.way(|walker| {
+                start(walker);
+                walker.block(body);
+            });
+            let names: Vec<_> = way.names.keys().copied().collect();
+            let before: Vec<_> = names.iter().map(|n| self.names.get(n).cloned()).collect();
+            self.meet(vec![way], false);
+            let mut grown: Vec<_> = names.into_iter().zip(before).collect();
+            // Names that only exist in the body start anew each time.
+            grown.retain(|(name, before)| {
+                before.is_some() && self.names.get(name) != before.as_ref()
+            });
+            if grown.is_empty() || self.loops > MAX_LOOPS {
+                break;
+            }
+            if pass == 1 {
+                for (name, _) in grown {
+                    let value = self.names[name].clone();
+                    self.widen(name, value);
+                }
+            }
+        }
+        self.loops -= 1;
+    }
+
+    /// The value changes each time.
+    fn widen(&mut self, name: &'a str, mut value: Value) {
+        let has_text = value
+            .iter()
+            .any(|ty| matches!(ty, Ty::Text(_) | Ty::Statement(_)));
+        value.add(if has_text { Ty::ManyTexts } else { Ty::Unknown });
+        self.bind(name, value);
+    }
+
+    fn try_block(&mut self, node: &'a StmtTry) {
+        let mark = self.changes.len();
+        let mut seen: Names = Names::new();
+        let body = self.way(|walker| {
+            walker.block(&node.body);
+            // An exception can come after any of these.
+            for (name, value) in &walker.changes[mark..] {
+                let now = walker.names.get(name).cloned().unwrap_or_default();
+                let all = seen.entry(name).or_insert(now);
+                *all = std::mem::take(all).or(value.clone().unwrap_or_default());
+            }
+            walker.block(&node.orelse);
+        });
+        let mut ways = vec![body];
+        for handler in &node.handlers {
+            let ast::ExceptHandler::ExceptHandler(handler) = handler;
+            ways.push(self.way(|walker| {
+                walker.apply(&seen);
+                if let Some(class) = &handler.type_ {
+                    walker.eval(class);
+                }
+                if let Some(name) = &handler.name {
+                    walker.bind(name, Value::other());
+                }
+                walker.block(&handler.body);
+            }));
+        }
+        self.meet(ways, true);
+        if self.is_dead {
+            // It runs after a `return` too.
+            self.is_dead = false;
+            let last = self.way(|walker| {
+                walker.apply(&seen);
+                walker.block(&node.finalbody);
+            });
+            drop(last);
+            self.is_dead = true;
+        } else {
+            self.block(&node.finalbody);
+        }
+    }
+
+    fn apply(&mut self, seen: &Names<'a>) {
+        let mut all: Vec<_> = seen.iter().collect();
+        all.sort_by_key(|(name, _)| **name);
+        for (name, value) in all {
+            let known = self.names.get(name).cloned().unwrap_or_default();
+            self.set(name, Some(known.or(value.clone())));
+        }
+    }
+
+    // ---- Statements ----------------------------------------------------------------------
+
+    fn block(&mut self, body: &'a [Stmt]) {
+        for stmt in body {
+            if self.is_dead {
+                return;
+            }
+            self.stmt(stmt);
+        }
+    }
+
+    fn stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
+            Stmt::Expr(node) => drop(self.eval(&node.value)),
+            Stmt::Assign(node) => {
+                let value = self.eval(&node.value);
+                for target in &node.targets {
+                    self.give_names(target, value.clone());
+                }
+            }
+            Stmt::AnnAssign(node) => {
+                let annotation = self.annotation(&node.annotation);
+                let value = match &node.value {
+                    Some(value) => {
+                        let value = self.eval(value);
+                        refine(annotation, value)
+                    }
+                    // Fields of a class are given to its constructor.
+                    None => annotation,
+                };
+                self.give_names(&node.target, value);
+            }
+            Stmt::AugAssign(node) => {
+                let old = self.eval(&node.target);
+                let new = self.eval(&node.value);
+                let value = self.operate(&old, node.op, &new);
+                self.give_names(&node.target, value);
+            }
+            Stmt::Return(node) => {
+                let value = node.value.as_ref().map(|value| self.eval(value));
+                let value = value.unwrap_or(Ty::None.into());
+                self.returns = std::mem::take(&mut self.returns).or(value);
+                self.is_dead = true;
+            }
+            Stmt::Raise(node) => {
+                for part in node.exc.iter().chain(&node.cause) {
+                    self.eval(part);
+                }
+                self.is_dead = true;
+            }
+            Stmt::If(node) => self.if_block(node),
+            Stmt::For(node) => {
+                let all = self.eval(&node.iter);
+                let line = self.line(&*node.iter);
+                let item = self.iterate(&all, line);
+                self.looped(&node.body, |walker| {
+                    walker.give_names(&node.target, item.clone())
+                });
+                self.block(&node.orelse);
+            }
+            Stmt::While(node) => {
+                self.looped(&node.body, |walker| {
+                    walker.eval(&node.test);
+                    walker.narrow(&node.test);
+                });
+                self.eval(&node.test);
+                self.block(&node.orelse);
+            }
+            Stmt::With(node) => {
+                for item in &node.items {
+                    let context = self.eval(&item.context_expr);
+                    let line = self.line(&item.context_expr);
+                    let value = self.enter_context(&context, line);
+                    if let Some(target) = &item.optional_vars {
+                        self.give_names(target, value);
+                    }
+                }
+                self.block(&node.body);
+            }
+            Stmt::Try(node) => self.try_block(node),
+            Stmt::Match(node) => self.match_block(node),
+            Stmt::Assert(node) => {
+                self.eval(&node.test);
+                self.narrow(&node.test);
+                if let Some(message) = &node.msg {
+                    self.eval(message);
+                }
+            }
+            Stmt::Delete(node) => {
+                for target in &node.targets {
+                    match target {
+                        Expr::Name(name) => self.set(&name.id, None),
+                        _ => drop(self.eval(target)),
+                    }
+                }
+            }
+            Stmt::Global(node) => {
+                self.globals
+                    .extend(node.names.iter().map(|name| name.as_str()));
+            }
+            Stmt::TypeAlias(node) => {
+                let value = self.annotation(&node.value).alias();
+                self.give_names(&node.name, value);
+            }
+            Stmt::Import(node) => self.import(node),
+            Stmt::ImportFrom(node) => self.import_from(node),
+            Stmt::FunctionDef(node) => self.define(node),
+            Stmt::ClassDef(node) => self.class(node),
+            Stmt::Nonlocal(_)
+            | Stmt::Pass(_)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::IpyEscapeCommand(_) => {}
+        }
+    }
+
+    fn if_block(&mut self, node: &'a ast::StmtIf) {
+        self.eval(&node.test);
+        let mut ways = vec![self.way(|walker| {
+            walker.narrow(&node.test);
+            walker.block(&node.body);
+        })];
+        let mut is_complete = false;
+        for clause in &node.elif_else_clauses {
+            if let Some(test) = &clause.test {
+                self.eval(test);
+            }
+            is_complete |= clause.test.is_none();
+            ways.push(self.way(|walker| {
+                if let Some(test) = &clause.test {
+                    walker.narrow(test);
+                }
+                walker.block(&clause.body);
+            }));
+        }
+        self.meet(ways, is_complete);
+    }
+
+    /// Where `isinstance(name, Class)` is true, the name has that type.
+    fn narrow(&mut self, test: &'a Expr) {
+        match test {
+            Expr::BoolOp(node) if node.op == ast::BoolOp::And => {
+                node.values.iter().for_each(|value| self.narrow(value));
+            }
+            Expr::Call(call) => {
+                let is_test = matches!(&*call.func, Expr::Name(name) if name.id == "isinstance");
+                let [Expr::Name(name), class] = &*call.arguments.args else {
+                    return;
+                };
+                let known = self.name(&name.id).is_some_and(Value::is_known);
+                if is_test && !known {
+                    let class = self.eval(class);
+                    let classes = class.each(|ty| match ty {
+                        Ty::Tuple(all) => all.iter().cloned().fold(Value::default(), Value::or),
+                        other => other.clone().into(),
+                    });
+                    let value = self.meaning(&classes);
+                    self.bind(&name.id, value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn match_block(&mut self, node: &'a ast::StmtMatch) {
+        let subject = self.eval(&node.subject);
+        let mut ways = Vec::new();
+        let mut is_complete = false;
+        for case in &node.cases {
+            is_complete |= case.guard.is_none() && case.pattern.is_irrefutable();
+            ways.push(self.way(|walker| {
+                walker.pattern(&case.pattern, &subject);
+                if let Some(guard) = &case.guard {
+                    walker.eval(guard);
+                }
+                walker.block(&case.body);
+            }));
+        }
+        self.meet(ways, is_complete);
+    }
+
+    fn pattern(&mut self, pattern: &'a Pattern, subject: &Value) {
+        let unknown = Value::unknown();
+        match pattern {
+            Pattern::MatchAs(node) => {
+                let mut value = subject.clone();
+                if let Some(inner) = &node.pattern {
+                    self.pattern(inner, subject);
+                    if let Pattern::MatchClass(class) = &**inner {
+                        let class = self.eval(&class.cls);
+                        value = self.meaning(&class);
+                    }
+                }
+                if let Some(name) = &node.name {
+                    self.bind(name, value);
+                }
+            }
+            Pattern::MatchStar(node) => {
+                if let Some(name) = &node.name {
+                    self.bind(name, unknown);
+                }
+            }
+            Pattern::MatchSequence(node) => {
+                node.patterns.iter().for_each(|p| self.pattern(p, &unknown));
+            }
+            Pattern::MatchMapping(node) => {
+                for (_, inner) in node.key_pattern_pairs() {
+                    self.pattern(inner, &unknown);
+                }
+                if let Some(name) = node.rest() {
+                    self.bind(name, unknown);
+                }
+            }
+            Pattern::MatchClass(node) => {
+                for inner in &node.arguments.items {
+                    self.pattern(inner.pattern(), &unknown);
+                }
+            }
+            Pattern::MatchOr(node) => {
+                node.patterns.iter().for_each(|p| self.pattern(p, subject));
+            }
+            Pattern::MatchValue(_) | Pattern::MatchSingleton(_) => {}
+        }
+    }
+
+    fn import(&mut self, node: &'a StmtImport) {
+        for Alias { name, asname, .. } in &node.names {
+            let found = self.project.import(self.file, 0, name);
+            if let Some(alias) = asname {
+                let value = self.imported(found, name, 0);
+                self.bind(alias, value);
+                continue;
+            }
+            let top = name.split('.').next().unwrap_or_default();
+            let depth = name.split('.').count() - 1;
+            let value = match found {
+                // Another part of the package can be there.
+                Import::Missing if depth > 0 => {
+                    let found = self.project.import(self.file, 0, top);
+                    self.imported(found, top, 0)
+                }
+                found => self.imported(found, top, depth),
+            };
+            self.bind(top, value);
+        }
+    }
+
+    /// `outer` leads from the module to the package that gets a name.
+    pub fn imported(&self, import: Import, name: &str, outer: usize) -> Value {
+        let outer = |module: &Module| Modules::outer(module, outer);
+        let all = |all: &[Module]| all.iter().map(outer).collect::<Vec<_>>().into();
+        match &import {
+            Import::Found(module) => Ty::Module(outer(module)),
+            Import::Missing => Ty::Lost(name.into()),
+            Import::Several(modules) => Ty::Import(all(modules), "".into()),
+            Import::Maybe(modules) => Ty::Import(all(modules), name.into()),
+            Import::Library => Ty::External(name.into()),
+        }
+        .into()
+    }
+
+    fn import_from(&mut self, node: &'a StmtImportFrom) {
+        let name = node.module.as_ref().map_or("", |name| name.as_str());
+        if name == "__future__" {
+            return;
+        }
+        let found = self.project.import(self.file, node.level, name);
+        let from = self.imported(found, name, 0);
+        for Alias { name, asname, .. } in &node.names {
+            if name != "*" {
+                let line = self.line(node);
+                let value = self.attribute(&from, name, line);
+                self.bind(asname.as_ref().unwrap_or(name), value);
+            }
+        }
+    }
+
+    // ---- Functions and classes -----------------------------------------------------------
+
+    fn define(&mut self, node: &'a StmtFunctionDef) {
+        let id = self.project.index.func_at[&(self.file, node.range.start())];
+        let func = &self.project.index.funcs[id];
+        for decorator in &node.decorator_list {
+            let line = self.line(&decorator.expression);
+            // A call of the function also runs what the decorator puts around it.
+            let used = match &decorator.expression {
+                Expr::Call(call) => {
+                    self.eval(&decorator.expression);
+                    self.callee(&call.func)
+                }
+                name => self.callee(name),
+            };
+            let owner = self.owner.replace(func.definition);
+            for ty in used.iter() {
+                if let Ty::Function(id) | Ty::Method(id, _) = ty {
+                    self.refer(*id, "CALLS", line);
+                }
+            }
+            self.owner = owner;
+        }
+        for parameter in node.parameters.iter_non_variadic_params() {
+            if let Some(default) = parameter.default() {
+                self.eval(default);
+            }
+        }
+        if self.home.is_some() {
+            self.inner.push((id, Vec::new()));
+        }
+        self.bind(&node.name, Ty::Function(id).into());
+    }
+
+    fn class(&mut self, node: &'a StmtClassDef) {
+        let id = self.project.index.class_at[&(self.file, node.range.start())];
+        for decorator in &node.decorator_list {
+            self.eval(&decorator.expression);
+        }
+        let mut bases = Vec::new();
+        for base in node.bases() {
+            let value = self.eval(base);
+            // `Base[T]` with a library class is that class.
+            bases.push(value.each(|ty| match ty {
+                Ty::Alias(_) => Value::other(),
+                other => other.clone().into(),
+            }));
+        }
+        for keyword in node.keywords() {
+            self.eval(&keyword.value);
+        }
+        self.give(Key::Bases(id), Value::tuple(bases));
+
+        let around = self.home.map(|_| Rc::new(self.ever.clone()));
+        let outer = self.outer.len();
+        self.outer.extend(around);
+        let names = std::mem::take(&mut self.names);
+        let changes = std::mem::take(&mut self.changes);
+        let in_class = std::mem::replace(&mut self.in_class, true);
+        self.block(&node.body);
+        self.in_class = in_class;
+        self.changes = changes;
+        let own = std::mem::replace(&mut self.names, names);
+        self.outer.truncate(outer);
+        self.is_dead = false;
+        let methods = &self.project.index.classes[id].methods;
+        for (name, value) in own {
+            if !methods.contains_key(name) {
+                self.give(Key::Attribute(id, name), value);
+            }
+        }
+        self.bind(&node.name, Ty::Class(id).into());
+    }
+
+    fn function(&mut self, id: Id, outer: Vec<Rc<Names<'a>>>) {
+        let func = &self.project.index.funcs[id];
+        self.names = Names::new();
+        self.ever = Names::new();
+        self.changes.clear();
+        self.globals.clear();
+        self.outer = outer;
+        self.func = Some(id);
+        self.is_dead = false;
+        self.returns = Value::default();
+        self.yields = Value::default();
+        let known = self.inner.len();
+        self.parameters(id, &func.node.parameters);
+        self.block(&func.node.body);
+        if !self.is_dead {
+            self.returns = std::mem::take(&mut self.returns).or(Ty::None.into());
+        }
+        let ever = Rc::new(std::mem::take(&mut self.ever));
+        for (_, outer) in &mut self.inner[known..] {
+            outer.extend(self.outer.iter().cloned());
+            outer.push(ever.clone());
+        }
+
+        let is_context = func.is_decorated(&["contextmanager", "asynccontextmanager"]);
+        let is_known = |name: &str| {
+            const KNOWN: [&str; 16] = [
+                "abstractmethod",
+                "asynccontextmanager",
+                "cache",
+                "cached_property",
+                "classmethod",
+                "contextmanager",
+                "final",
+                "getter",
+                "lru_cache",
+                "overload",
+                "override",
+                "property",
+                "setter",
+                "staticmethod",
+                "wraps",
+                "fixture",
+            ];
+            KNOWN.contains(&name)
+        };
+        let mut value = match func.is_generator {
+            true => std::mem::take(&mut self.yields),
+            false => std::mem::take(&mut self.returns),
+        };
+        if value.is_empty() && self.state.is_complete {
+            // It never returns, or yields nothing.
+            value = Ty::None.into();
+        }
+        if !func.decorators().all(is_known) {
+            value = Value::unknown();
+        }
+        if func.is_generator {
+            value = value.many();
+        }
+        if let Some(annotation) = &func.node.returns {
+            let annotation = self.annotation(annotation);
+            value = refine(annotation, value);
+        }
+        if is_context {
+            let line = self.line(&func.node.name);
+            value = self.iterate(&value, line).context();
+        }
+        self.give(Key::Return(id), value);
+    }
+
+    fn parameters(&mut self, id: Id, parameters: &'a Parameters) {
+        let func = &self.project.index.funcs[id];
+        let is_static = func.is_decorated(&["staticmethod"]);
+        let class_first = ["__new__", "__init_subclass__", "__class_getitem__"];
+        let of_class =
+            func.is_decorated(&["classmethod"]) || class_first.contains(&func.node.name.as_str());
+        let mut class = func.class.filter(|_| !is_static);
+        let all = parameters.posonlyargs.iter().chain(&parameters.args);
+        for parameter in all.chain(&parameters.kwonlyargs) {
+            if let Some(class) = class.take() {
+                let value = match of_class {
+                    true => Ty::Class(class),
+                    false => Ty::Instance(class, Own::Yes),
+                };
+                self.bind(parameter.name(), value.into());
+                continue;
+            }
+            let value = match parameter.annotation() {
+                Some(annotation) => self.annotation(annotation),
+                None => {
+                    // Callers can give anything else.
+                    let default = parameter.default().map(|e| self.eval(e));
+                    default.unwrap_or_default().or(Value::unknown())
+                }
+            };
+            self.bind(parameter.name(), value);
+        }
+        for (rest, is_map) in [(&parameters.vararg, false), (&parameters.kwarg, true)] {
+            if let Some(parameter) = rest {
+                let value = match parameter.annotation() {
+                    Some(annotation) => self.annotation(annotation),
+                    None => Value::unknown(),
+                };
+                let value = if is_map { value.map() } else { value.many() };
+                self.bind(&parameter.name, value);
+            }
+        }
+    }
+
+    /// The body belongs to the code around it.
+    pub fn lambda(&mut self, node: &'a ast::ExprLambda) -> Value {
+        let mut value = Value::default();
+        self.way(|walker| {
+            for parameter in node.parameters.iter().flat_map(|p| p.iter()) {
+                if let Some(default) = parameter.default() {
+                    walker.eval(default);
+                }
+                walker.set(parameter.name(), Some(Value::unknown()));
+            }
+            value = walker.eval(&node.body);
+        });
+        value.lambda()
+    }
+
+    /// The elements of a comprehension, which has names of its own.
+    pub fn comprehension(
+        &mut self,
+        generators: &'a [ast::Comprehension],
+        element: impl FnOnce(&mut Self) -> Value,
+    ) -> Value {
+        let mut value = Value::default();
+        self.way(|walker| {
+            for generator in generators {
+                let all = walker.eval(&generator.iter);
+                let line = walker.line(&generator.iter);
+                let item = walker.iterate(&all, line);
+                walker.give_names(&generator.target, item);
+                generator
+                    .ifs
+                    .iter()
+                    .for_each(|test| drop(walker.eval(test)));
+            }
+            value = element(walker);
+        });
+        value
+    }
+
+    /// Whether the name is one of the innermost scope, and the code there runs only once.
+    pub fn is_straight(&self, name: &str) -> bool {
+        self.loops == 0 && self.names.contains_key(name)
+    }
+
+    pub fn operate(&mut self, left: &Value, op: Operator, right: &Value) -> Value {
+        match op {
+            Operator::Add => super::strings::add(left, right),
+            Operator::Mod => super::strings::percent(left, right),
+            Operator::BitOr => {
+                let is_type = |ty: &Ty| matches!(ty, Ty::Class(_) | Ty::External(_) | Ty::Alias(_));
+                match left.iter().any(is_type) || right.iter().any(is_type) {
+                    true => self.meaning(left).or(self.meaning(right)).alias(),
+                    false => super::strings::other(left, right),
+                }
+            }
+            _ => super::strings::other(left, right),
+        }
+    }
+}
+
+/// The value is more exact than its annotation, unless it is not known.
+pub fn refine(annotation: Value, value: Value) -> Value {
+    match value.is_empty() || value.is_known() {
+        true => value,
+        false if annotation.has(&Ty::Unknown) => annotation.or(value),
+        false => annotation,
+    }
+}
+
+/// Names that code assigns.
+#[derive(Default)]
+struct Assigned<'a> {
+    names: BTreeSet<&'a str>,
+}
+
+impl<'a> Visitor<'a> for Assigned<'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            visitor::walk_stmt(self, stmt);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Name(name) if !name.ctx.is_load() => drop(self.names.insert(&name.id)),
+            _ => visitor::walk_expr(self, expr),
+        }
+    }
+}
