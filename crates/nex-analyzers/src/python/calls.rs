@@ -2,6 +2,7 @@
 
 use super::eval;
 use super::libraries::{self, Does};
+use super::solve::Key;
 use super::strings;
 use super::text::Text;
 use super::value::{Entries, Id, Own, Ty, Value};
@@ -261,7 +262,7 @@ impl<'a> Walker<'_, 'a> {
         };
         let is_known = |ty: &Ty| match ty {
             Ty::Bound(object, _) => **object != Ty::Unknown,
-            Ty::Unknown | Ty::None | Ty::Other => false,
+            Ty::Anything | Ty::Unknown | Ty::None | Ty::Other => false,
             _ => true,
         };
         let any_known = callee.iter().any(is_known);
@@ -277,11 +278,13 @@ impl<'a> Walker<'_, 'a> {
         match ty {
             Ty::Function(id) => {
                 self.refer(*id, kind, line);
+                self.pass(*id, false, &call.arguments);
                 self.returned(*id, None)
             }
             Ty::Method(id, receiver) => {
                 let kind = if receiver.maybe { "MAY_CALL" } else { kind };
                 self.refer(*id, kind, line);
+                self.pass(*id, receiver.is_bound, &call.arguments);
                 self.returned(*id, Some(receiver.class))
             }
             Ty::Class(class) => {
@@ -290,6 +293,7 @@ impl<'a> Walker<'_, 'a> {
                     for ty in made.iter() {
                         if let Ty::Method(id, _) = ty {
                             self.refer(*id, kind, line);
+                            self.pass(*id, true, &call.arguments);
                         }
                     }
                 }
@@ -331,8 +335,31 @@ impl<'a> Walker<'_, 'a> {
             .insert((self.owner, line, name.to_owned()));
     }
 
+    /// The function gets objects of a known type. Of texts nobody could tell later which of
+    /// the callers they belong to, so those stay unknown.
+    fn pass(&mut self, id: Id, is_bound: bool, arguments: &Arguments) {
+        let parameters = &self.project.index.funcs[id].node.parameters;
+        let positions = parameters.posonlyargs.iter().chain(&parameters.args);
+        let mut positions = positions.skip(usize::from(is_bound));
+        for (name, value, _) in arguments.values() {
+            let name = match name {
+                None => positions.next().map(|p| p.name().as_str()),
+                Some(name) => {
+                    let mut all = parameters.iter_non_variadic_params().map(|p| p.name());
+                    all.find(|known| known.as_str() == *name)
+                        .map(|p| p.as_str())
+                }
+            };
+            let is_object = |ty: &&Ty| matches!(ty, Ty::Db(_) | Ty::Instance(..) | Ty::Class(_));
+            let objects: Value = value.iter().filter(is_object).cloned().collect();
+            if let Some(name) = name.filter(|_| !objects.is_empty()) {
+                self.give(Key::Parameter(id, name), objects.seen_from(None));
+            }
+        }
+    }
+
     fn returned(&mut self, id: Id, class: Option<Id>) -> Value {
-        self.read(super::solve::Key::Return(id)).seen_from(class)
+        self.read(Key::Return(id)).seen_from(class)
     }
 
     fn call_bound(&mut self, object: &Ty, name: &str, call: &Call<'a>) -> Value {

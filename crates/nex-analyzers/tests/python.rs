@@ -272,6 +272,33 @@ fn receivers_come_from_attributes_returns_modules_and_containers() {
     ]);
 }
 
+#[test]
+fn a_caller_that_passes_an_object_shows_the_type_of_a_parameter() {
+    cases(&[
+        (
+            "import psycopg\nclass Repo:\n    def __init__(self, conn, sql='x', *, log=None):\n        self.conn = conn\n    def save(self): self.conn.execute('A 1')\n    @staticmethod\n    def put(cur, sql): cur.execute('A 2')\n    @classmethod\n    def of(cls, conn): return cls(conn=conn)\ndef f(repo, *more):\n    repo.save()\ndef g():\n    f(Repo.of(psycopg.connect()))\n    Repo.put(psycopg.connect().cursor(), 'A 3')\n    def inner(c): c.execute('A 4')\n    inner(psycopg.connect())\n",
+            &[
+                "5 Repo.save postgresql: A 1", "7 Repo.put postgresql: A 2", "9 Repo.of CALLS Repo.__init__",
+                "11 f CALLS Repo.save", "13 g CALLS Repo.of", "13 g CALLS f", "14 g CALLS Repo.put",
+                "15 g postgresql: A 4",
+            ],
+        ),
+        // Nobody knows for which callers a text is, so it stays a gap.
+        (
+            "import psycopg\ndef run(conn, sql): conn.execute(sql)\nrun(psycopg.connect(), 'DELETE FROM orders')\nrun(1, 2)\n",
+            &["2 run ? dynamic_sql", "3 - CALLS run", "4 - CALLS run"],
+        ),
+        // Objects that a class keeps for itself, and dependencies of FastAPI.
+        (
+            "import psycopg\nfrom fastapi import Depends\nfrom typing import Annotated\nclass Db:\n    one = None\n    def __new__(cls):\n        if cls.one is None:\n            cls.one = super().__new__(cls)\n            cls.one.conn = psycopg.connect()\n        return cls.one\n    def run(self): self.conn.execute('A 1')\ndef db():\n    yield Db()\ndef f(d=Depends(db)): d.run()\ndef g(d: Annotated[Db, Depends(db)]): d.run()\n",
+            &[
+                "11 Db.run postgresql: A 1", "13 db CALLS Db.__new__", "14 f CALLS Db.run", "14 f USES db",
+                "15 g CALLS Db.run", "15 g USES db",
+            ],
+        ),
+    ]);
+}
+
 // ---- Text --------------------------------------------------------------------------------
 
 #[test]
@@ -563,11 +590,12 @@ fn an_import_with_several_meanings_is_not_guessed() {
     expect(
         &[
             ("app/__init__.py", ""),
-            ("app/a.py", "from . import gone\nfrom .b import nothing\nfrom .c import broken\nfrom app.d import e\ndef f():\n    gone.x()\n    nothing()\n    broken()\n    e()\n"),
+            ("app/a.py", "import logging\nfrom . import gone\nfrom .b import nothing\nfrom .c import broken\nfrom app.d import e\ndef f():\n    gone.x()\n    nothing()\n    broken()\n    e()\n    logging.info(1)\n"),
+            ("app/logging.py", "def info(x): pass\n"),
             ("app/b.py", ""),
             ("app/c.py", "def broken(:\n"),
         ],
-        &["app/a.py:6 app.a.f ? unresolved_call", "app/c.py:1 - ? parse_error"],
+        &["app/a.py:7 app.a.f ? unresolved_call", "app/c.py:1 - ? parse_error"],
     );
 }
 
@@ -727,5 +755,54 @@ fn deep_nesting_ends_in_a_finding() {
     ];
     for text in &usual {
         assert_eq!(describe(&[("a.py", text)]), [""; 0], "{}", &text[..20]);
+    }
+}
+
+#[test]
+fn text_that_grows_with_every_line_stays_small() {
+    let grow = |i: usize| format!("x{} = x{i} + 'aaaaaaaaaa'\n", i + 1);
+    let lines: String = (0..40_000).map(grow).collect();
+    let text = format!("import psycopg\nx0 = 'a'\n{lines}psycopg.connect().execute(x40000)\n");
+    assert_eq!(describe(&[("a.py", &text)]), ["a.py:40003 - ? dynamic_sql"]);
+}
+
+#[test]
+fn everything_below_the_limit_fits_on_the_stack() {
+    let near = 9_000;
+    let texts = [
+        format!("x = {}1{}\n", "(".repeat(near), ")".repeat(near)),
+        format!("x = {}1{}\n", "[".repeat(near), "]".repeat(near)),
+        format!("x = {}1{}\n", "{1:".repeat(near), "}".repeat(near)),
+        format!("x = {}1{}\n", "f(".repeat(near), ")".repeat(near)),
+        format!("x = {}1\n", "not ".repeat(2 * near)),
+        format!("x = {}1\n", "1 + ".repeat(near)),
+        format!("x = {}1\n", "1 ** ".repeat(near)),
+        format!("x = {}1\n", "lambda: ".repeat(near)),
+        format!("x = {}1\n", "1 if 1 else ".repeat(near / 2)),
+        format!("x = a{}\n", ".b()".repeat(near / 2)),
+        format!("x = a{}\n", "[1]".repeat(near / 2)),
+        format!(
+            "match x:\n case {}1{}: pass\n",
+            "[".repeat(near),
+            "]".repeat(near)
+        ),
+        (0..99)
+            .map(|n| format!("{}if 1:\n", " ".repeat(n)))
+            .collect::<String>()
+            + &" ".repeat(99)
+            + "pass\n",
+        (0..99)
+            .map(|n| format!("{}def f():\n", " ".repeat(n)))
+            .collect::<String>()
+            + &" ".repeat(99)
+            + "pass\n",
+        (0..99)
+            .map(|n| format!("{}for a in b:\n", " ".repeat(n)))
+            .collect::<String>()
+            + &" ".repeat(99)
+            + "pass\n",
+    ];
+    for text in &texts {
+        analyze(&[("a.py", text)]);
     }
 }

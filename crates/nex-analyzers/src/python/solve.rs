@@ -75,6 +75,8 @@ pub enum Key<'a> {
     /// The bases of a class, as a tuple.
     Bases(Id),
     Return(Id),
+    /// Objects that callers give for a parameter without a known type.
+    Parameter(Id, &'a str),
 }
 
 /// Classes in the order in which Python looks for an attribute, and bases that are not in
@@ -196,43 +198,54 @@ pub fn solve<'a>(project: &Project<'a>) -> (Vec<(Unit, Found<'a>)>, State<'a>) {
     units.extend(outer.map(Unit::Function));
     let mut found: Vec<Found> = units.iter().map(|_| Found::default()).collect();
     let mut open: Vec<usize> = (0..units.len()).collect();
+    // Units that ever read a value.
+    let mut readers: HashMap<Key, HashSet<usize>> = HashMap::new();
     let mut rounds = 0;
     loop {
         for &unit in &open {
             found[unit] = Walker::new(project, &state).run(units[unit]);
+            for key in &found[unit].read {
+                readers.entry(*key).or_default().insert(unit);
+            }
         }
         rounds += 1;
-        let mut grown = HashSet::new();
+        let mut grown = Vec::new();
         for &unit in &open {
             for (key, value) in &found[unit].given {
                 let known = state.values.entry(*key).or_default();
                 let mut next = known.clone().or(value.clone());
+                if next == *known {
+                    continue;
+                }
                 if rounds > MAX_ROUNDS {
-                    next = next.or(Value::unknown());
-                    next.add(Ty::ManyTexts);
+                    // This cannot grow again.
+                    next = Ty::Anything.into();
                 }
-                if next != *known {
-                    *known = next;
-                    grown.insert(*key);
-                }
+                *known = next;
+                grown.push(*key);
             }
         }
         if grown.iter().any(|key| matches!(key, Key::Bases(_))) {
             state.orders.take();
             state.derived.take();
         }
-        let is_empty = |key: &Key| state.get(*key).is_none_or(Value::is_empty);
-        let first = grown.is_empty() && !state.is_complete;
-        if (grown.is_empty() && state.is_complete) || rounds > 2 * MAX_ROUNDS {
+        if !grown.is_empty() {
+            let units = grown.iter().filter_map(|key| readers.get(key)).flatten();
+            open = units
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            continue;
+        }
+        if state.is_complete {
             return (units.into_iter().zip(found).collect(), state);
         }
-        let concerns = |found: &Found| match first {
-            true => found.is_open || found.read.iter().any(is_empty),
-            false => found.read.iter().any(|key| grown.contains(key)),
-        };
+        let is_empty = |key: &Key| state.get(*key).is_none_or(Value::is_empty);
+        let waits = |found: &Found| found.is_open || found.read.iter().any(is_empty);
         open = (0..units.len())
-            .filter(|&unit| concerns(&found[unit]))
+            .filter(|&unit| waits(&found[unit]))
             .collect();
-        state.is_complete |= first;
+        state.is_complete = true;
     }
 }

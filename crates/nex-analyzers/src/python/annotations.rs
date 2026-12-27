@@ -45,6 +45,10 @@ impl<'a> Walker<'_, 'a> {
         let Some(name) = name else {
             return self.meaning(base);
         };
+        // Also a dependency of FastAPI is there.
+        if name == Generic::Same {
+            all.iter().skip(1).for_each(|part| drop(self.eval(part)));
+        }
         let mut at = |index: Option<usize>| match index.and_then(|index| all.get(index)) {
             Some(expr) => self.annotation(expr),
             None => Value::unknown(),

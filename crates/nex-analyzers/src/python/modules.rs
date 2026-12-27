@@ -203,7 +203,12 @@ impl Modules {
                 return Import::Found(found);
             }
         }
-        let mut places = BTreeSet::from([(source, own.to_owned())]);
+        // Of a file that is run on its own. Files in packages rarely are, and `logging.py` in a
+        // package does not hide the library for the files next to it.
+        let mut places = BTreeSet::new();
+        if home == own || !library {
+            places.insert((source, own.to_owned()));
+        }
         let mut around = Some(home);
         while let Some(folder) = around {
             places.insert((source, folder.to_owned()));

@@ -17,6 +17,10 @@ use std::rc::Rc;
 /// Bodies of loops in loops are walked again only up to this depth.
 const MAX_LOOPS: usize = 3;
 
+/// Bytes of text in all names that one function or module binds. Each of them can be a bit
+/// longer than the last one.
+const MAX_BOUND: usize = 256 * 1024 * 1024;
+
 /// SQL that a function runs.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Sql {
@@ -79,6 +83,7 @@ pub struct Walker<'p, 'a> {
     globals: HashSet<&'a str>,
     in_class: bool,
     loops: usize,
+    bound: usize,
     inner: Vec<(Id, Vec<Rc<Names<'a>>>)>,
     returns: Value,
     pub yields: Value,
@@ -109,6 +114,7 @@ impl<'p, 'a> Walker<'p, 'a> {
             globals: HashSet::new(),
             in_class: false,
             loops: 0,
+            bound: 0,
             inner: Vec::new(),
             returns: Value::default(),
             yields: Value::default(),
@@ -180,6 +186,10 @@ impl<'p, 'a> Walker<'p, 'a> {
     }
 
     pub fn bind(&mut self, name: &'a str, mut value: Value) {
+        self.bound += value.text_length();
+        if self.bound > MAX_BOUND {
+            value.add(Ty::ManyTexts);
+        }
         if self.globals.contains(name) {
             return self.give(Key::Global(self.file, name), value);
         }
@@ -744,11 +754,6 @@ impl<'p, 'a> Walker<'p, 'a> {
             }
             self.owner = owner;
         }
-        for parameter in node.parameters.iter_non_variadic_params() {
-            if let Some(default) = parameter.default() {
-                self.eval(default);
-            }
-        }
         if self.home.is_some() {
             self.inner.push((id, Vec::new()));
         }
@@ -882,14 +887,21 @@ impl<'p, 'a> Walker<'p, 'a> {
                 self.bind(parameter.name(), value.into());
                 continue;
             }
-            let value = match parameter.annotation() {
+            // It belongs to the function, since frameworks give it a meaning there.
+            let default = parameter.default().map(|e| self.eval(e));
+            let mut value = match parameter.annotation() {
                 Some(annotation) => self.annotation(annotation),
-                None => {
-                    // Callers can give anything else.
-                    let default = parameter.default().map(|e| self.eval(e));
-                    default.unwrap_or_default().or(Value::unknown())
-                }
+                None => default.unwrap_or_default().or(Value::unknown()),
             };
+            if value.is_vague() {
+                let given = self.read(Key::Parameter(id, parameter.name().as_str()));
+                // Callers that nobody sees can give anything else.
+                value = if given.is_empty() {
+                    given
+                } else {
+                    value.or(given)
+                };
+            }
             self.bind(parameter.name(), value);
         }
         for (rest, is_map) in [(&parameters.vararg, false), (&parameters.kwarg, true)] {
@@ -967,7 +979,7 @@ impl<'p, 'a> Walker<'p, 'a> {
 pub fn refine(annotation: Value, value: Value) -> Value {
     match value.is_empty() || value.is_known() {
         true => value,
-        false if annotation.has(&Ty::Unknown) => annotation.or(value),
+        false if annotation.is_vague() => annotation.or(value),
         false => annotation,
     }
 }

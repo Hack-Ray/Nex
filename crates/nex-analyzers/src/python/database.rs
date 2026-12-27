@@ -311,7 +311,9 @@ impl<'a> Walker<'_, 'a> {
         call.arguments.values().next().is_some_and(|(_, value, _)| {
             value.iter().any(|ty| match ty {
                 Ty::Text(text) => !text.whole || text.is_sql(),
-                Ty::Statement(_) | Ty::ManyTexts | Ty::Unknown | Ty::Bound(..) => true,
+                Ty::Statement(_) | Ty::ManyTexts | Ty::Anything | Ty::Unknown | Ty::Bound(..) => {
+                    true
+                }
                 Ty::External(_) => true,
                 _ => false,
             })

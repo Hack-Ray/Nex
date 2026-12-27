@@ -6,7 +6,7 @@ use super::modules::Module;
 use super::solve::Key;
 use super::strings;
 use super::text::Text;
-use super::value::{Entries, Id, Receiver, Ty, Value};
+use super::value::{Entries, Id, Own, Receiver, Ty, Value};
 use super::walk::{Use, Walker};
 use ruff_python_ast::{self as ast, Expr, Number, Operator, StringLiteral};
 use std::collections::BTreeSet;
@@ -479,7 +479,7 @@ impl<'a> Walker<'_, 'a> {
 
     pub fn attribute(&mut self, object: &Value, name: &'a str, line: u32) -> Value {
         object.some().each(|ty| match ty {
-            Ty::Unknown | Ty::Unsure(_) | Ty::Super(_) | Ty::None => match ty {
+            Ty::Anything | Ty::Unknown | Ty::Unsure(_) | Ty::Super(_) | Ty::None => match ty {
                 Ty::Super(class) => self.of_base(*class, name),
                 Ty::Unsure(_) => ty.clone().into(),
                 _ => Ty::Bound(Rc::new(Ty::Unknown), name.into()).into(),
@@ -549,10 +549,9 @@ impl<'a> Walker<'_, 'a> {
     pub fn find(&mut self, class: Id, name: &str) -> Option<Value> {
         let order = self.state.order(class);
         self.read_bases(&order.classes);
-        order
-            .classes
-            .iter()
-            .find_map(|c| self.methods_of(*c, name, class, false))
+        let receiver = Receiver::of(class);
+        let mut all = order.classes.iter();
+        all.find_map(|c| self.methods_of(*c, name, receiver))
     }
 
     fn read_bases(&mut self, classes: &[Id]) {
@@ -563,14 +562,29 @@ impl<'a> Walker<'_, 'a> {
         }
     }
 
-    fn methods_of(&self, class: Id, name: &str, of: Id, maybe: bool) -> Option<Value> {
+    /// `receiver` has the class that was asked.
+    fn methods_of(&self, class: Id, name: &str, receiver: Receiver) -> Option<Value> {
         let index = &self.project.index;
         let all = index.classes[class].methods.get(name)?;
         let real = all
             .iter()
             .filter(|id| !index.funcs[**id].is_decorated(&["overload", "setter"]));
-        let receiver = Receiver { class: of, maybe };
-        let found: Value = real.map(|id| Ty::Method(*id, receiver)).collect();
+        let bind = |id: &Id| {
+            let func = &index.funcs[*id];
+            let is_static = func.is_decorated(&["staticmethod"]) || func.node.name == *"__new__";
+            let is_bound = match func.is_decorated(&["classmethod"]) {
+                true => true,
+                false => receiver.is_bound && !is_static,
+            };
+            Ty::Method(
+                *id,
+                Receiver {
+                    is_bound,
+                    ..receiver
+                },
+            )
+        };
+        let found: Value = real.map(bind).collect();
         (!found.is_empty()).then_some(found)
     }
 
@@ -583,8 +597,12 @@ impl<'a> Walker<'_, 'a> {
         let order = self.state.order(class);
         self.read_bases(&order.classes);
         let mut value = Value::default();
+        let receiver = Receiver {
+            is_bound: is_object,
+            ..Receiver::of(class)
+        };
         for &c in &order.classes {
-            if let Some(methods) = self.methods_of(c, name, class, false) {
+            if let Some(methods) = self.methods_of(c, name, receiver) {
                 return self.maybe_property(methods, is_object, line);
             }
             let key = Key::Attribute(c, name);
@@ -600,7 +618,12 @@ impl<'a> Walker<'_, 'a> {
         }
         // Only a derived class has it.
         for c in self.derived(class) {
-            if let Some(methods) = self.methods_of(c, name, c, true) {
+            let receiver = Receiver {
+                class: c,
+                maybe: true,
+                ..receiver
+            };
+            if let Some(methods) = self.methods_of(c, name, receiver) {
                 value = value.or(self.maybe_property(methods, is_object, line));
             }
             let key = Key::Attribute(c, name);
@@ -650,13 +673,14 @@ impl<'a> Walker<'_, 'a> {
         let order = self.state.order(class);
         self.read_bases(&order.classes);
         let own = order.classes.iter().skip(1);
-        let mut own = own.filter_map(|c| self.methods_of(*c, name, class, false));
+        let mut own = own.filter_map(|c| self.methods_of(*c, name, Receiver::of(class)));
         match own.next() {
             Some(methods) => methods,
             None if !self.state.is_complete => {
                 self.found.is_open = true;
                 Value::default()
             }
+            None if name == "__new__" => Value::from(Ty::Instance(class, Own::Yes)).lambda(),
             None => {
                 let foreign: Value = order.foreign.iter().cloned().collect();
                 let foreign = foreign.each(|ty| match ty {

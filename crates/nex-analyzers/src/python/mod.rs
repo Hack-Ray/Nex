@@ -39,7 +39,7 @@ use std::collections::BTreeMap;
 
 const LANGUAGE: &str = "python";
 /// Parser and walk are recursive. `source` limits the depth, and this is enough for it.
-const STACK: usize = 1024 * 1024 * 1024;
+const STACK: usize = 512 * 1024 * 1024;
 
 /// Results of another build of this analyzer are not used again.
 const BUILD: [&str; 18] = [

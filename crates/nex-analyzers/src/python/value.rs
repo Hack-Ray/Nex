@@ -15,11 +15,14 @@ pub type Id = usize;
 /// With more texts than that, a value counts as unknown.
 const MAX_TEXTS: usize = 16;
 const MAX_TYPES: usize = 64;
+const MAX_TUPLES: usize = 8;
 /// Containers in containers.
 const MAX_DEPTH: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ty {
+    /// More than a value can hold. It stands alone.
+    Anything,
     Unknown,
     /// Too many texts to follow.
     ManyTexts,
@@ -92,6 +95,19 @@ pub struct Receiver {
     pub class: Id,
     /// Only a derived class has the method.
     pub maybe: bool,
+    /// The first parameter is the object or class itself, not an argument.
+    pub is_bound: bool,
+}
+
+impl Receiver {
+    /// An object of the class.
+    pub fn of(class: Id) -> Self {
+        Self {
+            class,
+            maybe: false,
+            is_bound: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -210,35 +226,118 @@ impl Value {
         self.0.iter().map(one).max().unwrap_or(0)
     }
 
+    /// Whatever is added again changes nothing, or [`super::solve`] would never end.
     pub fn add(&mut self, ty: Ty) {
         let is_text = |ty: &Ty| matches!(ty, Ty::Text(_) | Ty::Statement(_));
-        if is_text(&ty) && self.0.contains(&Ty::ManyTexts) {
+        if self.is_anything() || (is_text(&ty) && self.0.contains(&Ty::ManyTexts)) {
             return;
         }
         let Err(at) = self.0.binary_search(&ty) else {
             return;
         };
-        let text = is_text(&ty);
-        let marks = ty == Ty::ManyTexts;
-        self.0.insert(at, ty);
-        if marks || (text && self.0.iter().filter(|ty| is_text(ty)).count() > MAX_TEXTS) {
-            self.0.retain(|ty| !is_text(ty) && *ty != Ty::ManyTexts);
-            self.add_mark(Ty::ManyTexts);
+        match &ty {
+            Ty::Anything => return self.0 = vec![ty],
+            Ty::ManyTexts => {
+                self.0.retain(|ty| !is_text(ty));
+                return self.insert(ty);
+            }
+            Ty::Tuple(_) | Ty::Many(_) | Ty::Map(_) | Ty::Context(_) | Ty::Lambda(_) => {
+                return self.add_container(ty);
+            }
+            _ => self.0.insert(at, ty),
         }
-        if self.0.len() > MAX_TYPES {
-            self.0 = vec![Ty::Unknown];
+        if self.0.iter().filter(|ty| is_text(ty)).count() > MAX_TEXTS {
+            self.add(Ty::ManyTexts);
         }
+        self.limit();
     }
 
-    fn add_mark(&mut self, ty: Ty) {
+    fn insert(&mut self, ty: Ty) {
         if let Err(at) = self.0.binary_search(&ty) {
             self.0.insert(at, ty);
         }
+        self.limit();
+    }
+
+    fn limit(&mut self) {
+        if self.0.len() > MAX_TYPES {
+            self.0 = vec![Ty::Anything];
+        }
+    }
+
+    /// Of each kind of container only one stays, which has the elements of all. Only tuples are
+    /// kept apart, unless there are many.
+    fn add_container(&mut self, ty: Ty) {
+        let same = |one: &Ty| std::mem::discriminant(one) == std::mem::discriminant(&ty);
+        if let Ty::Tuple(all) = &ty {
+            let covers = |inner: &Rc<Self>| {
+                all.iter()
+                    .all(|v| (**inner).clone().or(v.clone()) == **inner)
+            };
+            if self
+                .0
+                .iter()
+                .any(|known| matches!(known, Ty::Many(inner) if covers(inner)))
+            {
+                return;
+            }
+            if self.0.iter().filter(|one| same(one)).count() < MAX_TUPLES {
+                return self.insert(ty);
+            }
+            let is_tuple = |ty: &Ty| matches!(ty, Ty::Tuple(_));
+            let mut items: Self = all.iter().cloned().fold(Self::default(), Self::or);
+            for known in self.0.iter().filter(|ty| is_tuple(ty)) {
+                if let Ty::Tuple(all) = known {
+                    items = all.iter().cloned().fold(items, Self::or);
+                }
+            }
+            self.0.retain(|ty| !is_tuple(ty));
+            return items.many().0.into_iter().for_each(|ty| self.add(ty));
+        }
+        let Some(at) = self.0.iter().position(same) else {
+            self.insert(ty);
+            return self.drop_covered();
+        };
+        let join = |a: &Rc<Self>, b: &Rc<Self>| (**a).clone().or((**b).clone());
+        let joined = match (self.0.remove(at), ty) {
+            (Ty::Many(a), Ty::Many(b)) => join(&a, &b).many(),
+            (Ty::Context(a), Ty::Context(b)) => join(&a, &b).context(),
+            (Ty::Lambda(a), Ty::Lambda(b)) => join(&a, &b).lambda(),
+            (Ty::Map(a), Ty::Map(b)) => {
+                let mut all = (*a).clone();
+                for (key, value) in &b.named {
+                    let old = all.named.entry(key.clone()).or_default();
+                    *old = std::mem::take(old).or(value.clone());
+                }
+                all.rest = all.rest.or(b.rest.clone());
+                Self::entries(all)
+            }
+            _ => Ty::Anything.into(),
+        };
+        joined.0.into_iter().for_each(|ty| self.insert(ty));
+        self.drop_covered();
+    }
+
+    /// Tuples whose elements are all in the collection that is also there.
+    fn drop_covered(&mut self) {
+        let many = self.0.iter().find_map(|ty| match ty {
+            Ty::Many(inner) => Some(inner.clone()),
+            _ => None,
+        });
+        if let Some(inner) = many {
+            let covers = |v: &Self| (*inner).clone().or(v.clone()) == *inner;
+            self.0
+                .retain(|ty| !matches!(ty, Ty::Tuple(all) if all.iter().all(covers)));
+        }
+    }
+
+    fn is_anything(&self) -> bool {
+        self.0.first() == Some(&Ty::Anything)
     }
 
     #[must_use]
     pub fn or(mut self, other: Self) -> Self {
-        if self.0.is_empty() {
+        if self.0.is_empty() || other.is_anything() {
             return other;
         }
         other.0.into_iter().for_each(|ty| self.add(ty));
@@ -255,6 +354,11 @@ impl Value {
 
     pub fn has(&self, ty: &Ty) -> bool {
         self.0.contains(ty)
+    }
+
+    /// Whether nothing or anything can be there.
+    pub fn is_vague(&self) -> bool {
+        self.has(&Ty::Unknown) || self.is_anything()
     }
 
     /// The union of what each of them becomes.
@@ -282,7 +386,12 @@ impl Value {
         let vague = |ty: &Ty| {
             matches!(
                 ty,
-                Ty::Unknown | Ty::ManyTexts | Ty::Lost(_) | Ty::Unsure(_) | Ty::Bound(..)
+                Ty::Anything
+                    | Ty::Unknown
+                    | Ty::ManyTexts
+                    | Ty::Lost(_)
+                    | Ty::Unsure(_)
+                    | Ty::Bound(..)
             )
         };
         !self.0.iter().any(vague) && self.0.iter().any(|ty| *ty != Ty::None)
@@ -295,6 +404,14 @@ impl Value {
             other => other.clone(),
         };
         self.0.iter().map(one).collect()
+    }
+
+    pub fn text_length(&self) -> usize {
+        let length = |ty: &Ty| match ty {
+            Ty::Text(text) | Ty::Statement(text) => text.value.len(),
+            _ => 0,
+        };
+        self.0.iter().map(length).sum()
     }
 
     /// All texts that it can be, and whether there are others.

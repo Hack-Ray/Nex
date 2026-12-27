@@ -36,8 +36,17 @@ pub struct File<'u> {
 }
 
 impl<'u> File<'u> {
+    /// A mistake of the parser concerns only its file.
     pub fn new(source: usize, path: &'u str, module: String, text: &'u str) -> Self {
-        let mut file = Self {
+        let parse = || Self::parse(source, path, module.clone(), text);
+        std::panic::catch_unwind(parse).unwrap_or_else(|_| Self {
+            problem: Some(("analysis_failed", "the parser failed on this file", 1)),
+            ..Self::empty(source, path, module, text)
+        })
+    }
+
+    fn empty(source: usize, path: &'u str, module: String, text: &'u str) -> Self {
+        Self {
             source,
             path,
             module,
@@ -48,7 +57,11 @@ impl<'u> File<'u> {
             contents: HashMap::new(),
             surroundings: None,
             quoted: HashMap::new(),
-        };
+        }
+    }
+
+    fn parse(source: usize, path: &'u str, module: String, text: &'u str) -> Self {
+        let mut file = Self::empty(source, path, module, text);
         if is_too_deep(text) {
             let detail = "a statement is nested too deeply or too long; the file is not analyzed";
             file.problem = Some(("analysis_failed", detail, 1));
