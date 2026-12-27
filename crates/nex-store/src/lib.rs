@@ -1,8 +1,14 @@
 mod graph;
 mod snapshot;
+mod version;
 
-pub use graph::{DatabaseRules, Edge, Gap, Graph, Object};
-pub use snapshot::{latest, publish, read};
+pub use graph::{fold_postgresql, DatabaseRules, Edge, Gap, Graph, Object, POSTGRESQL};
+pub use rusqlite::Error as StoreError;
+pub use snapshot::{latest, publish, publish_version, read};
+pub use version::{
+    history, is_damaged, is_temporary, latest_version, set_aside, snapshot, Analyses, DefinedAt,
+    FileVersion, Publication, Saved, Snapshot, SnapshotInfo, SourceVersion, Version, KEPT,
+};
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};

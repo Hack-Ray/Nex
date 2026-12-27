@@ -145,6 +145,54 @@ fn given_control_characters_in_names_then_only_json_keeps_them() {
 }
 
 #[test]
+fn given_a_wrong_number_of_jobs_then_nothing_is_scanned() {
+    let sandbox = Sandbox::new();
+    let run = |args: &[&str]| {
+        let out = sandbox.run(&[&["scan", "--json"], args].concat(), None);
+        assert!(!out.status.success(), "{args:?}");
+        let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(error["error"], "usage", "{args:?}");
+        assert!(!sandbox.0.join("Client/.nex/index.db").exists(), "{args:?}");
+        error["message"].as_str().unwrap().to_owned()
+    };
+    let wrong = ["0", "-1", "65", "99999999999999999999999", "two", "1.5", ""];
+    for value in wrong {
+        let message = run(&["--jobs", value]);
+        let expected = "--jobs needs a number from 1 to 64\n";
+        assert!(message.starts_with(expected), "{value}: {message}");
+    }
+    assert!(run(&["--jobs"]).starts_with("--jobs needs a number from 1 to 64\n"));
+    assert!(run(&["--jobs", "1", "--jobs", "2"]).starts_with("--jobs can be used only once\n"));
+    let other = sandbox.run(&["status", "--jobs", "2"], None);
+    assert!(String::from_utf8_lossy(&other.stderr).contains("an option does not apply to status"));
+    for value in ["1", "64"] {
+        sandbox.ok(&["scan", "--jobs", value], None);
+    }
+}
+
+/// Only shell scripts are simple enough to stand in for a worker here.
+#[cfg(unix)]
+#[test]
+fn given_jobs_then_the_worker_is_told_and_two_is_the_default() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    let program = sandbox.0.join("worker");
+    let hello = sandbox.0.join("hello");
+    let script = format!("#!/bin/sh\nhead -n 1 >'{}'\nexit 1\n", hello.display());
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    for (args, jobs) in [
+        (&["scan"][..], 2),
+        (&["scan", "--jobs", "1"], 1),
+        (&["scan", "--full", "--jobs", "4"], 4),
+    ] {
+        assert!(!sandbox.run(args, program.to_str()).status.success());
+        let hello: Value = serde_json::from_slice(&fs::read(&hello).unwrap()).unwrap();
+        assert_eq!(hello["jobs"], jobs, "{args:?}");
+    }
+}
+
+#[test]
 fn given_program_that_is_no_worker_then_scan_fails_without_a_snapshot() {
     let sandbox = Sandbox::new();
     // nex itself starts, but does not speak the protocol.
@@ -213,6 +261,36 @@ fn real_worker_finds_the_writer_of_a_table() {
     assert_eq!(refs(&["refs", "Audit"]).len(), 1);
 }
 
+#[test]
+#[ignore = "needs the .NET worker"]
+fn given_a_failed_use_then_scan_reports_a_gap_instead_of_a_false_read() {
+    let worker = env::var(WORKER).expect("set NEX_SQL_WORKER to the built worker");
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "Client/a.sql",
+        "USE Shop\nGO\nCREATE TABLE dbo.Orders(i int)\nGO\nUSE $(Arch)\nGO\nCREATE TABLE dbo.Log(i int)",
+    );
+    sandbox.write(
+        "Client/p.sql",
+        "USE Shop\nGO\nCREATE PROC dbo.P AS SELECT * FROM Shop.dbo.Log",
+    );
+    let json = sandbox.ok(&["scan", "--json"], Some(&worker));
+    assert!(!json.contains("Arch"));
+    let report: Value = serde_json::from_str(&json).unwrap();
+    let gaps = report["gaps"].as_array().unwrap();
+    let gap = |file: &str, line: u32, code: &str| {
+        gaps.iter()
+            .any(|g| g["file"] == file && g["line"] == line && g["code"] == code)
+    };
+    assert!(gap("a.sql", 5, "parse_error"));
+    assert!(gap("a.sql", 7, "unknown_database"));
+    assert!(gap("p.sql", 3, "not_found"));
+    assert!(sandbox.ok(&["deps", "dbo.P"], None).is_empty());
+    let refs = sandbox.run(&["refs", "dbo.Log"], None);
+    assert!(!refs.status.success());
+    assert!(String::from_utf8_lossy(&refs.stderr).contains("unknown object"));
+}
+
 /// Scripts that once gave wrong relations or stopped the scan.
 #[test]
 #[ignore = "needs the .NET worker"]
@@ -260,7 +338,7 @@ fn real_worker_keeps_databases_schemas_and_modules_apart() {
         (
             "broken.sql",
             "parse_error",
-            "syntax error 46030; this part is not analyzed",
+            "syntax error 46030; this SQL input is not analyzed",
         ),
         ("control.sql", "not_found", "dbo.[c\n\u{1b}]"),
         (
@@ -311,4 +389,46 @@ fn real_worker_keeps_databases_schemas_and_modules_apart() {
     assert!(shown[0].ends_with(r":dbo:a\n1\tb\u{1b}[2k"), "{shown:?}");
     let text = sandbox.ok(&["scan"], Some(&worker));
     assert!(text.contains(r"not_found: dbo.[c\n\u{1b}]"), "{text}");
+}
+
+/// Both databases have the same names, and a SQL Server source can also be bound to the
+/// PostgreSQL one by mistake.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn sql_server_and_postgresql_do_not_mix() {
+    let worker = env::var(WORKER).expect("set NEX_SQL_WORKER to the built worker");
+    let worker = Some(worker.as_str());
+    let sandbox = Sandbox::new();
+    sandbox.ok(&["scan"], worker);
+    let refs = |name: &str| sandbox.ok(&["refs", name], worker);
+    let deps = |name: &str| sandbox.ok(&["deps", name, "--depth", "9"], worker);
+    let before = (refs("db::dbo.Orders"), deps("db::dbo.SubmitOrder"));
+
+    fs::create_dir_all(sandbox.0.join("Pg")).unwrap();
+    sandbox.write("Pg/a.sql", "CREATE SCHEMA dbo;\nCREATE TABLE dbo.orders (id int);\nCREATE PROCEDURE dbo.saveorder(a text) LANGUAGE sql\nAS 'DELETE FROM dbo.orders';\nTABLE dbo.audit;");
+    let add = "add ../Pg --as pg --database postgresql --allow-external";
+    sandbox.ok(&add.split(' ').collect::<Vec<_>>(), worker);
+    let report = sandbox.ok(&["scan"], worker);
+    // Only the other database has that table.
+    assert!(
+        report.contains("pg  a.sql:5  not_found: dbo.audit"),
+        "{report}"
+    );
+    assert_eq!(
+        (refs("db::dbo.Orders"), deps("db::dbo.SubmitOrder")),
+        before
+    );
+    let postgres = refs("pg::dbo.orders");
+    assert!(postgres.contains("\ta.sql:4") && !postgres.contains("SaveOrder.sql"));
+
+    sandbox.write("Client/own.sql", "SELECT Id FROM dbo.Orders");
+    sandbox.ok(&["bind", "local", "pg"], worker);
+    let report = sandbox.ok(&["scan"], worker);
+    // Only the bound source is searched, and it has no SQL Server table.
+    let gap = "own.sql:1  not_found: dbo.Orders";
+    assert!(report.contains(gap), "{report}");
+    assert_eq!(refs("pg::dbo.orders"), postgres);
+    sandbox.ok(&["bind", "local", "db"], worker);
+    sandbox.ok(&["scan"], worker);
+    assert!(refs("db::dbo.Orders").contains("\town.sql:1"));
 }

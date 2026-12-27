@@ -1,40 +1,59 @@
 //! Run an analyzer in another process.
 //!
-//! Protocol version 1 uses one JSON object per line, in UTF-8 and with `type` as the tag.
+//! Protocol version 2 uses one JSON object per line, in UTF-8 and with `type` as the tag.
 //! Names and values are those of [`nex_core::analysis`].
 //!
 //! ```text
-//! nex     {"type":"hello","protocol":1}
+//! nex     {"type":"hello","protocol":2,"jobs":2,"process":4711}
 //! nex     {"type":"analyze","id":0,"language":"tsql","database_kind":"sqlserver",
 //!          "file":"SaveOrder.sql","parameters":"","text":"CREATE PROCEDURE ..."}
 //! nex     {"type":"end","count":1}
-//! worker  {"type":"hello","protocol":1,"analyzers":[{"language":"tsql","database_kind":"sqlserver"}]}
+//! worker  {"type":"hello","protocol":2,"analyzers":[{"language":"tsql","database_kind":"sqlserver"}]}
 //! worker  {"type":"result","id":0,"language":"tsql","database_kind":"sqlserver",
-//!          "definitions":[...],"references":[...],"findings":[...],"fragments":[]}
+//!          "definitions":[...],"references":[...],"findings":[...],"fragments":[],
+//!          "surroundings":"e3b0c442..."}
 //! worker  {"type":"end","count":1}
 //! ```
+//!
+//! `jobs` is the most files that the worker may analyze at the same time. nex never runs two
+//! workers at once, so this limits the whole scan. `process` is the ID of nex. A worker that
+//! outlives it stops, because nobody would read its results.
 //!
 //! An analyzer that needs all files at once also gets `"source"`, an ID, and `"path"`, the
 //! place of the file. For a binary file `text` is empty; the worker may read it there.
 //!
+//! Version 2 added `content` to definitions and `surroundings` to results: hashes that tell
+//! which part of a file changed. A worker may leave them out.
+//!
 //! The worker then exits with code 0. Results may come in any order. Anything else fails
 //! the scan: another version, unreadable or missing output, an early end, a failure exit
 //! code or silence. stderr is only passed on to the user.
+//!
+//! With the environment variable `NEX_TIMING`, nex and the worker each write one line of JSON
+//! to stderr that tells what the call cost. `scripts/nex/measure.py` reads them.
+//!
+//! The hello of a worker also has `"version":"0.1.0"`, which it takes from the same
+//! `Cargo.toml` as nex when it is built. nex only accepts its own version.
 
+use crate::Jobs;
 use nex_core::analysis::{Analysis, SourceAnalyzer, Unit};
 use nex_core::error::{Error, Result};
+use nex_core::fingerprint::{self, Fingerprint};
 use nex_core::DatabaseRules;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::env::{self, consts::EXE_SUFFIX};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 /// Protects nex from a worker that never ends its line.
 const MAX_LINE: u64 = 256 * 1024 * 1024;
 
@@ -43,6 +62,8 @@ const MAX_LINE: u64 = 256 * 1024 * 1024;
 enum Request<'a> {
     Hello {
         protocol: u32,
+        jobs: usize,
+        process: u32,
     },
     Analyze {
         id: usize,
@@ -66,6 +87,7 @@ enum Request<'a> {
 enum Response {
     Hello {
         protocol: u32,
+        version: Option<String>,
         /// Not needed to recognize another version.
         #[serde(default)]
         analyzers: Vec<Served>,
@@ -86,6 +108,9 @@ struct Served {
     database_kind: String,
 }
 
+/// All packages of the workspace share it, and the workers read it from the same file.
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub struct Worker {
     program: PathBuf,
     language: &'static str,
@@ -95,6 +120,54 @@ pub struct Worker {
     /// File types that are not text, when the worker needs all files at once.
     projects: Option<&'static [&'static str]>,
     environment: Vec<(OsString, OsString)>,
+    release: Option<&'static str>,
+    jobs: Jobs,
+    /// Tells `scripts/nex/install.sh` and `uninstall.sh` not to delete an installed worker as
+    /// long as this process may start it. They lock the same file exclusively. Windows keeps
+    /// folders with open files anyway.
+    _in_use: Option<File>,
+}
+
+/// What one call of a worker cost. Its own work and the pipes make up the rest.
+struct Timing {
+    begin: Instant,
+    /// Writing the requests as JSON.
+    encode: Duration,
+    /// Until the first answer. .NET has started then.
+    start: Cell<Option<Duration>>,
+    /// Reading the results as JSON.
+    decode: Cell<Duration>,
+}
+
+impl Timing {
+    fn decoded(&self, begin: Instant) {
+        self.decode.set(self.decode.get() + begin.elapsed());
+        if self.start.get().is_none() {
+            self.start.set(Some(self.begin.elapsed()));
+        }
+    }
+
+    fn report(&self, language: &str, files: usize) {
+        if env::var_os("NEX_TIMING").is_none_or(|v| v.is_empty()) {
+            return;
+        }
+        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        let line = serde_json::json!({
+            "timing": language, "files": files, "total_ms": ms(self.begin.elapsed()),
+            "encode_ms": ms(self.encode), "decode_ms": ms(self.decode.get()),
+            "start_ms": ms(self.start.get().unwrap_or_default()),
+        });
+        eprintln!("{line}");
+    }
+}
+
+/// Beside every installed worker.
+const INSTALLED: &str = "VERSION";
+
+/// Without a lock the scan still notices when the worker goes away, but fails then.
+fn hold(program: &Path) -> Option<File> {
+    let file = File::open(program.with_file_name(INSTALLED)).ok()?;
+    file.try_lock_shared().is_ok().then_some(file)
 }
 
 impl Worker {
@@ -108,6 +181,7 @@ impl Worker {
         patience: Duration,
     ) -> Self {
         Self {
+            _in_use: hold(&program),
             program,
             language,
             extensions,
@@ -115,12 +189,25 @@ impl Worker {
             patience,
             projects: None,
             environment: Vec::new(),
+            release: None,
+            jobs: Jobs::default(),
         }
     }
 
     /// The worker needs the files of all sources at once, and opens `binaries` itself.
     pub fn projects(mut self, binaries: &'static [&'static str]) -> Self {
         self.projects = Some(binaries);
+        self
+    }
+
+    /// Reject a worker that does not come from this version of nex.
+    pub fn release(mut self, version: &'static str) -> Self {
+        self.release = Some(version);
+        self
+    }
+
+    pub fn jobs(mut self, jobs: Jobs) -> Self {
+        self.jobs = jobs;
         self
     }
 
@@ -167,7 +254,11 @@ impl Worker {
             bytes.push(b'\n');
             Ok(())
         };
-        push(&Request::Hello { protocol: PROTOCOL })?;
+        push(&Request::Hello {
+            protocol: PROTOCOL,
+            jobs: self.jobs.0,
+            process: std::process::id(),
+        })?;
         for (id, unit) in units.iter().enumerate() {
             push(&Request::Analyze {
                 id,
@@ -185,7 +276,11 @@ impl Worker {
         Ok(bytes)
     }
 
-    fn next(&self, lines: &Lines) -> std::result::Result<Option<Response>, String> {
+    fn next(
+        &self,
+        lines: &Lines,
+        timing: &Timing,
+    ) -> std::result::Result<Option<Response>, String> {
         let line = match lines.recv_timeout(self.patience) {
             Ok(line) => line.map_err(|e| format!("could not be read: {e}"))?,
             Err(RecvTimeoutError::Disconnected) => return Ok(None),
@@ -193,18 +288,38 @@ impl Worker {
                 return Err(format!("did not answer for {:?}", self.patience))
             }
         };
-        serde_json::from_slice(&line)
+        let begin = Instant::now();
+        let response = serde_json::from_slice(&line);
+        timing.decoded(begin);
+        response
             .map(Some)
             .map_err(|e| format!("sent an invalid line: {e}"))
     }
 
-    fn receive(&self, lines: &Lines, count: usize) -> std::result::Result<Vec<Analysis>, String> {
+    fn receive(
+        &self,
+        lines: &Lines,
+        count: usize,
+        timing: &Timing,
+    ) -> std::result::Result<Vec<Analysis>, String> {
         let early = || "stopped before it was finished".to_owned();
-        match self.next(lines)?.ok_or_else(early)? {
+        match self.next(lines, timing)?.ok_or_else(early)? {
             Response::Hello { protocol, .. } if protocol != PROTOCOL => {
                 return Err(format!(
                 "uses protocol {protocol} but this nex needs {PROTOCOL}; install matching versions"
             ))
+            }
+            Response::Hello { version, .. }
+                if self.release.is_some_and(|r| version.as_deref() != Some(r)) =>
+            {
+                let program = self.program.display();
+                let found = version.map_or("does not tell its version".into(), |v| {
+                    format!("is version {v}")
+                });
+                return Err(format!(
+                    "at {program} {found} but this is nex {}; install or build matching versions",
+                    self.release.unwrap_or_default()
+                ));
             }
             Response::Hello { analyzers, .. } => {
                 let wanted = |a: &Served| {
@@ -218,7 +333,7 @@ impl Worker {
         }
         let mut results: Vec<Option<Analysis>> = (0..count).map(|_| None).collect();
         loop {
-            match self.next(lines)?.ok_or_else(early)? {
+            match self.next(lines, timing)?.ok_or_else(early)? {
                 Response::Result { id, analysis } => match results.get_mut(id) {
                     Some(slot @ None) => *slot = Some(analysis),
                     _ => return Err(format!("sent an unexpected result {id}")),
@@ -227,7 +342,7 @@ impl Worker {
                 _ => return Err("lost count of its results".into()),
             }
         }
-        if self.next(lines)?.is_some() {
+        if self.next(lines, timing)?.is_some() {
             return Err("continued after the end".into());
         }
         let complete: Option<Vec<_>> = results.into_iter().collect();
@@ -258,12 +373,62 @@ impl SourceAnalyzer for Worker {
         self.projects.unwrap_or_default()
     }
 
+    /// The program, its libraries and settings, and the .NET that runs it.
+    fn identity(&self) -> Option<String> {
+        let folder = self.program.parent()?;
+        // An installed worker brings its .NET and ignores all others.
+        let own_runtime = ["coreclr.dll", "libcoreclr.so"]
+            .iter()
+            .any(|name| folder.join(name).is_file());
+        let mut all = Fingerprint::new("worker").with(PROTOCOL.to_string());
+        let mut files = vec![self.program.clone()];
+        for entry in fs::read_dir(folder).ok()? {
+            let path = entry.ok()?.path();
+            let is_part = |e: &OsStr| {
+                ["dll", "json", "so"]
+                    .iter()
+                    .any(|p| e.eq_ignore_ascii_case(p))
+            };
+            if path != self.program && path.extension().is_some_and(is_part) && path.is_file() {
+                files.push(path);
+            }
+        }
+        files.sort();
+        for path in files {
+            all.add(path.file_name()?.as_encoded_bytes());
+            all.add(fingerprint::of_file(&path).ok()?);
+        }
+        let mut settings = self.environment.clone();
+        settings.extend(env::vars_os().filter(|(name, _)| {
+            let name = name.to_string_lossy().to_uppercase();
+            let is_place = name.starts_with("DOTNET_ROOT");
+            (name.starts_with("DOTNET_") || name.starts_with("COMPLUS_"))
+                && !(own_runtime && is_place)
+        }));
+        settings.sort();
+        for (name, value) in settings {
+            all.add(name.as_encoded_bytes());
+            all.add(value.as_encoded_bytes());
+        }
+        if !own_runtime {
+            runtimes().iter().for_each(|version| all.add(version));
+        }
+        Some(all.finish())
+    }
+
     /// Starts one process per batch, so nothing remains between scans.
     fn analyze(&self, units: &[Unit]) -> Result<Vec<Analysis>> {
         if units.is_empty() {
             return Ok(Vec::new());
         }
+        let begin = Instant::now();
         let requests = self.requests(units)?;
+        let timing = Timing {
+            begin,
+            encode: begin.elapsed(),
+            start: Cell::default(),
+            decode: Cell::default(),
+        };
         let mut process = self.start()?;
         let mut stdin = process.0.stdin.take().expect("stdin is piped");
         let stdout = process.0.stdout.take().expect("stdout is piped");
@@ -293,28 +458,86 @@ impl SourceAnalyzer for Worker {
                 }
             }
         });
-        let received = self.receive(&lines, units.len());
+        let received = self.receive(&lines, units.len(), &timing);
         // After a failure the exit code can still explain it, but is not worth waiting for.
         let patience = match &received {
             Ok(_) => self.patience,
             Err(_) => self.patience.min(Duration::from_millis(500)),
         };
         let status = process.wait(patience)?;
+        let hint = status.map_or("", needs);
         match (received, status) {
             (Err(reason), Some(status)) if !status.success() => {
-                Err(self.failed(format!("{reason} ({status})")))
+                Err(self.failed(format!("{reason} ({status}){hint}")))
             }
             (Err(reason), _) => Err(self.failed(reason)),
             (Ok(_), None) => Err(self.failed("did not exit")),
             (Ok(_), Some(status)) if !status.success() => {
-                Err(self.failed(format!("failed at the end ({status})")))
+                Err(self.failed(format!("failed at the end ({status}){hint}")))
             }
             (Ok(results), Some(_)) => match written.recv_timeout(self.patience) {
-                Ok(Ok(())) => Ok(results),
+                Ok(Ok(())) => {
+                    timing.report(self.language, units.len());
+                    Ok(results)
+                }
                 _ => Err(self.failed("did not read all files")),
             },
         }
     }
+}
+
+/// .NET ends like this without a library of the system, and says on stderr which one.
+fn needs(status: ExitStatus) -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        // An abort, also as a shell reports it, and a program whose libraries are not found.
+        if status.signal() == Some(6) || matches!(status.code(), Some(134 | 127)) {
+            return "; its messages tell why. A scan needs glibc, libstdc++ and OpenSSL (libssl) on this system";
+        }
+    }
+    let _ = status;
+    ""
+}
+
+/// The worker that came with this nex.
+fn shipped(name: &str) -> Result<Option<PathBuf>> {
+    let missing = |reason: String| {
+        let message = format!("{reason}; nothing was scanned");
+        Error::new("worker_not_found", message)
+    };
+    // The real place, also when nex was started by a link.
+    let nex = env::current_exe()
+        .and_then(|nex| nex.canonicalize())
+        .map_err(|e| missing(format!("the folder of nex could not be read: {e}")))?;
+    let beside = nex.with_file_name(name);
+    if beside.is_file() {
+        return Ok(Some(nex_core::plain(&beside)));
+    }
+    // On Linux nex itself is in a folder of `versions`. Without its workers that folder is
+    // damaged, or an update removes it right now.
+    let folder = nex.parent().and_then(Path::parent);
+    if folder.is_some_and(|folder| folder.ends_with("versions")) {
+        let beside = nex_core::plain(&beside);
+        return Err(missing(format!(
+            "{} does not exist, but nex needs it; run nex again, or install it again if this stays",
+            beside.display()
+        )));
+    }
+    // On Windows `bin` has only nex, and the rest is in a folder per version. So replacing
+    // nex.exe is all it takes to switch to the workers of another version.
+    let versions = nex.parent().map(|bin| bin.with_file_name("versions"));
+    let Some(versions) = versions.filter(|folder| folder.is_dir()) else {
+        return Ok(None);
+    };
+    let installed = nex_core::plain(&versions.join(VERSION).join(name));
+    if installed.is_file() {
+        return Ok(Some(installed));
+    }
+    let installed = installed.display();
+    Err(missing(format!(
+        "{installed} does not exist, but nex {VERSION} needs it; install nex again"
+    )))
 }
 
 /// Never searches the current folder or PATH, so a scanned project cannot supply it.
@@ -333,11 +556,42 @@ pub(crate) fn find(variable: &str, name: &str) -> Result<std::result::Result<Pat
         };
     }
     let name = format!("{name}{EXE_SUFFIX}");
-    Ok(env::current_exe()
-        .ok()
-        .map(|nex| nex.with_file_name(&name))
-        .filter(|path| path.is_file())
+    Ok(shipped(&name)?
         .ok_or_else(|| format!("{name} is not next to nex and {variable} is not set")))
+}
+
+/// Versions of .NET that can run a worker. Its libraries are part of what C# code means.
+fn runtimes() -> BTreeSet<String> {
+    let mut roots: Vec<PathBuf> = ["DOTNET_ROOT", "DOTNET_ROOT_X64", "DOTNET_ROOT_ARM64"]
+        .iter()
+        .filter_map(env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    if cfg!(windows) {
+        let programs = env::var_os("ProgramFiles").map(PathBuf::from);
+        roots.extend(programs.map(|p| p.join("dotnet")));
+    } else {
+        let usual = [
+            "/usr/share/dotnet",
+            "/usr/lib/dotnet",
+            "/usr/local/share/dotnet",
+        ];
+        roots.extend(usual.map(PathBuf::from));
+        let recorded = fs::read_to_string("/etc/dotnet/install_location");
+        roots.extend(recorded.ok().map(|path| path.trim().into()));
+    }
+    let program = format!("dotnet{EXE_SUFFIX}");
+    let path = env::var_os("PATH").unwrap_or_default();
+    let found = env::split_paths(&path).find_map(|dir| dir.join(&program).canonicalize().ok());
+    roots.extend(found.as_deref().and_then(Path::parent).map(Path::to_owned));
+    let shared = roots
+        .iter()
+        .map(|root| root.join("shared/Microsoft.NETCore.App"));
+    shared
+        .filter_map(|folder| fs::read_dir(folder).ok())
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned()))
+        .collect()
 }
 
 /// Never outlives the batch.

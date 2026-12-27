@@ -2,6 +2,7 @@
 //! it panics with the broken rule.
 
 use crate::analysis::{line_count, validate, Analysis, SourceAnalyzer, Unit, MAX_DETAIL};
+use crate::fingerprint::of_bytes;
 
 /// Stands for a password in [`Samples::broken`].
 pub const SECRET: &str = "nex_contract_secret";
@@ -70,10 +71,23 @@ pub fn check(analyzer: &dyn SourceAnalyzer, samples: &Samples) {
 
     // Line numbers follow the source text whatever its line endings are.
     let lf = valid.replace("\r\n", "\n");
-    let expected = lines(&run(&[&lf])[0]);
-    assert_eq!(lines(&run(&[&lf.replace('\n', "\r\n")])[0]), expected);
+    let original = &run(&[&lf])[0];
+    let crlf = &run(&[&lf.replace('\n', "\r\n")])[0];
+    let lower = &run(&[&format!("\n\n\n{lf}")])[0];
+    let expected = lines(original);
+    assert_eq!(lines(crlf), expected);
     let moved: Vec<_> = expected.iter().map(|line| line + 3).collect();
-    assert_eq!(lines(&run(&[&format!("\n\n\n{lf}")])[0]), moved);
+    assert_eq!(lines(lower), moved);
+
+    // Neither line ends nor empty lines are a change of the code.
+    for same in [crlf, lower] {
+        assert_eq!(hashes(same), hashes(original), "{language}: not a change");
+    }
+    let empty = &run(&[""])[0].surroundings;
+    assert!(
+        empty.as_ref().is_none_or(|hash| *hash == of_bytes(b"")),
+        "{language}: an empty text has something outside of its definitions"
+    );
 }
 
 fn unit((index, text): (usize, &&str)) -> Unit {
@@ -86,6 +100,11 @@ fn unit((index, text): (usize, &&str)) -> Unit {
 
 fn is_silent(result: &Analysis) -> bool {
     result.references.is_empty() && result.findings.is_empty() && result.fragments.is_empty()
+}
+
+fn hashes(result: &Analysis) -> Vec<&Option<String>> {
+    let definitions = result.definitions.iter().map(|d| &d.content);
+    definitions.chain([&result.surroundings]).collect()
 }
 
 fn lines(result: &Analysis) -> Vec<u32> {

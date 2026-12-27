@@ -30,6 +30,7 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
     private readonly HashSet<SyntaxNode> _handled = [];
     private readonly List<(int? Owner, string Name, int Line)> _unresolved = [];
     private readonly bool _isIncomplete;
+    private readonly HashSet<SyntaxNode> _covered = [];
     private int? _owner;
 
     public CodeWalker(Solution solution, Unit unit, SourceFile file, FileResult result)
@@ -47,6 +48,7 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
     public void Run()
     {
         Visit(_tree.GetRoot());
+        _result.Surround(Hash(_tree.GetRoot().DescendantTokens(n => !_covered.Contains(n))));
         foreach (var calls in _unresolved.GroupBy(u => u.Owner))
         {
             var names = calls.Select(c => c.Name).Distinct().ToList();
@@ -55,6 +57,25 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
                 $"nothing shows what {string.Join(", ", names.Take(ShownNames))}{more} mean{(names.Count == 1 ? "s" : "")}",
                 calls.Min(c => c.Line));
         }
+    }
+
+    /// <summary>Of code without comments, white space and marks for editors.</summary>
+    private static string Hash(IEnumerable<SyntaxToken> code)
+    {
+        using var hash = new Tokens();
+        foreach (var token in code)
+        {
+            foreach (var trivia in token.LeadingTrivia)
+            {
+                // Code that is turned off here is compiled somewhere else.
+                if (trivia.IsKind(SyntaxKind.DisabledTextTrivia)
+                    || (trivia.IsDirective && trivia.Kind() is not (SyntaxKind.RegionDirectiveTrivia or SyntaxKind.EndRegionDirectiveTrivia)))
+                    hash.Add(trivia.ToString().Trim());
+            }
+            if (token.Text.Length > 0)
+                hash.Add(token.Text);
+        }
+        return hash.Finish();
     }
 
     private int Line(SyntaxNode node) => _file.LineAt(node.SpanStart);
@@ -80,7 +101,7 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
         var constructor = node.ParameterList is null
             ? type.InstanceConstructors.FirstOrDefault(c => c.IsImplicitlyDeclared && _solution.Members.IsListed(c))
             : type.InstanceConstructors.FirstOrDefault(c => c.DeclaringSyntaxReferences.Any(r => r.GetSyntax() == node));
-        if (constructor is not null && Define(constructor, Line(node.Identifier)))
+        if (constructor is not null && Define(constructor, Line(node.Identifier), null))
         {
             // Every part of the type defines it, so that no part depends on another file.
             var calls = node.BaseList?.Types.OfType<PrimaryConstructorBaseTypeSyntax>().FirstOrDefault();
@@ -123,7 +144,7 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
     private void Member(MemberDeclarationSyntax node, SyntaxToken name, Action? before = null)
     {
         var saved = _owner;
-        if (_model.GetDeclaredSymbol(node) is { } symbol && _solution.Members.IsListed(symbol) && Define(symbol, Line(name)))
+        if (_model.GetDeclaredSymbol(node) is { } symbol && _solution.Members.IsListed(symbol) && Define(symbol, Line(name), node))
         {
             before?.Invoke();
             DefaultVisit(node);
@@ -138,17 +159,22 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
             if (variable.Initializer is null || _model.GetDeclaredSymbol(variable) is not IFieldSymbol field || !_solution.Members.IsListed(field))
                 continue;
             var saved = _owner;
-            if (Define(field, Line(variable.Identifier)))
+            if (Define(field, Line(variable.Identifier), variable))
                 Visit(variable.Initializer);
             _owner = saved;
         }
     }
 
-    private bool Define(ISymbol symbol, int line)
+    /// <param name="code">Null for a constructor that only the head of its type declares.</param>
+    private bool Define(ISymbol symbol, int line, SyntaxNode? code)
     {
         if (Members.Name(symbol) is not { } name)
             return false;
-        _owner = _result.Define(Members.Kind(symbol)!, _unit.Package, name, line);
+        var definition = _result.Define(Members.Kind(symbol)!, _unit.Package, name, line);
+        _result.Contains(definition, Hash(code?.DescendantTokens() ?? []));
+        if (code is not null)
+            _covered.Add(code);
+        _owner = definition;
         return true;
     }
 

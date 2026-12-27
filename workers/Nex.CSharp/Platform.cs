@@ -1,5 +1,4 @@
 using System.Collections.Immutable;
-using System.Runtime.InteropServices;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 
@@ -28,7 +27,10 @@ internal static class Platform
         ("System.Data.SQLite", "SQLite", null),
     ];
 
-    /// <summary>The .NET that runs this worker. Only its metadata is used.</summary>
+    /// <summary>
+    /// The declarations of .NET that are embedded in this worker. Those of the .NET that runs
+    /// it would change with every version: a new method of .NET hides one of the sources.
+    /// </summary>
     public static readonly IReadOnlyList<MetadataReference> Framework = LoadFramework();
 
     /// <summary>
@@ -73,15 +75,18 @@ internal static class Platform
 
     private static List<MetadataReference> LoadFramework()
     {
-        var folder = Paths.Normalize(RuntimeEnvironment.GetRuntimeDirectory());
-        // The list has this worker's own libraries too, but no native ones.
-        var all = (string?)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") ?? "";
-        var found = all.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
-            .Where(path => Paths.Parent(Paths.Normalize(path)).Equals(folder, StringComparison.OrdinalIgnoreCase))
+        const string prefix = "reference/";
+        var assembly = typeof(Platform).Assembly;
+        var found = assembly.GetManifestResourceNames()
+            .Where(name => name.StartsWith(prefix, StringComparison.Ordinal))
             .Order(StringComparer.Ordinal)
-            .Select(path => (MetadataReference)MetadataReference.CreateFromFile(path))
+            .Select(name =>
+            {
+                using var stream = assembly.GetManifestResourceStream(name)!;
+                return (MetadataReference)MetadataReference.CreateFromStream(stream, filePath: name[prefix.Length..] + ".dll");
+            })
             .ToList();
-        return found.Count > 0 ? found : throw new InvalidOperationException("the .NET runtime files were not found");
+        return found.Count > 0 ? found : throw new InvalidOperationException("the declarations of .NET were not found");
     }
 
     /// <summary>

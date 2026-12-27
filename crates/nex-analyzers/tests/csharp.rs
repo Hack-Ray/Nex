@@ -1429,3 +1429,196 @@ async void Wait() { await new Job(); }
         ],
     );
 }
+
+/// Names of the definitions of the first file whose hash differs after an edit of any file,
+/// and `*` for the rest of the first file.
+fn changed(files: &[(&str, &str)], from: &str, to: &str) -> Vec<String> {
+    let edited: Vec<_> = files
+        .iter()
+        .map(|(path, text)| (*path, text.replace(from, to)))
+        .collect();
+    let edited: Vec<_> = edited.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    assert_ne!(files, edited, "{from}");
+    let (before, after) = (&analyze(files)[0], &analyze(&edited)[0]);
+    assert_eq!(before.definitions.len(), after.definitions.len());
+    let mut names = Vec::new();
+    for (a, b) in before.definitions.iter().zip(&after.definitions) {
+        assert!(a.content.is_some() && a.name == b.name, "{}", a.name);
+        if a.content != b.content {
+            names.push(a.name.clone());
+        }
+    }
+    if before.surroundings != after.surroundings {
+        names.push("*".into());
+    }
+    names
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn hashes_tell_which_member_of_a_file_changed() {
+    let code = "using System;
+class A
+{
+    const string Proc = \"dbo.One\";
+    int Plain { get; set; }
+    object field = Make();
+    static object Make() => null;
+    // why
+    void Save(int id)
+    {
+        Console.WriteLine(\"a  b\");
+#if DEBUG
+        Console.WriteLine(1);
+#endif
+    }
+}
+";
+    let files = [("s/A.cs", code), SHOP];
+    let none: [&str; 0] = [];
+    let to = |from: &str, to: &str| changed(&files, from, to);
+    assert_eq!(to("// why", "/// <summary>because</summary>"), none);
+    assert_eq!(to("    ", "\t"), none);
+    assert_eq!(to("\n", "\r\n"), none);
+    assert_eq!(to("    // why", "#region x\n#endregion"), none);
+    assert_eq!(to("a  b", "a b"), ["A.Save(System.Int32)"]);
+    // Code for other symbols is compiled somewhere.
+    assert_eq!(to("WriteLine(1)", "WriteLine(2)"), ["A.Save(System.Int32)"]);
+    assert_eq!(to("=> null", "=> 1"), ["A.Make"]);
+    assert_eq!(to("= Make()", "= Make() ?? 1"), ["A.field"]);
+    for outside in ["dbo.One", "Plain", "using System;"] {
+        let other = outside
+            .replace("dbo.One", "dbo.Two")
+            .replace("Plain", "Other");
+        let other = other.replace("using System;", "using System; using System.IO;");
+        assert_eq!(to(outside, &other), ["*"], "{outside}");
+    }
+    assert_eq!(to("class A\n", "class A : IDisposable\n"), ["*"]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn the_hash_of_a_project_has_all_files_that_it_imports() {
+    let import = "<Project Sdk=\"Microsoft.NET.Sdk\"><Import Project=\"../more.props\" Condition=\"'$(Configuration)' == 'Debug'\"/><!-- x --></Project>";
+    let props = "<Project><PropertyGroup><One>1</One></PropertyGroup></Project>";
+    let files = [
+        ("s/a/A.csproj", import),
+        ("s/Directory.Build.props", props),
+        (
+            "s/more.props",
+            "<Project><PropertyGroup><Two>2</Two></PropertyGroup></Project>",
+        ),
+        (
+            "s/other.props",
+            "<Project><PropertyGroup><Three>3</Three></PropertyGroup></Project>",
+        ),
+    ];
+    let none: [&str; 0] = [];
+    let to = |from: &str, to: &str| {
+        // Nothing but the project defines something here, so only its hash counts.
+        let mut names = changed(&files, from, to);
+        names.retain(|name| name != "*");
+        names
+    };
+    assert_eq!(to("<One>1", "<One>5"), ["a/A.csproj"]);
+    assert_eq!(to("<Two>2", "<Two>5"), ["a/A.csproj"]);
+    assert_eq!(
+        to("Microsoft.NET.Sdk", "Microsoft.NET.Sdk.Web"),
+        ["a/A.csproj"]
+    );
+    assert_eq!(to("<Three>3", "<Three>5"), none);
+    assert_eq!(to("<!-- x -->", "\n  <!-- y -->\n"), none);
+}
+
+/// .NET 9 and 10 have members with the names of these. Projects for an older .NET mean their
+/// own, and a newer .NET inside of the worker must not change what is found.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn the_net_of_the_worker_does_not_change_the_results() {
+    let own = "using System; using System.Collections.Generic;
+namespace My {
+public static class Extensions {
+  public static IEnumerable<T> Shuffle<T>(this IEnumerable<T> all) => all;
+  public static IEnumerable<T> Index<T>(this IEnumerable<T> all) => all;
+  public static void TrimExcess(this Queue<int> queue, int size) { }
+}
+public class Lock { public void Take() { } } }";
+    let code =
+        "using System.Collections.Generic; using System.Linq; using System.Threading; using My;
+class A {
+  void Extend(List<int> list) { list.Shuffle().ToList(); list.Index(); }
+  void Instance(Queue<int> queue) => queue.TrimExcess(3);
+  void Type(Lock l) => l.Take();
+}";
+    let ids = "System.Collections.Generic.IEnumerable{``0}";
+    for framework in ["net48", "net8.0", "net10.0"] {
+        let project = format!("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>{framework}</TargetFramework></PropertyGroup></Project>");
+        expect(
+            &[("s/A.cs", code), ("s/My.cs", own), ("s/A.csproj", &project)],
+            &[
+                &format!("3 A/A.Extend(System.Collections.Generic.List{{System.Int32}}) CALLS s:A/My.Extensions.Index``1({ids})"),
+                &format!("3 A/A.Extend(System.Collections.Generic.List{{System.Int32}}) CALLS s:A/My.Extensions.Shuffle``1({ids})"),
+                "4 A/A.Instance(System.Collections.Generic.Queue{System.Int32}) CALLS s:A/My.Extensions.TrimExcess(System.Collections.Generic.Queue{System.Int32},System.Int32)",
+                "5 A/A.Type(My.Lock) CALLS s:A/My.Lock.Take",
+            ],
+        );
+    }
+}
+
+/// Only a library that the worker itself needs may stop the scan. Those of the user can be
+/// missing or damaged in every way.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn damaged_libraries_of_a_project_only_affect_its_calls() {
+    use std::{env, fs, path::Path};
+    let folder = env::temp_dir().join(format!("nex-damaged-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    let installed = env::var_os(CSHARP_VARIABLE).unwrap();
+    let real = fs::read(Path::new(&installed).with_file_name("nex-csharp-worker.dll")).unwrap();
+    let mut damaged = vec![Vec::new(), b"not a library".to_vec()];
+    for part in 1..20 {
+        let at = real.len() * part / 20;
+        damaged.push(real[..at].to_vec());
+        let mut hole = real.clone();
+        hole[at - 2000..at].fill(0xAB);
+        damaged.push(hole);
+    }
+    let mut units = Vec::new();
+    // The last two are missing and a folder.
+    for i in 0..damaged.len() + 2 {
+        let library = folder.join(format!("L{i}.dll"));
+        match damaged.get(i) {
+            Some(bytes) => fs::write(&library, bytes).unwrap(),
+            None if i == damaged.len() => {}
+            None => fs::create_dir(&library).unwrap(),
+        }
+        let code = format!(
+            "class C{i} : Nex.CSharp.Glob {{ void F() {{ new Nex.CSharp.Glob(null).IsMatch(null); G(); }} void G() {{ }} }}"
+        );
+        for (path, text) in [
+            (
+                folder.join(format!("P{i}/P{i}.csproj")),
+                project(&hint(&format!("../L{i}.dll"))),
+            ),
+            (folder.join(format!("P{i}/C{i}.cs")), code),
+            (library, String::new()),
+        ] {
+            let file = path.strip_prefix(&folder).unwrap().to_str().unwrap();
+            units.push(Unit {
+                source: "s".into(),
+                file: file.replace('\\', "/"),
+                path: Some(path),
+                text,
+                ..Unit::default()
+            });
+        }
+    }
+    let results = worker().analyze(&units);
+    fs::remove_dir_all(&folder).unwrap();
+    for (unit, result) in units.iter().zip(&results.unwrap()) {
+        if unit.file.ends_with(".cs") {
+            let own = result.references.iter().any(|r| r.name.contains(".G"));
+            assert!(own, "{}: {:?}", unit.file, describe(result));
+        }
+    }
+}

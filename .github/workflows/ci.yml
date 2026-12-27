@@ -41,11 +41,34 @@ jobs:
       # The tests above use a fake worker. These need the real ones and fail without them.
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: 10.0.x
+      - name: Select the .NET 10 SDK for Nex
+        shell: bash
+        run: |
+          cp workers/global.json .
+          dotnet --version | grep -E '^10\.0\.'
       - run: dotnet build workers/Nex.SqlServer --configuration Release --output target/sql-worker
       - run: dotnet build workers/Nex.CSharp --configuration Release --output target/csharp-worker
+      - name: Reject a partial C# reference pack
+        if: runner.os == 'Linux'
+        run: |
+          refs=$(dotnet msbuild workers/Nex.CSharp -getProperty:ReferenceDirectory)
+          partial=$(mktemp -d)
+          cp "$refs"/*.dll "$partial/"
+          rm "$partial/System.Linq.dll"
+          if dotnet build workers/Nex.CSharp --no-restore -c Release -p:ReferenceDirectory="$partial" >"$partial/log" 2>&1; then
+            echo "The worker built without System.Linq" >&2
+            exit 1
+          fi
+          grep -F 'Missing .NET reference assemblies: System.Linq.' "$partial/log"
       - name: Test the workers
-        run: cargo test --locked -p nex-analyzers --test tsql --test csharp -p nex-cli --test scan --test csharp -- --ignored
+        run: cargo test --locked -p nex-analyzers --test tsql --test csharp -p nex-cli --test scan --test csharp --test impact -- --ignored
+        env:
+          NEX_CSHARP_WORKER: ${{ github.workspace }}/target/csharp-worker/nex-csharp-worker${{ matrix.exe }}
+          NEX_SQL_WORKER: ${{ github.workspace }}/target/sql-worker/nex-sql-worker${{ matrix.exe }}
+      # So small that it only checks the tool and that no relation is missed, not the speed.
+      - name: Test the measurement
+        run: '"$(command -v python3 || command -v python)" scripts/nex/measure.py --nex target/debug/nex${{ matrix.exe }} --size 5 --runs 1 --jobs 2'
         env:
           NEX_CSHARP_WORKER: ${{ github.workspace }}/target/csharp-worker/nex-csharp-worker${{ matrix.exe }}
           NEX_SQL_WORKER: ${{ github.workspace }}/target/sql-worker/nex-sql-worker${{ matrix.exe }}
@@ -64,6 +87,12 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 8.0.x
+      # Without this the newest SDK on the machine would build it.
+      - name: Select the .NET 8 SDK
+        shell: bash
+        run: |
+          echo '{"sdk":{"version":"8.0.100","rollForward":"latestFeature"}}' >global.json
+          dotnet --version | grep -E '^8\.0\.'
       - run: dotnet build XScanner.sln --configuration Release
       - name: Publish, install and uninstall
         shell: powershell
