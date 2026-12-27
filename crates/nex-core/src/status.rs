@@ -107,8 +107,12 @@ pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport
     let base = last.as_ref().and_then(|(_, version)| version.as_ref());
     let mut reasons = BTreeSet::new();
     match base {
-        Some(base) if base.analyzers != analyzers(registry) => {
-            reasons.insert("analyzer_changed");
+        Some(base) => {
+            // A language that is new to nex shows in the files that it adds.
+            let now = analyzers(registry);
+            if base.analyzers.iter().any(|(l, id)| now.get(l) != Some(id)) {
+                reasons.insert("analyzer_changed");
+            }
         }
         None if last.is_some() => {
             reasons.insert("old_snapshot");

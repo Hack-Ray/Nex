@@ -167,7 +167,12 @@ fn run(workspace: &Workspace, registry: &Registry, full: bool) -> Result<ScanRep
     .map_err(|e| failed(&e))?
     .ok_or_else(|| Error::new("cancelled", "nothing was published"))?;
     let usage = |i: usize| found.usage.get(&i).copied().unwrap_or_default();
-    let analyzers = registry.entries.iter().enumerate();
+    // Of analyzers for the same files, the report has the first one and those that are used.
+    let is_used = |(i, e): &(usize, &crate::analysis::Entry)| {
+        let mut first = registry.entries[..*i].iter();
+        usage(*i) != (0, 0) || !first.any(|f| f.extensions.iter().any(|x| e.extensions.contains(x)))
+    };
+    let analyzers = registry.entries.iter().enumerate().filter(is_used);
     Ok(ScanReport {
         snapshot,
         sources: found.sources,
