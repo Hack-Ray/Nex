@@ -1,5 +1,6 @@
 //! Workspace commands: read arguments, call the settings service, print its report.
 
+use nex_analyzers::{registry, Jobs};
 use nex_core::config::DEFAULT_KIND;
 use nex_core::error::{Error, Result};
 use nex_core::impact::{impact, Change, ImpactReport, Kind, Origin, Place, User};
@@ -21,7 +22,7 @@ const USAGE: &str = "Usage:
   nex bind <source> <database> [--json]
   nex database <source> <sqlserver|postgresql> [--json]
   nex doctor [--json]
-  nex scan [--full] [--json]
+  nex scan [--full] [--jobs <n>] [--json]
   nex status [--json]
   nex impact [--base <snapshot>] [--depth <n>] [--json]";
 
@@ -54,7 +55,7 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
         (options.alias.is_some(), &["add"][..]),
         (options.database.is_some(), &["add"]),
         (options.allow_external, &["add", "relocate"]),
-        (options.full, &["scan"]),
+        (options.full || options.jobs.is_some(), &["scan"]),
         (
             options.base.is_some() || options.depth.is_some(),
             &["impact"],
@@ -148,16 +149,16 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
         }
         ("scan", []) => {
             let scan = if options.full { scan_full } else { scan };
-            let result = scan(&open()?, &nex_analyzers::registry()?)?;
+            let result = scan(&open()?, &registry(options.jobs.unwrap_or_default())?)?;
             report(json(&result), scanned(&result))
         }
         ("status", []) => {
-            let result = status(&open()?, &nex_analyzers::registry()?)?;
+            let result = status(&open()?, &registry(Jobs::default())?)?;
             report(json(&result), status_text(&result))
         }
         ("impact", []) => {
             let depth = options.depth.unwrap_or(usize::MAX);
-            let registry = nex_analyzers::registry()?;
+            let registry = registry(Jobs::default())?;
             let result = impact(&open()?, &registry, options.base, depth)?;
             report(json(&result), impact_text(&result))
         }
@@ -181,16 +182,18 @@ struct Options {
     full: bool,
     base: Option<i64>,
     depth: Option<usize>,
+    jobs: Option<Jobs>,
 }
 
 /// The value after an option that needs a number and can be used once.
 fn number<T: std::str::FromStr>(
     name: &str,
+    range: &str,
     slot: &mut Option<T>,
     value: Option<&OsString>,
 ) -> Result<()> {
     let value = value.and_then(|v| v.to_str()).and_then(|v| v.parse().ok());
-    let value = value.ok_or_else(|| usage(format!("{name} needs a number")))?;
+    let value = value.ok_or_else(|| usage(format!("{name} needs a number{range}")))?;
     match slot.replace(value) {
         Some(_) => Err(usage(format!("{name} can be used only once"))),
         None => Ok(()),
@@ -228,9 +231,12 @@ impl Options {
             } else if arg == "--full" {
                 options.full = true;
             } else if arg == "--base" {
-                number("--base", &mut options.base, args.next())?;
+                number("--base", "", &mut options.base, args.next())?;
             } else if arg == "--depth" {
-                number("--depth", &mut options.depth, args.next())?;
+                number("--depth", "", &mut options.depth, args.next())?;
+            } else if arg == "--jobs" {
+                let range = format!(" from 1 to {}", Jobs::MAX);
+                number("--jobs", &range, &mut options.jobs, args.next())?;
             } else if arg == "--allow-external" {
                 options.allow_external = true;
             } else if arg.to_string_lossy().starts_with('-') {

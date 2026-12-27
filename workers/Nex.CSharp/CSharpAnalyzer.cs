@@ -31,7 +31,7 @@ internal static class CSharpAnalyzer
         // A file can belong to several projects, so one thread handles all of them.
         var code = solution.Units.SelectMany(u => u.Files.Select(f => (File: f, Unit: u)))
             .GroupBy(x => x.File, x => x.Unit).ToList();
-        Parallel.Run(code.Count, i => Analyze(solution, code[i].Key, [.. code[i]], results));
+        Jobs.Run(code, file => Analyze(solution, file.Key, [.. file], results));
         new Dispatch(solution, results).Run();
         return files.Select(f => results[f].ToResult());
     }

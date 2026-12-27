@@ -10,6 +10,8 @@ namespace Nex.Worker;
 internal sealed record Request(
     string Type,
     int? Protocol,
+    int? Jobs,
+    int? Process,
     int? Count,
     int? Id,
     string? Language,
