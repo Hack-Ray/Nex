@@ -591,6 +591,15 @@ fn an_import_with_several_meanings_is_not_guessed() {
             "jobs/run.py:2 jobs.run.run ? ambiguous",
         ],
     );
+    // Both can be on the path.
+    expect(
+        &[
+            ("job/run.py", "from db import save\ndef f(): save()\n"),
+            ("db.py", db),
+            ("src/db.py", db),
+        ],
+        &["job/run.py:2 job.run.f ? ambiguous"],
+    );
     // A folder that need not be on the path, and names of libraries.
     expect(
         &[
@@ -678,6 +687,10 @@ fn calls_through_objects_and_what_may_run() {
             ],
         ),
         // Values that call each other come to an end.
+        (
+            "import lib\nx = lib.x\ny = []\ndef f():\n    global x, y\n    x = x.a or x.b(x) or x.c[0]\n    y = [y, (x, y), {'a': y}] or y[0]\n    return f\n",
+            &["8 f USES f"],
+        ),
         (
             "def a(x): return b(x)\ndef b(x): return a(x)\ndef c():\n    x = 'A'\n    while 1: x = x + x\n    return x\nX = [X]\n",
             &["1 a CALLS b", "2 b CALLS a"],
