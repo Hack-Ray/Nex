@@ -185,23 +185,45 @@ impl Text {
             "select", "insert", "update", "delete", "with", "call", "create", "alter", "drop",
             "truncate", "merge", "copy", "exec", "execute", "refresh",
         ];
-        let mut rest = self
-            .value
-            .trim_start_matches(|c: char| c.is_whitespace() || c == '(');
-        while let Some(comment) = rest.strip_prefix("--") {
-            rest = comment
-                .split_once('\n')
-                .map_or("", |(_, rest)| rest)
-                .trim_start();
+        let mut rest = self.value.as_str();
+        loop {
+            rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+            if let Some(comment) = rest.strip_prefix("--") {
+                rest = comment.split_once(['\r', '\n']).map_or("", |(_, tail)| tail);
+            } else if let Some(comment) = rest.strip_prefix("/*") {
+                let Some(tail) = after_block_comment(comment) else {
+                    return false;
+                };
+                rest = tail;
+            } else {
+                break;
+            }
         }
-        let end = rest
-            .find(|c: char| !c.is_ascii_alphabetic())
-            .unwrap_or(rest.len());
-        let spaced = rest[end..].starts_with(char::is_whitespace) || end == rest.len();
-        spaced
-            && FIRST
-                .iter()
-                .any(|word| rest[..end].eq_ignore_ascii_case(word))
+        let first = rest
+            .split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+            .next()
+            .unwrap_or_default();
+        FIRST.iter().any(|word| first.eq_ignore_ascii_case(word))
+    }
+}
+
+/// Both PostgreSQL and SQL Server allow nested block comments.
+fn after_block_comment(mut rest: &str) -> Option<&str> {
+    let mut depth = 1usize;
+    loop {
+        rest = &rest[rest.find(['/', '*'])?..];
+        if let Some(tail) = rest.strip_prefix("*/") {
+            depth -= 1;
+            if depth == 0 {
+                return Some(tail);
+            }
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix("/*") {
+            depth += 1;
+            rest = tail;
+        } else {
+            rest = &rest[1..];
+        }
     }
 }
 
