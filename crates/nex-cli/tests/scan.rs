@@ -376,7 +376,8 @@ fn sql_server_and_postgresql_do_not_mix() {
     sandbox.write("Client/own.sql", "SELECT Id FROM dbo.Orders");
     sandbox.ok(&["bind", "local", "pg"], worker);
     let report = sandbox.ok(&["scan"], worker);
-    let gap = "own.sql:1  ambiguous: dbo.Orders may be db::dbo.orders";
+    // Only the bound source is searched, and it has no SQL Server table.
+    let gap = "own.sql:1  not_found: dbo.Orders";
     assert!(report.contains(gap), "{report}");
     assert_eq!(refs("pg::dbo.orders"), postgres);
     sandbox.ok(&["bind", "local", "db"], worker);
