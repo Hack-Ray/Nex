@@ -54,10 +54,32 @@ def check(nex, old, new, root):
         "class Api { public void Save() {} public void 儲存() => Save(); }", encoding="utf-8")
     (root / "Use.cs").write_text(
         "class Use { void Go(Api a) { a.Save(); a.儲存(); } }", encoding="utf-8")
+    # Roslyn supplied these two assemblies to the old worker, overriding the
+    # net8.0 framework copies. Losing either turns an exact call into a gap.
+    (root / "Sample.csproj").write_text("""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="System.Reflection.Metadata" Version="9.0.0" />
+    <PackageReference Include="System.Collections.Immutable" Version="9.0.0" />
+  </ItemGroup>
+</Project>""")
+    (root / "Overloads.cs").write_text("""using System.Reflection.Metadata;
+using System.Collections.Frozen;
+class Example {
+    void Rank(TypeName name) => Save(name.GetArrayRank());
+    void Set() => Save(FrozenSet.Create<int>(new int[] {1, 2}));
+    void Save(int rank) {}
+    void Save(FrozenSet<int> values) {}
+    void Save(string name) {}
+}""")
     workers(old, "net8.0")
     run("init")
     expected = scan("--jobs", "1")
     assert b"READS" in expected[2]
+    saves = [dst for _, dst, kind, _, _ in expected[0]["edges"]
+             if kind == "CALLS" and "Example.Save(" in dst]
+    assert len(saves) == 2 and any("FrozenSet" in dst for dst in saves), saves
+    assert any(dst.endswith("Example.Save(System.Int32)") for dst in saves), saves
     assert scan(cached=True) == expected
 
     workers(new, "net10.0")

@@ -19,14 +19,22 @@
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.14.0" />
   </ItemGroup>
   <!-- What the analyzed code sees of .NET. It is part of the worker, so the results do not
-       depend on the .NET that runs it. These files hold only declarations. -->
+       depend on the .NET that runs it. Roslyn reads only their metadata. -->
   <PropertyGroup>
     <ReferenceVersion>8.0.34</ReferenceVersion>
+    <RoslynDependencyVersion>9.0.0</RoslynDependencyVersion>
     <ReferenceDirectory>$(NuGetPackageRoot)/microsoft.netcore.app.ref/$(ReferenceVersion)/ref/net8.0</ReferenceDirectory>
   </PropertyGroup>
   <ItemGroup>
     <PackageDownload Include="Microsoft.NETCore.App.Ref" Version="[$(ReferenceVersion)]" />
-    <EmbeddedResource Include="$(ReferenceDirectory)/*.dll"
+    <!-- In the net8.0 worker these two Roslyn dependencies took precedence over
+         the framework copies. They are data here, never loaded as executable code. -->
+    <PackageDownload Include="System.Collections.Immutable;System.Reflection.Metadata" Version="[$(RoslynDependencyVersion)]" />
+    <AnalysisReference Include="$(ReferenceDirectory)/*.dll"
+        Exclude="$(ReferenceDirectory)/System.Collections.Immutable.dll;$(ReferenceDirectory)/System.Reflection.Metadata.dll" />
+    <AnalysisReference Include="$(NuGetPackageRoot)/system.collections.immutable/$(RoslynDependencyVersion)/lib/net8.0/System.Collections.Immutable.dll" />
+    <AnalysisReference Include="$(NuGetPackageRoot)/system.reflection.metadata/$(RoslynDependencyVersion)/lib/net8.0/System.Reflection.Metadata.dll" />
+    <EmbeddedResource Include="@(AnalysisReference)"
         LogicalName="reference/%(Filename)" WithCulture="false" Visible="false" Condition="'$(NuGetPackageRoot)' != ''" />
   </ItemGroup>
   <!-- A glob with no matches would otherwise produce a worker unable to analyze C#. -->
