@@ -189,7 +189,9 @@ impl Text {
         loop {
             rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
             if let Some(comment) = rest.strip_prefix("--") {
-                rest = comment.split_once(['\r', '\n']).map_or("", |(_, tail)| tail);
+                rest = comment
+                    .split_once(['\r', '\n'])
+                    .map_or("", |(_, tail)| tail);
             } else if let Some(comment) = rest.strip_prefix("/*") {
                 let Some(tail) = after_block_comment(comment) else {
                     return false;
