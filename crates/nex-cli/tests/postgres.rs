@@ -355,6 +355,7 @@ fn set_local_without_begin_is_a_gap_only_if_it_matters() {
         "db/e.sql",
         "SET LOCAL search_path = app;\nCREATE TABLE made (id int);\nDELETE FROM made;\nALTER TABLE items ADD x int REFERENCES public.orders;\n",
     );
+    sandbox.write("db/f.sql", "SET LOCAL search_path = other;\nALTER TABLE customers ADD x int;\nSET search_path = app;\nSET LOCAL search_path TO DEFAULT;\nDELETE FROM items;\n");
     let gaps = sandbox.gaps();
     assert_eq!(
         gaps,
@@ -390,6 +391,7 @@ fn set_local_without_begin_is_a_gap_only_if_it_matters() {
         e.len() == 1 && e[0].starts_with(":2 unknown_schema: made "),
         "{e:?}"
     );
+    assert_eq!(of("f.sql"), [customers.replace(":3", ":2")]);
 
     let places = |name: &str| -> Vec<_> {
         let all = sandbox.relations(&["refs", name]).into_iter();
@@ -403,7 +405,10 @@ fn set_local_without_begin_is_a_gap_only_if_it_matters() {
         ),
         ("db::public.customers", &["c.sql:3", "d.sql:3"]),
         ("db::other.customers", &[]),
-        ("db::app.items", &["c.sql:4", "d.sql:4", "e.sql:4"]),
+        (
+            "db::app.items",
+            &["c.sql:4", "d.sql:4", "e.sql:4", "f.sql:5"],
+        ),
         ("db::app.made", &["e.sql:3"]),
     ] {
         let found = places(name);
