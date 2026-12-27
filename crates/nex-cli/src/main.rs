@@ -1,4 +1,5 @@
 mod commands;
+mod mcp;
 mod query;
 
 use nex_core::{printable, Analyzer, InitReport};
@@ -31,6 +32,15 @@ fn complain(error: impl std::fmt::Display) {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "mcp") {
+        return match mcp::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                complain(error);
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Some(command @ ("deps" | "refs" | "path" | "explain")) =
         args.first().and_then(|arg| arg.to_str())
     {

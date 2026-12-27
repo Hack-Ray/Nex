@@ -63,6 +63,13 @@ pub(crate) struct Paths {
     files: HashMap<String, HashSet<String>>,
     /// Sources inside of another one, by the ID of that one: their folders and IDs.
     nested: HashMap<String, Vec<(String, String)>>,
+    /// Added or relocated sources whose roots the snapshot does not expose.
+    possible_inner: Vec<String>,
+}
+
+pub(crate) enum Reassignment<'a> {
+    Known(&'a str),
+    Possible,
 }
 
 impl Paths {
@@ -90,6 +97,35 @@ impl Paths {
         Self {
             files: files.collect(),
             nested,
+            possible_inner: Vec::new(),
+        }
+    }
+
+    /// Snapshots record relative file names, not the source roots. Never infer
+    /// historical moves from today's workspace layout.
+    pub fn at_version(before: &Version, version: &Version) -> Self {
+        let possible_inner = version
+            .sources
+            .iter()
+            .filter(|source| {
+                !before
+                    .sources
+                    .iter()
+                    .any(|old| old.id == source.id && old.location == source.location)
+            })
+            .map(|source| source.id.clone())
+            .collect();
+        let mut files: HashMap<String, HashSet<String>> = HashMap::new();
+        for file in &version.files {
+            files
+                .entry(file.source.clone())
+                .or_default()
+                .insert(file.file.clone());
+        }
+        Self {
+            files,
+            nested: HashMap::new(),
+            possible_inner,
         }
     }
 
@@ -98,14 +134,25 @@ impl Paths {
     }
 
     /// The source inside of this one that has the file now, or may have it.
-    pub fn moved(&self, source: &str, file: &str) -> Option<&str> {
+    pub fn moved(&self, source: &str, file: &str) -> Option<Reassignment<'_>> {
+        // For example, src/sample.py could now be sample.py in the new
+        // source. A matching suffix cannot prove which folder it came from.
+        for inner in &self.possible_inner {
+            if inner != source
+                && file
+                    .match_indices('/')
+                    .any(|(i, _)| self.has(inner, &file[i + 1..]))
+            {
+                return Some(Reassignment::Possible);
+            }
+        }
         let mut nested = self.nested.get(source)?.iter();
         let (rest, id) =
             nested.find_map(|(folder, id)| Some((file.strip_prefix(&**folder)?, id)))?;
         let known = self.files.get(id);
         known
             .is_none_or(|all| all.contains(rest))
-            .then_some(id.as_str())
+            .then_some(Reassignment::Known(id))
     }
 }
 

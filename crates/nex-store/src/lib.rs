@@ -6,8 +6,9 @@ pub use graph::{fold_postgresql, DatabaseRules, Edge, Gap, Graph, Object, POSTGR
 pub use rusqlite::Error as StoreError;
 pub use snapshot::{latest, publish, publish_version, read};
 pub use version::{
-    history, is_damaged, is_temporary, latest_version, set_aside, snapshot, Analyses, DefinedAt,
-    FileVersion, Publication, Saved, Snapshot, SnapshotInfo, SourceVersion, Version, KEPT,
+    history, history_with_latest, is_damaged, is_temporary, latest_version, set_aside, snapshot,
+    Analyses, DefinedAt, FileVersion, Publication, Saved, Snapshot, SnapshotInfo, SourceVersion,
+    Version, KEPT,
 };
 
 use std::fs::{self, OpenOptions};
@@ -87,4 +88,9 @@ fn reuse(meta: fs::Metadata) -> io::Result<bool> {
         ));
     }
     Ok(false)
+}
+
+/// A read-only WAL connection can still need sidecar files.
+pub fn is_readonly(error: &StoreError) -> bool {
+    error.sqlite_error_code() == Some(rusqlite::ErrorCode::ReadOnly)
 }

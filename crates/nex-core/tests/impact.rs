@@ -3,7 +3,7 @@
 mod common;
 
 use common::Sandbox;
-use nex_core::impact::{impact, ImpactReport, Kind};
+use nex_core::impact::{impact, published_impact, ImpactReport, Kind};
 use std::fs;
 
 fn compare(sandbox: &Sandbox) -> ImpactReport {
@@ -114,6 +114,46 @@ fn an_earlier_snapshot_can_be_the_base_after_a_scan() {
     let new = Sandbox::shop("unscanned");
     let error = impact(&new.open(), &registry, None, 1).unwrap_err();
     assert_eq!(error.code, "not_scanned");
+}
+
+#[test]
+fn concurrent_publications_keep_the_previous_snapshot_paired_with_the_latest() {
+    let sandbox = Sandbox::shop("published");
+    sandbox.scan();
+    let workspace = sandbox.open();
+    let registry = sandbox.registry();
+    let check = || {
+        let (status, report) = published_impact(&workspace, &registry, None, 1).unwrap();
+        let latest = status.snapshot.unwrap().id;
+        assert_eq!(status.snapshots.last().unwrap().id, latest);
+        assert_eq!(report.base.id, (latest - 1).max(1));
+    };
+    check();
+
+    // Make every publication distinct and retain the entire history throughout
+    // the test, so that an in-flight read never loses its chosen snapshots.
+    let root = sandbox.root();
+    let writer = std::thread::spawn(move || {
+        let snapshot = nex_store::snapshot(&root, None).unwrap().unwrap();
+        let mut version = snapshot.version.unwrap();
+        for n in 2..=nex_store::KEPT {
+            version.fingerprint = format!("revision-{n}");
+            let publication = nex_store::Publication {
+                graph: &snapshot.graph,
+                version: Some(&version),
+                reused: &[],
+                analyses: &[],
+            };
+            nex_store::publish_version(&root, &publication, || false)
+                .unwrap()
+                .unwrap();
+        }
+    });
+    while !writer.is_finished() {
+        check();
+    }
+    writer.join().unwrap();
+    check();
 }
 
 #[test]
@@ -586,4 +626,12 @@ fn a_new_source_inside_of_another_deletes_nothing() {
     let now = status(&sandbox.open(), &sandbox.registry()).unwrap();
     let changed: Vec<_> = now.sources[2].changes.iter().map(|c| &*c.file).collect();
     assert_eq!(changed, ["more/old.sql"]);
+
+    // The published comparison must still distinguish an actual deletion from
+    // a file that could have been reassigned to the new nested source.
+    sandbox.scan();
+    let (_, published) =
+        published_impact(&sandbox.open(), &sandbox.registry(), None, usize::MAX).unwrap();
+    assert_eq!(changes(&published), changes(&report));
+    assert_eq!(published.sources[2].files, report.sources[2].files);
 }

@@ -93,6 +93,11 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    /// Use the exact publication checked by status, even if a scan finishes meanwhile.
+    pub fn graph_at(&self, id: i64) -> Result<crate::Graph> {
+        nex_store::read(self.root(), id).map_err(crate::status::unreadable)
+    }
+
     pub fn open(start: &Path) -> Result<Self> {
         Ok(Self {
             root: canonical(&crate::find_root(start)?)?,
