@@ -212,18 +212,19 @@ Unconfirmed:
 | 3 | local · checkout.submit | 呼叫 OrderService.save | checkout.py:5 |
 
 - **執行 SQL 的呼叫** psycopg 的 `execute`、`executemany`、`stream`、`copy`、`copy_expert`、`copy_from`、`copy_to`、`callproc`、`execute_values` 與 `execute_batch`；asyncpg 連線與連線池的 `execute`、`fetch`、`fetchrow`、`fetchval`、`executemany`、`prepare`、`cursor` 與 `copy_…`；SQLAlchemy 的 Engine、Connection、Session 與它們的 async 版本執行的 `text()` 和 `exec_driver_sql`。
-- **型別要能確認** 連線、cursor 等物件的型別取自 import、賦值、`with … as`、型別註記、函式回傳、屬性，以及呼叫端傳入的物件。看不出型別但像是執行 SQL 的呼叫列為 `unknown_command`，不會只憑 `execute` 這個名稱認定。自己類別的 `execute` 只算一般呼叫。
-- **SQL 文字** 可還原常數、三引號、串接、`+=`、`join`、`format`、`%`、f-string、`textwrap.dedent`、其他檔案的常數與 `psycopg.sql`。分支中的每種內容都分析。其他列為 `dynamic_sql`，內容由參數傳入的 helper 也是，缺口列在 helper 內。行號是原始檔的行號，文字來自其他檔案時指向執行它的那一行。
+- **型別要能確認** 連線、cursor 等物件的型別取自 import、賦值、`with … as`、型別註記、函式回傳、屬性，以及呼叫端傳入的物件。看不出型別但像是執行 SQL 的呼叫列為 `unknown_command`，不會只憑 `execute` 這個名稱認定。從資料庫物件的方法或屬性取得、而 nex 不認得的物件也是這樣處理。自己類別的 `execute` 只算一般呼叫。
+- **SQL 文字** 可還原常數、三引號、串接、`+=`、`join`、`format`、`%`、f-string、`textwrap.dedent`、其他檔案的常數與 `psycopg.sql`。分支中的每種內容都分析，組合時每種搭配都分析，因此可能包含執行時不會同時出現的搭配。其他列為 `dynamic_sql`，內容由參數傳入的 helper 也是，缺口列在 helper 內。行號是原始檔的行號，文字來自其他檔案時指向執行它的那一行。
+- **屬性的值** 類別屬性除了自己的值，也計入衍生類別與 mixin 的值、方法或 property 的覆寫、`setattr`，以及從外部的指定。dataclass 等以建構子設定的欄位、`Protocol` 的屬性，以及名稱不固定的 `setattr` 可能有看不到的值，因此已知的值照常分析，另外列一筆 `dynamic_sql`。沒有人改變的類別常數不會有缺口。
 - **參數** `%s`、`%(name)s` 與 `:name` 先換成資料庫接受的寫法再解析。不支援名稱放在參數中的寫法，它們在執行時也不會成功。
 - **資料庫種類** psycopg 與 asyncpg 一定是 PostgreSQL。SQLAlchemy 取自 URL 開頭，例如 `postgresql+psycopg://`。URL 來自環境變數等看不出種類時，來源綁定到 PostgreSQL 就視為 PostgreSQL，否則列為 `unknown_database_kind`。SQL Server 是未指定時的預設種類，不能當作證明，因此要在 URL 寫明 `mssql`。來源同樣要先用 `nex bind` 綁定資料庫。
 - **名稱** 函式與方法以來源資料夾算起的路徑命名，例如 `src.shop.orders.OrderService.save`，查詢接受名稱結尾。函式中的函式算在最外層的函式上，不在函式內的程式算在檔案上。
-- **關係** `CALLS` 是呼叫，也包含建構子、property、裝飾器與 `with` 的方法。`USES` 是把函式當作值傳遞。`MAY_CALL` 是衍生類別或符合 `Protocol` 的類別可能執行的方法，以及對象不只一種的呼叫。
+- **關係** `CALLS` 是呼叫，也包含建構子、property、裝飾器與 `with` 的方法。`USES` 是把函式當作值傳遞，也包含 FastAPI 的 `Depends` 與 `Security`，寫在預設值、`Annotated` 或它的別名中都可以。`MAY_CALL` 是衍生類別或符合 `Protocol` 的類別可能執行的方法，以及對象不只一種的呼叫。
 - **import** 依套件資料夾（`__init__.py`）、檔案所在與外層資料夾、它們的 `src`，再到其他來源尋找。可能是好幾個檔案，或只在不常見的位置找到時列為 `ambiguous`。`sys.path` 的修改不計入。
 - **看不出對象的呼叫** 專案中有同名函式時才列為 `unresolved_call`，每個函式一筆，用 `getattr`、`eval` 或 `exec` 執行的呼叫也是。專案定義了 `get` 這類常見名稱時，這種缺口會比較多。
-- **尚未支援 ORM** SQLAlchemy ORM 與 Core 組出的查詢，以及 Django 的查詢列為 `unsupported_database_call`，每個函式一筆。這些函式仍可能使用資料表，不能當作沒有依賴。model 的對應、關聯載入（例如 `order.items`）、以及只修改物件再 `commit` 的寫入，不會列出缺口。sqlite3、MySQL、pyodbc、pandas 與 Django 連線直接執行的 SQL 也列為 `unsupported_database_call`。
+- **尚未支援 ORM** SQLAlchemy ORM 與 Core 組出的查詢，以及 Django 的查詢列為 `unsupported_database_call`，每個函式一筆。這些函式仍可能使用資料表，不能當作沒有依賴。model 的對應、關聯載入（例如 `order.items`）、以及只修改物件再 `commit` 的寫入，不會列出缺口。sqlite3、MySQL、pyodbc、pandas 與 Django 連線直接執行的 SQL 也列為 `unsupported_database_call`。`DataFrame.to_sql` 看不出對象的型別，列為 `unknown_command`。
 - **虛擬環境** 含有 `pyvenv.cfg` 或 `conda-meta` 的資料夾，以及 `site-packages`、`dist-packages`、`__pypackages__`、`.tox`、`.nox` 與 `.eggs` 中的 Python 檔案不分析，計入 `skipped`。只憑 `venv` 這個名稱不會略過。其中的其他語言照常分析。
 - **語法錯誤** 以 Python 3 的語法解析，出錯時略過整個檔案，列為 `parse_error`，Python 2 的檔案也是。巢狀太深的檔案列為 `analysis_failed`。不影響其他檔案。
-- **未涵蓋** 以下不分析，也不會列為缺口：`.pyi`、`.ipynb`、樣板與設定檔中的 SQL、猴子補丁、框架依名稱或設定執行的函式、呼叫從參數收到的函式（傳入的地方有 `USES`）、運算子與 `len()` 等內建函式背後的特殊方法、在別的函式中加入清單的內容，以及分開執行的陳述式之間的暫存表與 `SET search_path`。
+- **未涵蓋** 以下不分析，也不會列為缺口：`.pyi`、`.ipynb`、樣板與設定檔中的 SQL、猴子補丁、框架依名稱或設定執行的函式、呼叫從參數收到的函式（傳入的地方有 `USES`）、`globals()[名稱]()`、用 `type(名稱, …)` 建立的類別、對型別不明的物件指定的屬性、運算子與 `len()` 等內建函式背後的特殊方法、在別的函式中加入清單的內容，以及分開執行的陳述式之間的暫存表與 `SET search_path`。
 
 #### 查詢
 

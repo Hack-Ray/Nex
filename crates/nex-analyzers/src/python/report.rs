@@ -1,7 +1,7 @@
 //! What the walks found, as results for each file.
 
-use super::solve::{Key, Project, State, Unit};
-use super::value::{Id, Ty, Value};
+use super::solve::{Project, State, Unit};
+use super::value::Id;
 use super::walk::Found;
 use nex_core::analysis::{Analysis, Definition, Finding, Fragment, Reference};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -161,61 +161,54 @@ fn overrides(project: &Project, state: &State) -> BTreeSet<(Id, Id)> {
             }
         }
     };
+    let methods = |class: Id, name: &str| index.classes[class].methods.get(name);
     let mut protocols = Vec::new();
-    // Every method of the class with the function that defines it.
-    let mut all = Vec::with_capacity(count);
     for class in 0..count {
         let order = state.order(class);
-        let mut methods: BTreeMap<&str, &[Id]> = BTreeMap::new();
-        for base in &order.classes {
-            for (name, ids) in &index.classes[*base].methods {
-                let winner = methods.entry(name).or_insert(ids);
-                if is_shared(name) {
-                    add(winner, ids);
+        // Those of a single base are the ones that the base itself has.
+        let new = if order.is_joined {
+            order.classes.len()
+        } else {
+            1
+        };
+        let mut seen = HashSet::new();
+        for (at, winner) in order.classes.iter().enumerate().take(new) {
+            for (name, ids) in &index.classes[*winner].methods {
+                if is_shared(name) && seen.insert(*name) {
+                    let covered = order.classes[at..].iter();
+                    covered
+                        .filter_map(|base| methods(*base, name))
+                        .for_each(|covered| add(ids, covered));
                 }
             }
         }
-        if is_protocol(state, class) {
+        if state.is_protocol(class) {
             protocols.push(class);
         }
-        all.push(methods);
     }
     let is_protocol: HashSet<_> = protocols.iter().copied().collect();
     for &protocol in &protocols {
-        let wanted: Vec<_> = all[protocol]
-            .iter()
-            .filter(|(name, _)| is_shared(name))
-            .collect();
-        if wanted.is_empty() {
-            continue;
+        let mut wanted: BTreeMap<&str, &[Id]> = BTreeMap::new();
+        for base in &state.order(protocol).classes {
+            let all = index.classes[*base].methods.iter();
+            for (name, ids) in all.filter(|(name, _)| is_shared(name)) {
+                wanted.entry(name).or_insert(ids);
+            }
         }
-        for class in (0..count).filter(|class| !is_protocol.contains(class)) {
-            if wanted
-                .iter()
-                .all(|(name, _)| all[class].contains_key(*name))
-            {
-                wanted
-                    .iter()
-                    .for_each(|(name, ids)| add(all[class][*name], ids));
+        let having = |name: &&str| state.having(name).into_iter().flatten();
+        let Some(rarest) = wanted.keys().min_by_key(|name| having(name).count()) else {
+            continue;
+        };
+        let classes = having(rarest).flat_map(|c| state.derived(*c).iter().chain([c]));
+        let classes: BTreeSet<_> = classes.filter(|c| !is_protocol.contains(c)).collect();
+        for class in classes {
+            let order = state.order(*class);
+            let winner = |name: &str| order.classes.iter().find_map(|c| methods(*c, name));
+            let winners: Option<Vec<_>> = wanted.keys().map(|name| winner(name)).collect();
+            for (winner, covered) in winners.iter().flatten().zip(wanted.values()) {
+                add(winner, covered);
             }
         }
     }
     found
-}
-
-/// Whether every class with the same methods is one of these.
-fn is_protocol(state: &State, class: Id) -> bool {
-    let bases = state
-        .get(Key::Bases(class))
-        .into_iter()
-        .flat_map(Value::iter);
-    let mut bases = bases.flat_map(|ty| match ty {
-        Ty::Tuple(all) => all.iter().flat_map(Value::iter).collect(),
-        _ => Vec::new(),
-    });
-    let names = ["typing.Protocol", "typing_extensions.Protocol"];
-    bases.any(|ty| match ty {
-        Ty::External(path) => names.contains(&path.trim_end_matches("[]")),
-        _ => false,
-    })
 }

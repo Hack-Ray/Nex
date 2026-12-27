@@ -1,7 +1,9 @@
 //! What a call runs in the project, and what it gives.
 
+use super::attributes::MAX_OTHERS;
 use super::eval;
-use super::libraries::{self, Does};
+use super::libraries;
+use super::modules::Import;
 use super::solve::Key;
 use super::strings;
 use super::text::Text;
@@ -19,7 +21,7 @@ pub struct Arguments<'a> {
     pub is_open: bool,
 }
 
-impl Arguments<'_> {
+impl<'a> Arguments<'a> {
     /// By its position or name.
     pub fn get(&self, (name, at): libraries::Argument) -> Option<(&Value, u32)> {
         let by_name = self.all.iter().find(|(n, ..)| *n == Some(name));
@@ -62,7 +64,7 @@ impl Arguments<'_> {
         self.all.is_empty() && !self.is_open
     }
 
-    pub fn values(&self) -> impl Iterator<Item = &(Option<&str>, Value, u32)> {
+    pub fn values(&self) -> impl Iterator<Item = &(Option<&'a str>, Value, u32)> {
         self.all.iter()
     }
 }
@@ -72,6 +74,21 @@ pub struct Call<'a> {
     /// The last name in front of the method, as in `self.cursor.execute()`.
     pub receiver: Option<&'a str>,
     pub line: u32,
+}
+
+/// A constant that is the name of an attribute. Reports show such names.
+fn constant_name(expr: &Expr) -> Option<&str> {
+    let text = expr.as_string_literal_expr()?;
+    let name = (!text.value.is_implicit_concatenated()).then(|| text.value.to_str())?;
+    let is_name = |c: char| c.is_alphanumeric() || c == '_';
+    let is_start = |c: char| is_name(c) && !c.is_numeric();
+    (name.starts_with(is_start) && name.chars().all(is_name)).then_some(name)
+}
+
+fn is_dependency(path: &str) -> bool {
+    let name = path.strip_prefix("fastapi.");
+    let name = name.map(|name| name.rsplit('.').next().unwrap_or_default());
+    matches!(name, Some("Depends" | "Security")) && !path.contains('(')
 }
 
 fn last_name(expr: &Expr) -> Option<&str> {
@@ -101,6 +118,14 @@ impl<'a> Walker<'_, 'a> {
         self.pass_classes(&callee, &arguments);
         self.pass_methods(&arguments);
         if let Expr::Attribute(method) = &*node.func {
+            match &*method.value {
+                // `self.__dict__.update(values)`
+                Expr::Attribute(all) if all.attr == *"__dict__" && method.attr == *"update" => {
+                    let object = self.eval(&all.value);
+                    self.forget_attributes(&object);
+                }
+                _ => {}
+            }
             self.fill(&callee, method, &arguments);
         }
         let builtin = callee.iter().find_map(|ty| match ty {
@@ -109,6 +134,9 @@ impl<'a> Walker<'_, 'a> {
         });
         if builtin.as_deref() == Some("getattr") {
             return self.get_attribute(node, &arguments, line);
+        }
+        if matches!(builtin.as_deref(), Some("setattr" | "object.__setattr__")) {
+            self.set_by_name(node, &arguments, line);
         }
         if callee.has(&Ty::External("typing.cast".into())) {
             if let Some(annotation) = node.arguments.args.first() {
@@ -160,8 +188,10 @@ impl<'a> Walker<'_, 'a> {
         }
         for (_, value, line) in arguments.values() {
             for ty in value.iter() {
-                let Ty::Class(class) = ty else { continue };
-                let made = self.find(*class, "__init__").unwrap_or_default();
+                let Ty::Class(class, own) = ty else {
+                    continue;
+                };
+                let made = self.find(*class, *own, "__init__").unwrap_or_default();
                 for ty in made.iter() {
                     if let Ty::Method(id, _) = ty {
                         self.refer(*id, "USES", *line);
@@ -226,13 +256,22 @@ impl<'a> Walker<'_, 'a> {
         line: u32,
     ) -> Value {
         let default = arguments.value("", 2);
-        let value = match node.arguments.args.get(1) {
-            Some(Expr::StringLiteral(name)) if !name.value.is_implicit_concatenated() => {
-                self.attribute(&arguments.first(), name.value.to_str(), line)
-            }
-            _ => Ty::Lost("getattr".into()).into(),
+        let value = match node.arguments.args.get(1).and_then(constant_name) {
+            Some(name) => self.attribute(&arguments.first(), name, line),
+            None => Ty::Lost("getattr".into()).into(),
         };
         value.or(default.unwrap_or_default())
+    }
+
+    /// `setattr(object, name, value)`, also the one of `object`.
+    fn set_by_name(&mut self, node: &'a ast::ExprCall, arguments: &Arguments, line: u32) {
+        let object = arguments.first();
+        let name = node.arguments.args.get(1).and_then(constant_name);
+        let value = arguments.value("", 2).unwrap_or_else(Value::unknown);
+        match name {
+            Some(name) => self.give_attribute(&object, name, value, line),
+            None => self.forget_attributes(&object),
+        }
     }
 
     /// Without arguments.
@@ -252,7 +291,7 @@ impl<'a> Walker<'_, 'a> {
                 let func = &index.funcs[*id];
                 Some((func.file, func.definition, false))
             }
-            Ty::Class(id) => Some((*id, 0, true)),
+            Ty::Class(id, _) => Some((*id, 0, true)),
             _ => None,
         };
         let targets: BTreeSet<_> = callee.iter().filter_map(target).collect();
@@ -267,11 +306,26 @@ impl<'a> Walker<'_, 'a> {
             _ => true,
         };
         let any_known = callee.iter().any(is_known);
-        callee.some().each(|ty| match ty {
+        // What a method gives that only another class can fill.
+        let mut empty = Value::default();
+        let value = callee.some().each(|ty| match ty {
             // One way explains the call.
             Ty::Bound(object, _) if any_known && **object == Ty::Unknown => Value::unknown(),
+            Ty::Method(id, _) if index.funcs[*id].is_stub() => {
+                let value = self.call_one(ty, kind, call);
+                if !value.is_blank() {
+                    return value;
+                }
+                empty = std::mem::take(&mut empty).or(value);
+                Value::default()
+            }
             _ => self.call_one(ty, kind, call),
-        })
+        });
+        if value.is_empty() {
+            empty
+        } else {
+            value
+        }
     }
 
     fn call_one(&mut self, ty: &Ty, kind: &'static str, call: &Call<'a>) -> Value {
@@ -286,11 +340,33 @@ impl<'a> Walker<'_, 'a> {
                 let kind = if receiver.maybe { "MAY_CALL" } else { kind };
                 self.refer(*id, kind, line);
                 self.pass(*id, receiver.is_bound, &call.arguments);
-                self.returned(*id, Some(receiver.class))
+                let mut value = self.returned(*id, Some((receiver.class, receiver.own)));
+                let others = self.overrides(*id, *receiver);
+                if !others.is_empty() && self.project.index.funcs[*id].is_stub() && value.is_blank()
+                {
+                    value = Value::default();
+                }
+                // The report shows that these can run.
+                if others.len() > MAX_OTHERS {
+                    value.add(Ty::Unknown);
+                }
+                for ty in &others {
+                    if let Ty::Method(id, receiver) = ty {
+                        self.pass(*id, receiver.is_bound, &call.arguments);
+                        let more = self.returned(*id, Some((receiver.class, receiver.own)));
+                        value = value.or(more);
+                    }
+                }
+                match receiver.own != Own::Exact && self.state.is_protocol(receiver.class) {
+                    true => value.incomplete(),
+                    false => value,
+                }
             }
-            Ty::Class(class) => {
+            Ty::Class(class, own) => {
+                let mut has_constructor = false;
                 for name in ["__new__", "__init__", "__post_init__"] {
-                    let made = self.find(*class, name).unwrap_or_default();
+                    let made = self.find(*class, *own, name).unwrap_or_default();
+                    has_constructor |= name == "__init__" && !made.is_empty();
                     for ty in made.iter() {
                         if let Ty::Method(id, _) = ty {
                             self.refer(*id, kind, line);
@@ -298,9 +374,12 @@ impl<'a> Walker<'_, 'a> {
                         }
                     }
                 }
-                Ty::Instance(*class, Own::No).into()
+                if !has_constructor {
+                    self.set_fields(*class, &call.arguments);
+                }
+                Ty::Instance(*class, *own).into()
             }
-            Ty::Instance(class, _) => match self.find(*class, "__call__") {
+            Ty::Instance(class, own) => match self.find(*class, *own, "__call__") {
                 Some(method) => self.call(&method, call),
                 None => Value::unknown(),
             },
@@ -326,6 +405,7 @@ impl<'a> Walker<'_, 'a> {
                 self.report("ambiguous", detail.to_string(), line);
                 Value::unknown()
             }
+            Ty::Other => Value::other(),
             _ => Value::unknown(),
         }
     }
@@ -351,7 +431,7 @@ impl<'a> Walker<'_, 'a> {
                         .map(|p| p.as_str())
                 }
             };
-            let is_object = |ty: &&Ty| matches!(ty, Ty::Db(_) | Ty::Instance(..) | Ty::Class(_));
+            let is_object = |ty: &&Ty| matches!(ty, Ty::Db(_) | Ty::Instance(..) | Ty::Class(..));
             let objects: Value = value.iter().filter(is_object).cloned().collect();
             if let Some(name) = name.filter(|_| !objects.is_empty()) {
                 self.give(Key::Parameter(id, name), objects.seen_from(None));
@@ -359,18 +439,14 @@ impl<'a> Walker<'_, 'a> {
         }
     }
 
-    fn returned(&mut self, id: Id, class: Option<Id>) -> Value {
-        self.read(Key::Return(id)).seen_from(class)
+    fn returned(&mut self, id: Id, receiver: Option<(Id, Own)>) -> Value {
+        self.read(Key::Return(id)).seen_from(receiver)
     }
 
     fn call_bound(&mut self, object: &Ty, name: &str, call: &Call<'a>) -> Value {
         let arguments = &call.arguments;
         match object {
-            Ty::Db(db) => match db.method(name) {
-                Does::Gives(db) => db.into(),
-                Does::Stays => object.clone().into(),
-                does => self.run_method(db, name, does, call),
-            },
+            Ty::Db(db) => self.run_method(db, name, db.method(name), call),
             Ty::Text(text) => match name {
                 "format" | "format_map" => {
                     let positions = arguments.positions();
@@ -388,7 +464,7 @@ impl<'a> Walker<'_, 'a> {
                         *value = self.placed_all(value, call.line);
                     }
                     let positions = (!arguments.is_open).then_some(&*positions);
-                    strings::format(text, positions, Some(&named)).into()
+                    strings::format(text, positions, Some(&named))
                 }
                 "join" => arguments.first().each(|parts| strings::join(text, parts)),
                 _ => strings::method(text, name, &arguments.positions()),
@@ -423,6 +499,10 @@ impl<'a> Walker<'_, 'a> {
                 "keys" => Value::other().many(),
                 _ => Value::other(),
             },
+            Ty::Instance(..) => {
+                self.replace(&object.clone().into(), arguments);
+                object.clone().into()
+            }
             _ => {
                 self.call_unknown(name, call);
                 Value::unknown()
@@ -431,7 +511,7 @@ impl<'a> Walker<'_, 'a> {
     }
 
     /// Nothing shows what the object is.
-    fn call_unknown(&mut self, name: &str, call: &Call<'a>) {
+    pub fn call_unknown(&mut self, name: &str, call: &Call<'a>) {
         if self.looks_like_sql(name, call) {
             let detail = match call.receiver {
                 Some(receiver) => {
@@ -442,6 +522,62 @@ impl<'a> Walker<'_, 'a> {
             self.report("unknown_command", detail, call.line);
         } else if self.project.index.known.contains(name) && !name.starts_with("__") {
             self.unresolved(name, call.line);
+        }
+    }
+
+    /// `Depends(f)` of FastAPI gives what the function does, and leads to it.
+    fn dependency(&mut self, call: &Call<'a>) -> Value {
+        let Some(given) = call.arguments.value("dependency", 0) else {
+            // It is the type of the parameter.
+            return Value::other().alias(BTreeSet::new());
+        };
+        let mut called = BTreeSet::new();
+        let value = given.each(|ty| {
+            let (class, own, name) = match ty {
+                Ty::Function(id) | Ty::Method(id, _) => {
+                    called.insert(*id);
+                    return self.returned(*id, None);
+                }
+                Ty::Class(class, own) => (*class, *own, "__init__"),
+                Ty::Instance(class, own) => (*class, *own, "__call__"),
+                _ => return Value::unknown(),
+            };
+            let methods = self.find(class, own, name).unwrap_or_default();
+            let given = methods.each(|ty| {
+                let Ty::Method(id, _) = ty else {
+                    return Value::unknown();
+                };
+                called.insert(*id);
+                self.refer(*id, "USES", call.line);
+                self.returned(*id, None)
+            });
+            match ty {
+                Ty::Class(..) => Ty::Instance(class, own).into(),
+                _ => given,
+            }
+        });
+        let value = value.each(|ty| match ty {
+            Ty::Many(all) => (**all).clone(),
+            other => other.clone().into(),
+        });
+        value.alias(called)
+    }
+
+    /// What a function without arguments returns, or an object of a class.
+    fn made_by(&mut self, factory: &Value) -> Value {
+        factory.each(|ty| match ty {
+            Ty::Function(id) | Ty::Method(id, _) => self.returned(*id, None),
+            Ty::Lambda(value) => (**value).clone(),
+            other => self.meaning(&other.clone().into()),
+        })
+    }
+
+    /// A copy of the object with other values.
+    fn replace(&mut self, object: &Value, arguments: &Arguments<'a>) {
+        for ty in object.iter() {
+            if let Ty::Instance(class, _) = ty {
+                self.set_fields(*class, arguments);
+            }
         }
     }
 
@@ -462,9 +598,13 @@ impl<'a> Walker<'_, 'a> {
             | "asyncio.ensure_future"
             | "copy.copy"
             | "copy.deepcopy"
-            | "dataclasses.replace"
             | "functools.partial"
             | "functools.partialmethod" => return first(),
+            "dataclasses.replace" | "copy.replace" | "attr.evolve" | "attrs.evolve" => {
+                let object = first();
+                self.replace(&object, arguments);
+                return object;
+            }
             "asyncio.gather" => return Value::tuple(arguments.positions()),
             "contextlib.closing" | "contextlib.aclosing" | "contextlib.nullcontext" => {
                 return first().context();
@@ -475,33 +615,34 @@ impl<'a> Walker<'_, 'a> {
                     _ => Text::unknown().into(),
                 });
             }
-            "dataclasses.field" => {
-                let made = arguments.value("default_factory", usize::MAX);
-                let made = made.map(|value| self.meaning(&value));
-                let default = arguments.value("default", usize::MAX);
+            "dataclasses.field"
+            | "pydantic.Field"
+            | "pydantic.fields.Field"
+            | "sqlmodel.Field"
+            | "attr.ib"
+            | "attr.attrib"
+            | "attr.field"
+            | "attrs.field"
+            | "msgspec.field" => {
+                let names = ["default_factory", "factory"];
+                let made = names.iter().find_map(|n| arguments.value(n, usize::MAX));
+                let made = made.map(|value| self.made_by(&value));
+                let default = arguments.value("default", 0);
                 return made.or(default).unwrap_or_else(Value::unknown);
             }
-            "fastapi.Depends" | "fastapi.Security" | "fastapi.params.Depends" => {
-                let given = first().each(|ty| match ty {
-                    Ty::Function(id) => self.returned(*id, None),
-                    Ty::Class(class) => Ty::Instance(*class, Own::No).into(),
-                    _ => Value::unknown(),
-                });
-                return given.each(|ty| match ty {
-                    Ty::Many(all) => (**all).clone(),
-                    other => other.clone().into(),
-                });
+            "typing.TypeAliasType" | "typing_extensions.TypeAliasType" => {
+                return arguments.first_of("value", 1);
             }
+            _ if is_dependency(path) => return self.dependency(call),
             "importlib.import_module" => {
                 let name = arguments
                     .value("name", 0)
                     .and_then(|name| self.constant(&name));
-                return match name.filter(|name| !name.starts_with('.')) {
-                    Some(name) => {
-                        let found = self.project.import(self.file, 0, &name);
-                        self.imported(found, &name, 0)
-                    }
-                    None => Ty::Lost("import_module".into()).into(),
+                let found = name.filter(|name| !name.starts_with('.'));
+                let found = found.map(|name| (self.project.import(self.file, 0, &name), name));
+                return match found {
+                    None | Some((Import::Missing, _)) => Ty::Lost("import_module".into()).into(),
+                    Some((found, name)) => self.imported(found, &name, 0),
                 };
             }
             _ if path.ends_with(".run_until_complete") => return first(),
@@ -537,6 +678,8 @@ impl<'a> Walker<'_, 'a> {
                     self.placed(shown, call.line)
                 }
             },
+            "staticmethod" | "classmethod" => first,
+            "property" => Value::unknown(),
             "list" | "tuple" if arguments.is_empty() => Value::tuple(Vec::new()),
             "list" | "tuple" if first.iter().all(|ty| matches!(ty, Ty::Tuple(_))) => first,
             "list" | "tuple" | "set" | "frozenset" | "sorted" | "reversed" | "iter" | "aiter"
@@ -585,7 +728,7 @@ impl<'a> Walker<'_, 'a> {
                 }
             },
             "type" => first.each(|ty| match ty {
-                Ty::Instance(class, _) => Ty::Class(*class).into(),
+                Ty::Instance(class, own) => Ty::Class(*class, *own).into(),
                 _ => Value::unknown(),
             }),
             // This runs code that nobody sees.

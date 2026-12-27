@@ -313,6 +313,327 @@ fn a_caller_that_passes_an_object_shows_the_type_of_a_parameter() {
     ]);
 }
 
+// ---- Values that other code can replace -------------------------------------------
+
+#[test]
+fn a_derived_class_can_have_another_text() {
+    cases(&[
+        // Attributes of the class, of its objects and those that other code sets. A derived class hides what its base has, and an object of a known class has nothing of a derived one.
+        (
+            "import psycopg; c = psycopg.connect()\nclass Base:\n    table = 'a'\n    def run(self): c.execute(f'A {self.table}')\n    @classmethod\n    def make(cls): c.execute(f'B {cls.table}')\nclass One(Base):\n    table = 'b'\n    def own(self): c.execute(f'C {self.table} {type(self).table} {self.__class__.table}')\nclass Two(One):\n    def __init__(self): self.table = 'c'\ndef f(): c.execute(f'D {Base.table} {Base().table}')\n",
+            &["4 Base.run postgresql: A a", "4 Base.run postgresql: A b", "4 Base.run postgresql: A c", "6 Base.make postgresql: B a", "6 Base.make postgresql: B b", "6 Base.make postgresql: B c", "9 One.own postgresql: C b b b", "9 One.own postgresql: C b b c", "9 One.own postgresql: C b c b", "9 One.own postgresql: C b c c", "9 One.own postgresql: C c b b", "9 One.own postgresql: C c b c", "9 One.own postgresql: C c c b", "9 One.own postgresql: C c c c", "12 f postgresql: D a a"],
+        ),
+        (
+            "import psycopg; c = psycopg.connect()\nclass Base:\n    table = ''\n    none = None\n    def run(self):\n        c.execute(f'A {self.table}.')\n        c.execute(f'B {self.none}')\nclass One(Base):\n    table = 'b'\n    none = 'c'\n",
+            &["6 Base.run postgresql: A .", "6 Base.run postgresql: A b.", "7 Base.run postgresql: B c"],
+        ),
+        (
+            "import psycopg; c = psycopg.connect()\nclass Base: table = 'a'\ndef f(b: Base): c.execute(f'A {b.table}')\ndef g():\n    b = Base()\n    b.table = 'b'\ndef h(b: Base): setattr(b, 'table', 'c')\ndef i(b: Base): object.__setattr__(b, 'table', 'd')\n",
+            &["3 f postgresql: A a", "3 f postgresql: A b", "3 f postgresql: A c", "3 f postgresql: A d"],
+        ),
+        // Methods and properties, also when only one of the classes has one.
+        (
+            "import psycopg; c = psycopg.connect()\nclass Base:\n    b = 'b'\n    def a(self): return 'a'\n    @property\n    def c(self): return 'c'\n    def run(self): c.execute(f'A {self.a()} {self.b} {self.c}')\nclass One(Base):\n    c = 'z'\n    def a(self): return 'x'\n    @property\n    def b(self): return 'y'\n",
+            &["7 Base.run CALLS Base.a", "7 Base.run CALLS Base.c", "7 Base.run MAY_CALL One.b", "7 Base.run postgresql: A a b c", "7 Base.run postgresql: A a b z", "7 Base.run postgresql: A a y c", "7 Base.run postgresql: A a y z", "7 Base.run postgresql: A x b c", "7 Base.run postgresql: A x b z", "7 Base.run postgresql: A x y c", "7 Base.run postgresql: A x y z", "10 Base.a MAY_CALL One.a"],
+        ),
+        // A class next to it in a derived class has the attribute, and `super()` looks there too.
+        (
+            "import psycopg; c = psycopg.connect()\nclass Mixin:\n    def run(self):\n        c.execute(f'A {self.table} {self.where()}')\n        super().save()\nclass Orders:\n    table = 'a'\n    def save(self): pass\nclass Never:\n    def where(self): raise NotImplementedError()\nclass Repo(Mixin, Orders, Never):\n    def where(self): return 'w'\n    def sup(self): c.execute(f'B {super().table}')\n",
+            &["4 Mixin.run MAY_CALL Never.where", "4 Mixin.run MAY_CALL Repo.where", "4 Mixin.run postgresql: A a w", "5 Mixin.run MAY_CALL Orders.save", "12 Never.where MAY_CALL Repo.where", "13 Repo.sup postgresql: B a"],
+        ),
+        // What the base does not say itself is no other possibility.
+        (
+            "from abc import ABC, abstractmethod\nimport psycopg; c = psycopg.connect()\nclass Base(ABC):\n    table: str\n    @abstractmethod\n    def name(self) -> str: ...\n    @property\n    def more(self): raise NotImplementedError()\n    def run(self): c.execute(f'A {self.table} {self.name()} {self.more}')\nclass One(Base):\n    table = 'a'\n    more = 'c'\n    def name(self): return 'b'\n",
+            &["9 Base.run CALLS Base.more", "9 Base.run CALLS Base.name", "9 Base.run postgresql: A a b c", "13 Base.name MAY_CALL One.name"],
+        ),
+        // The arguments reach the method that runs.
+        (
+            "import psycopg; c = psycopg.connect()\nclass Base:\n    def run(self): self.save(psycopg.connect())\n    def save(self, conn): pass\nclass One(Base):\n    def save(self, conn): conn.execute('A 1')\n",
+            &["3 Base.run CALLS Base.save", "6 Base.save MAY_CALL One.save", "6 One.save postgresql: A 1"],
+        ),
+    ]);
+}
+
+#[test]
+fn a_text_that_nobody_shows_is_a_gap_next_to_the_known_ones() {
+    cases(&[
+        // Constructors that the project does not define set fields.
+        (
+            "from dataclasses import dataclass, field, replace\nfrom typing import ClassVar\nimport psycopg; c = psycopg.connect()\n@dataclass\nclass Q:\n    sql: str = 'A 1'\n    more: str = field(default_factory=lambda: 'B 1')\n    fixed: ClassVar[str] = 'C 1'\n    own: str = field(default='D 1', init=False)\n    plain = 'E 1'\ndef f(q: Q):\n    c.execute(Q(sql='A 2').sql)\n    c.execute(q.more)\n    c.execute(q.fixed); c.execute(q.own); c.execute(q.plain)\n    replace(q, sql='A 3')\n",
+            &["6 f postgresql: A 1", "7 f postgresql: B 1", "8 f postgresql: C 1", "9 f postgresql: D 1", "10 f postgresql: E 1", "12 f ? dynamic_sql", "12 f postgresql: A 2", "13 f ? dynamic_sql", "14 f ? dynamic_sql", "15 f postgresql: A 3"],
+        ),
+        (
+            "import attr, attrs, pydantic\nfrom typing import NamedTuple\nimport psycopg; c = psycopg.connect()\nclass A(pydantic.BaseModel):\n    sql: str = pydantic.Field('A 1')\nclass B(NamedTuple):\n    sql: str = 'B 1'\n@attr.s\nclass C: sql = attr.ib(default='C 1')\n@attrs.define\nclass D: sql: str = 'D 1'\nclass E(A): pass\ndef f(a: A, b: B, d: C, e: D):\n    c.execute(a.model_copy(update={'sql': x}).sql)\n    c.execute(b._replace(sql='B 2').sql)\n    c.execute(d.sql)\n    c.execute(e.sql)\n    c.execute(E(sql='A 2').sql)\n",
+            &["5 f postgresql: A 1", "7 f postgresql: B 1", "9 f postgresql: C 1", "11 f postgresql: D 1", "14 f ? dynamic_sql", "15 f ? dynamic_sql", "15 f postgresql: B 2", "16 f ? dynamic_sql", "17 f ? dynamic_sql", "18 f ? dynamic_sql", "18 f postgresql: A 2"],
+        ),
+        // Any class can stand for a protocol, and a name need not be constant.
+        (
+            "from typing import Protocol\nimport psycopg; c = psycopg.connect()\nclass P(Protocol):\n    table: str = 'a'\n    def sql(self): return 'B 1'\ndef f(p: P):\n    c.execute(f'A {p.table}')\n    c.execute(p.sql())\nclass Q:\n    table = 'a'\n    def __init__(self, **all):\n        for k, v in all.items(): setattr(self, k, v)\n    def run(self): c.execute(f'C {self.table}')\nclass R:\n    table = 'a'\n    def __init__(self, **all): self.__dict__.update(all)\n    def run(self): c.execute(f'D {self.table}')\n",
+            &["5 f postgresql: B 1", "7 f ? dynamic_sql", "7 f postgresql: A a", "8 f ? dynamic_sql", "8 f CALLS P.sql", "13 Q.run ? dynamic_sql", "13 Q.run postgresql: C a", "17 R.run ? dynamic_sql", "17 R.run postgresql: D a"],
+        ),
+        (
+            "import psycopg; c = psycopg.connect()\nclass Q:\n    def __init__(self, table='a'): self.table = table\n    def run(self): c.execute(f'A {self.table}')\nclass R(Q):\n    def __init__(self): super().__init__('b')\ndef f(table: str = 'a'): c.execute(f'B {table}')\n",
+            &["4 Q.run ? dynamic_sql", "4 Q.run postgresql: A a", "6 R.__init__ CALLS Q.__init__", "7 f ? dynamic_sql", "7 f postgresql: B a"],
+        ),
+        // Objects that a constructor gets, and one text for each row.
+        (
+            "from dataclasses import dataclass\nimport psycopg; c = psycopg.connect()\n@dataclass\nclass Job:\n    conn: object\n    sql: str\n    def run(self): self.conn.execute(self.sql)\nfor job in [Job(c, 'A 1'), Job(conn=c, sql='A 2')]: job.run()\n",
+            &["7 Job.run ? dynamic_sql", "8 - CALLS Job.run", "8 Job.run postgresql: A 1", "8 Job.run postgresql: A 2"],
+        ),
+    ]);
+}
+
+#[test]
+fn every_known_text_goes_into_a_format() {
+    cases(&[
+        (
+            "from psycopg import sql\nimport psycopg; c = psycopg.connect()\ndef f(x):\n    t = 'a' if x else 'b'\n    c.execute('A %s' % t); c.execute('B %s %s' % (t, 'c')); c.execute('C %(t)s' % {'t': t})\n    c.execute('D {}'.format(t)); c.execute('E {t} {t}'.format(t=t))\n    c.execute(sql.SQL('F {}').format(sql.Identifier('s', t)))\n    t = t if x else x\n    c.execute('G {}'.format(t))\n",
+            &["5 f postgresql: A a", "5 f postgresql: A b", "5 f postgresql: B a c", "5 f postgresql: B b c", "5 f postgresql: C a", "5 f postgresql: C b", "6 f postgresql: D a", "6 f postgresql: D b", "6 f postgresql: E a a", "6 f postgresql: E a b", "6 f postgresql: E b a", "6 f postgresql: E b b", "7 f postgresql: F \"s\".\"a\"", "7 f postgresql: F \"s\".\"b\"", "9 f ? dynamic_sql", "9 f postgresql: G a", "9 f postgresql: G b"],
+        ),
+        // So does the text of a member.
+        (
+            "from enum import Enum\nimport psycopg; c = psycopg.connect()\nclass Sql(Enum): LOAD = 'A 1'\nc.execute(Sql.LOAD.value)\n",
+            &["3 - postgresql: A 1"],
+        ),
+        // These are SQL whoever gets them.
+        (
+            "def f(cur, x):\n    cur.copy('COPY orders FROM STDIN')\n    cur.copy_from(x, 'orders')\n    x.go('TRUNCATE orders')\n    x.go('Copy that')\n    x.copy()\n",
+            &["2 f ? unknown_command", "3 f ? unknown_command", "4 f ? unknown_command"],
+        ),
+    ]);
+}
+
+#[test]
+fn constants_of_a_class_are_no_gap() {
+    cases(&[
+        (
+            "import enum\nfrom typing import Final, Generic, TypeVar\nT = TypeVar('T')\nimport psycopg; c = psycopg.connect()\nclass A:\n    ONE = 'A 1'\n    TWO: str = 'A 2'\n    LAST: Final = 'A 3'\nclass B(Generic[T]):\n    one: str = 'B 1'\n    def run(self): c.execute(self.one)\nclass C(B[int]): two = 'B 2'\ndef f(a: A, b: C):\n    c.execute(A.ONE); c.execute(a.TWO); c.execute(A.LAST)\n    c.execute(b.one); c.execute(C().two)\n",
+            &["6 f postgresql: A 1", "7 f postgresql: A 2", "8 f postgresql: A 3", "10 B.run postgresql: B 1", "10 f postgresql: B 1", "12 f postgresql: B 2"],
+        ),
+    ]);
+}
+
+#[test]
+fn code_that_may_run_after_an_exception_counts() {
+    cases(&[
+        // A `with` can hide one.
+        (
+            "import psycopg; c = psycopg.connect()\nfrom contextlib import suppress\ndef f(d):\n    with suppress(KeyError):\n        return d['x']\n    c.execute('A 1')\ndef g():\n    with c.transaction():\n        raise psycopg.Rollback()\n    c.execute('A 2')\nasync def h(lock):\n    async with lock:\n        if 1: return 'b'\n        else: return 'b'\n    c.execute('A 3')\n",
+            &["6 f postgresql: A 1", "10 g postgresql: A 2", "15 h postgresql: A 3"],
+        ),
+        (
+            "import psycopg; c = psycopg.connect()\nfrom contextlib import suppress\ndef f():\n    sql = 'A 1'\n    with suppress(E):\n        go()\n        sql = 'A 2'\n    c.execute(sql)\ndef g(x):\n    sql = 'B 1'\n    try:\n        if x:\n            sql = 'B 2'\n            raise E\n    except E: c.execute(sql)\ndef h():\n    sql = 'C 1'\n    try:\n        go()\n        sql = 'C 2'\n    except E:\n        sql = 'C 3'\n        raise\n    finally: c.execute(sql)\n    c.execute(sql + ' D')\n",
+            &["4 f postgresql: A 1", "7 f postgresql: A 2", "10 g postgresql: B 1", "13 g postgresql: B 2", "17 h postgresql: C 1", "20 h postgresql: C 2", "20 h postgresql: C 2 D", "22 h postgresql: C 3"],
+        ),
+        // Neither a connection nor a file hides one, and nothing is returned after this `with`.
+        (
+            "import psycopg; c = psycopg.connect()\ndef f(lock):\n    with lock: return 'a'\ndef g():\n    sql = 'A 1'\n    with c.cursor(): sql = f'A {f(1)}'\n    c.execute(sql)\n",
+            &["6 g CALLS f", "6 g postgresql: A a"],
+        ),
+        (
+            "import psycopg; c = psycopg.connect()\ndef f(x):\n    try: return x\n    finally: c.execute('A 1')\n    c.execute('never')\ndef g(x):\n    match x:\n        case 1: return\n        case 2: raise E\n    c.execute('A 2')\n",
+            &["4 f postgresql: A 1", "10 g postgresql: A 2"],
+        ),
+    ]);
+}
+
+#[test]
+fn a_loop_can_end_early() {
+    cases(&[
+        (
+            "import psycopg; c = psycopg.connect()\ndef f(all):\n    for x in all:\n        if x: break\n    else: raise E\n    c.execute('A 1')\ndef g(all):\n    for x in all:\n        if x:\n            sql = 'B 1'\n            break\n        sql = 'B 2'\n    c.execute(sql)\ndef h():\n    while True:\n        if x:\n            sql = 'C 1'\n            continue\n        sql = 'C 2'\n        break\n    c.execute(sql)\ndef i(all):\n    for x in all: pass\n    else: return\n    c.execute('never')\n",
+            &["6 f postgresql: A 1", "10 g postgresql: B 1", "12 g postgresql: B 2", "17 h postgresql: C 1", "19 h postgresql: C 2"],
+        ),
+    ]);
+}
+
+#[test]
+fn a_test_rules_out_empty_texts_and_lists() {
+    cases(&[
+        (
+            "import psycopg; c = psycopg.connect()\ndef f(a, b):\n    parts = []\n    sql = 'A 1'\n    if a: parts.append('x')\n    if b: parts.append('y')\n    if parts: sql += ' WHERE ' + ' AND '.join(parts)\n    c.execute(sql)\n    c.execute('B 1' + (' WHERE ' + ' AND '.join(parts) if parts else ''))\n    if not parts: return\n    c.execute('C ' + ' '.join(parts))\n",
+            &["4 f postgresql: A 1", "4 f postgresql: A 1 WHERE x", "4 f postgresql: A 1 WHERE x AND y", "4 f postgresql: A 1 WHERE y", "9 f postgresql: B 1", "9 f postgresql: B 1 WHERE x", "9 f postgresql: B 1 WHERE x AND y", "9 f postgresql: B 1 WHERE y", "11 f postgresql: C x", "11 f postgresql: C x y", "11 f postgresql: C y"],
+        ),
+    ]);
+}
+
+#[test]
+fn objects_that_lead_to_a_database() {
+    cases(&[
+        (
+            "import asyncpg, psycopg\nclass Conn(psycopg.Connection):\n    def own(self): self.execute('A 1')\nasync def f(pool: asyncpg.Pool):\n    c = await pool.acquire().__aenter__()\n    await c.execute('A 2')\ndef g():\n    with Conn.connect('') as c:\n        c.execute('A 3')\n        c.own()\n    with psycopg.Connection.connect('').__enter__() as c, c.transaction() as tx:\n        tx.connection.execute('A 4')\n",
+            &["3 Conn.own postgresql: A 1", "6 f postgresql: A 2", "9 g postgresql: A 3", "10 g CALLS Conn.own", "12 g postgresql: A 4"],
+        ),
+        (
+            "from sqlalchemy import create_engine, text, select\nfrom sqlalchemy.orm import Session, scoped_session, sessionmaker\ne = create_engine('postgresql://')\ndef f(s: Session):\n    with s.begin_nested() as n:\n        n.session.execute(text('A 1'))\n        n.connection().execute(text('A 2'))\n    with e.connect() as c:\n        c.begin().connection.execute(text('A 3'))\n        c.connection.cursor().execute('A 4')\n        c.engine.connect().execute(text('A 5'))\n    e.raw_connection().driver_connection.cursor().execute('A 6')\n    all = scoped_session(sessionmaker(e))\n    all.registry().execute(text('A 7'))\n    all.session_factory().execute(text('A 8'))\n",
+            &["6 f bound: A 1", "7 f bound: A 2", "9 f postgresql: A 3", "10 f postgresql: A 4", "11 f postgresql: A 5", "12 f postgresql: A 6", "14 f postgresql: A 7", "15 f postgresql: A 8"],
+        ),
+        // Whatever else such an object has can run SQL.
+        (
+            "from sqlalchemy import create_engine, text, select\nfrom sqlalchemy.orm import Session, scoped_session, sessionmaker\nimport psycopg\ndef f(s: Session, c: psycopg.Connection):\n    s.other.execute('SELECT 1')\n    c.other().execute('SELECT 2')\n    c.run('DELETE FROM orders')\n    r = create_engine(x).raw_connection()\n    r.cursor().execute('SELECT 3')\n",
+            &["5 f ? unknown_command", "6 f ? unknown_command", "7 f ? unknown_command", "9 f ? unknown_command"],
+        ),
+        // But not what is only data.
+        (
+            "from sqlalchemy import create_engine, text, select\nfrom sqlalchemy.orm import Session, scoped_session, sessionmaker\nimport psycopg\ndef f(s: Session, c: psycopg.Connection, cur: psycopg.Cursor):\n    cur.execute('A 1')\n    for r in cur.fetchall(): r['x'].strip()\n    cur.fetchone()[0].strip()\n    [d.name.strip() for d in cur.description]\n    cur.close(); c.commit(); c.rollback(); c.close(); s.flush(); s.commit()\n    s.execute(text('A 2')).scalars().all()[0].strip()\n    s.execute(text('A 3')).mappings().first()['x'].strip()\n    s.execute(select(x)).scalars().all()\n    if cur.rowcount: pass\ndef strip(): pass\ndef all(): pass\ndef first(): pass\ndef close(): pass\ndef commit(): pass\ndef flush(): pass\n",
+            &["5 f postgresql: A 1", "10 f bound: A 2", "11 f bound: A 3", "12 f ? unsupported_database_call"],
+        ),
+        // Objects that a query gives can be of the project.
+        (
+            "from sqlalchemy import create_engine, text, select\nfrom sqlalchemy.orm import Session, scoped_session, sessionmaker\ndef f(s: Session): s.scalars(select(x)).first().close()\ndef close(): pass\ndef first(): pass\n",
+            &["3 f ? unresolved_call", "3 f ? unsupported_database_call"],
+        ),
+        // Pandas writes a table without any SQL.
+        (
+            "def f(df, engine): df.to_sql('orders', engine)\n",
+            &["1 f ? unknown_command"],
+        ),
+    ]);
+}
+
+#[test]
+fn a_function_uses_the_dependencies_in_its_annotations() {
+    let deps = "from typing import Annotated, Optional\nfrom fastapi import Depends, Security\ndef user(): return {}\ndef admin(): return {}\ndef db(): return 1\nclass Service:\n    def __init__(self, x): pass\n    def run(self): pass\nclass Check:\n    def __call__(self, x): return {}\nUser = Annotated[dict, Depends(user)]\nAdmin = Annotated[User, Security(admin, scopes=['a'])]\nMaybe = Optional[Admin]\nAService = Annotated[Service, Depends()]\nChecked = Annotated[dict, Depends(Check())]\ntype Db = Annotated[int, Depends(db)]\nby_name = Depends(user)\n";
+    let api = "from typing import Annotated\nfrom fastapi import Depends\nfrom deps import *\nimport deps\ndef a(u: User): pass\ndef b(u: deps.Admin): pass\ndef c(u: 'Maybe'): pass\ndef d(s: AService): s.run()\ndef e(u: Checked, *, n: Db): pass\ndef f(u=by_name): pass\ndef g(u: User | None = None): pass\ndef h(u: Annotated[dict, by_name]): pass\ndef i(s: Service = Depends()): s.run()\ndef j(s: Annotated[Service, Depends()]): s.run()\ndef k(s: Annotated[Service, Depends(Service)]): s.run()\ndef m(u=Depends(Check())): pass\nclass Query:\n    u: User\n";
+    expect(
+        &[("deps.py", deps), ("api.py", api)],
+        &[
+            "deps.py:11 - USES deps.user",
+            "deps.py:12 - USES deps.admin",
+            "deps.py:15 - USES deps.Check.__call__",
+            "deps.py:16 - USES deps.db",
+            "deps.py:17 - USES deps.user",
+            "api.py:5 api.a USES deps.user",
+            "api.py:6 api.b USES deps.admin",
+            "api.py:6 api.b USES deps.user",
+            "api.py:7 api.c USES deps.admin",
+            "api.py:7 api.c USES deps.user",
+            "api.py:8 api.d CALLS deps.Service.run",
+            "api.py:8 api.d USES deps.Service.__init__",
+            "api.py:9 api.e USES deps.Check.__call__",
+            "api.py:9 api.e USES deps.db",
+            "api.py:10 api.f USES deps.user",
+            "api.py:11 api.g USES deps.user",
+            "api.py:12 api.h USES deps.user",
+            "api.py:13 api.i CALLS deps.Service.run",
+            "api.py:13 api.i USES deps.Service.__init__",
+            "api.py:14 api.j CALLS deps.Service.run",
+            "api.py:14 api.j USES deps.Service.__init__",
+            "api.py:15 api.k CALLS deps.Service.run",
+            "api.py:15 api.k USES deps.Service.__init__",
+            "api.py:16 api.m USES deps.Check.__call__",
+            "api.py:18 - USES deps.user",
+        ],
+    );
+}
+
+#[test]
+fn findings_do_not_show_texts_of_the_program() {
+    let text = "import importlib\nfrom sqlalchemy import create_engine, text\ndef f(x):\n    getattr(x, 'S3CRET a')('SELECT * FROM t')\n    getattr(x, 'S3CRET-b')()\n    importlib.import_module('a.S3CRET')()\n    create_engine('S3CRET:x').connect().execute(text('SELECT 1'))\n";
+    let result = &analyze(&[("a.py", text)])[0];
+    let codes: Vec<_> = result.findings.iter().map(|f| f.code.as_str()).collect();
+    assert_eq!(codes, ["unresolved_call"]);
+    assert_eq!(result.fragments[0].database_kind.as_deref(), Some("other"));
+    assert!(!format!("{:?}", result.findings)
+        .to_lowercase()
+        .contains("s3cret"));
+}
+
+/// What takes minutes when the work grows faster than the program.
+#[test]
+fn large_hierarchies_and_long_chains_take_no_time() {
+    let count = 100;
+    let diamond = |i: usize| {
+        format!(
+            "class A{i}(B{0}, C{0}): pass\nclass B{i}(A{i}): pass\nclass C{i}(A{i}): pass\n",
+            i - 1
+        )
+    };
+    let diamonds: String = (1..count).map(diamond).collect();
+    let chain = |i: usize| format!("class A{i}(A{}):\n def m{i}(self): return self.x\n", i - 1);
+    let chain: String = (1..1_500).map(chain).collect();
+    let method = |i: usize| format!(" def m{i}(self): return self.x\n");
+    let methods: String = (0..1_500).map(method).collect();
+    let derived: String = (0..1_500)
+        .map(|i| format!("class D{i}(B):\n x = '{i}'\n"))
+        .collect();
+    let calls: String = (0..1_500)
+        .map(|i| format!("def f{i}(): return f{}()\n", i + 1))
+        .collect();
+    let texts = [
+        format!(
+            "class A0:\n def m(self): pass\nclass B0(A0): pass\nclass C0(A0): pass\n{diamonds}"
+        ),
+        format!("class A0:\n x = 'a'\n{chain}"),
+        format!("class B:\n{methods}{derived}"),
+        calls,
+        format!(
+            "import psycopg\npsycopg.connect().execute('{}', x)\n",
+            "%(a".repeat(300_000)
+        ),
+    ];
+    for text in &texts {
+        let start = std::time::Instant::now();
+        analyze(&[("a.py", text)]);
+        let time = start.elapsed();
+        assert!(time.as_secs() < 30, "{}: {time:?}", &text[..40]);
+    }
+}
+
+#[test]
+fn a_value_with_more_than_the_limits_is_a_gap() {
+    let run = "import psycopg\ndef run():\n    psycopg.connect().execute(get())\n";
+    let several = |count: usize| {
+        let texts: Vec<_> = (0..count).map(|i| format!("'A {i:02}'")).collect();
+        format!(
+            "{run}def get():\n    for x in ({},): return x\n",
+            texts.join(", ")
+        )
+    };
+    let found = |text: &str| {
+        let result = analyze(&[("a.py", text)]).remove(0);
+        (result.fragments.len(), result.findings.len())
+    };
+    assert_eq!(found(&several(16)), (16, 0));
+    assert_eq!(found(&several(17)), (0, 1));
+    // The text comes through more and more functions.
+    let chain = |count: usize| {
+        let steps = (1..count).map(|i| format!("def g{i}(): return g{}()\n", i + 1));
+        let steps: String = steps.collect();
+        format!("{run}def get(): return g1()\n{steps}def g{count}(): return 'A 1'\n")
+    };
+    assert_eq!(found(&chain(40)), (1, 0));
+    assert_eq!(found(&chain(100)), (0, 1));
+}
+
+#[test]
+fn classes_that_contain_each_other_come_to_an_end() {
+    let a = "from b import B\nclass A(B):\n    def run(self): return self.x\n";
+    let b = "from a import A\nclass B(A):\n    x = 1\nclass C(B): pass\ndef f(): C().run()\n";
+    expect(
+        &[("a.py", a), ("b.py", b)],
+        &["b.py:5 b.f ? unresolved_call"],
+    );
+}
+
+#[test]
+fn a_package_imports_its_own_parts() {
+    expect(
+        &[
+            (
+                "web/__init__.py",
+                "from . import db\ndef make(): db.init()\n",
+            ),
+            ("web/db.py", "def init(): pass\n"),
+            ("run.py", "from web import db\ndef f(): db.init()\n"),
+        ],
+        &[
+            "web/__init__.py:2 web.make CALLS web.db.init",
+            "run.py:2 run.f CALLS web.db.init",
+        ],
+    );
+}
+
 // ---- Text --------------------------------------------------------------------------------
 
 #[test]

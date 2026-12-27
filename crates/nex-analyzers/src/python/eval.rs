@@ -6,10 +6,9 @@ use super::modules::Module;
 use super::solve::Key;
 use super::strings;
 use super::text::Text;
-use super::value::{Entries, Id, Own, Receiver, Ty, Value};
+use super::value::{Entries, Id, Ty, Value};
 use super::walk::{Use, Walker};
 use ruff_python_ast::{self as ast, Expr, Number, Operator, StringLiteral};
-use std::collections::BTreeSet;
 use std::rc::Rc;
 
 /// Parts of the way to something in a library.
@@ -99,8 +98,16 @@ impl<'a> Walker<'_, 'a> {
             }
             Expr::If(node) => {
                 self.eval(&node.test);
-                let first = self.eval(&node.body);
-                first.or(self.eval(&node.orelse))
+                let mut value = Value::default();
+                let mut ways = Vec::new();
+                for (is_true, part) in [(true, &node.body), (false, &node.orelse)] {
+                    ways.push(self.way(|walker| {
+                        walker.narrow(&node.test, is_true);
+                        value = std::mem::take(&mut value).or(walker.eval(part));
+                    }));
+                }
+                self.meet(ways, true);
+                value
             }
             Expr::Named(node) => {
                 let value = self.eval(&node.value);
@@ -304,7 +311,7 @@ impl<'a> Walker<'_, 'a> {
             _ => false,
         };
         if object.iter().any(is_typing) {
-            return self.annotation_of(&object, &node.slice).alias();
+            return self.alias(|walker| walker.annotation_of(&object, &node.slice));
         }
         let key = self.eval(&node.slice);
         let line = self.line(node);
@@ -327,7 +334,7 @@ impl<'a> Walker<'_, 'a> {
             Ty::Text(_) | Ty::ManyTexts => Text::unknown().into(),
             Ty::External(path) if libraries::item(path).is_some() => ty.clone().into(),
             Ty::External(path) => external(path, "[]"),
-            Ty::Class(_) => ty.clone().into(),
+            Ty::Class(..) | Ty::Alias(..) => ty.clone().into(),
             Ty::Instance(..) => {
                 let method = self.attribute(&ty.clone().into(), "__getitem__", line);
                 self.call_plain(&method, line)
@@ -345,6 +352,7 @@ impl<'a> Walker<'_, 'a> {
         let items = value.each(|ty| match ty {
             Ty::Tuple(all) => all.iter().cloned().fold(Value::default(), Value::or),
             Ty::Many(all) => (**all).clone(),
+            Ty::Db(Db::Result) => Value::unknown(),
             Ty::Map(_) | Ty::Text(_) | Ty::Other | Ty::Db(_) | Ty::Int(_) => Value::other(),
             Ty::External(path) => external(path, "[]"),
             Ty::None => Value::default(),
@@ -356,9 +364,9 @@ impl<'a> Walker<'_, 'a> {
 
     pub fn iterate(&mut self, value: &Value, line: u32) -> Value {
         value.each(|ty| match ty {
-            Ty::Instance(class, _) => {
+            Ty::Instance(class, own) => {
                 let found = ["__iter__", "__aiter__"].iter().find_map(|name| {
-                    let method = self.find(*class, name)?;
+                    let method = self.find(*class, *own, name)?;
                     Some(self.call_plain(&method, line))
                 });
                 match found {
@@ -378,10 +386,10 @@ impl<'a> Walker<'_, 'a> {
     pub fn enter_context(&mut self, value: &Value, line: u32) -> Value {
         value.some().each(|ty| match ty {
             Ty::Context(inner) => (**inner).clone(),
-            Ty::Instance(class, _) => {
+            Ty::Instance(class, own) => {
                 let mut result = None;
                 for name in ["__enter__", "__aenter__", "__exit__", "__aexit__"] {
-                    if let Some(method) = self.find(*class, name) {
+                    if let Some(method) = self.find(*class, *own, name) {
                         let value = self.call_plain(&method, line);
                         result.get_or_insert(value);
                     }
@@ -480,13 +488,15 @@ impl<'a> Walker<'_, 'a> {
     pub fn attribute(&mut self, object: &Value, name: &'a str, line: u32) -> Value {
         object.some().each(|ty| match ty {
             Ty::Anything | Ty::Unknown | Ty::Unsure(_) | Ty::Super(_) | Ty::None => match ty {
-                Ty::Super(class) => self.of_base(*class, name),
+                Ty::Super(class) => self.of_base(*class, name, line),
                 Ty::Unsure(_) => ty.clone().into(),
                 _ => Ty::Bound(Rc::new(Ty::Unknown), name.into()).into(),
             },
             Ty::Lost(_) => Ty::Lost(name.into()).into(),
             Ty::Bound(inner, _) => match **inner {
-                Ty::Unknown => Ty::Bound(Rc::new(Ty::Unknown), name.into()).into(),
+                Ty::Unknown | Ty::Db(_) | Ty::Instance(..) => {
+                    Ty::Bound(Rc::new(Ty::Unknown), name.into()).into()
+                }
                 _ => Value::other(),
             },
             Ty::External(path) => match (&**path, name) {
@@ -494,12 +504,10 @@ impl<'a> Walker<'_, 'a> {
                 ("flask_sqlalchemy.SQLAlchemy()", "engine") => Db::Engine(None).into(),
                 _ => external(path, &format!(".{name}")),
             },
-            Ty::Db(db) => match (name, db.method(name)) {
-                ("sync_engine" | "sync_session" | "sync_connection", Does::Stays) => {
-                    ty.clone().into()
-                }
-                ("connection", Does::Gives(db)) if matches!(ty, Ty::Db(Db::Cursor(_))) => db.into(),
-                ("bind", Does::Gives(db)) => db.into(),
+            Ty::Db(db) => match (db.attribute(name), db.method(name)) {
+                (Some(db), _) => db.into(),
+                (_, Does::Nothing) => Value::other(),
+                (_, Does::Unlisted) => Ty::Bound(Rc::new(Ty::Unknown), name.into()).into(),
                 _ => Ty::Bound(Rc::new(ty.clone()), name.into()).into(),
             },
             Ty::Module(module) => self.member(module, name),
@@ -520,20 +528,23 @@ impl<'a> Walker<'_, 'a> {
                     }
                 }
             }
-            Ty::Instance(class, _) | Ty::Class(class) => {
-                let is_object = matches!(ty, Ty::Instance(..));
-                self.of_class(*class, name, is_object, line)
-            }
+            Ty::Instance(class, own) if name == "__class__" => Ty::Class(*class, *own).into(),
+            Ty::Instance(class, own) => self.of_class((*class, *own), name, true, line),
+            Ty::Class(class, own) => self.of_class((*class, *own), name, false, line),
+            // Of a member of an `Enum`.
+            Ty::Text(_) if name == "value" => ty.clone().into(),
             Ty::Text(_)
             | Ty::Statement(_)
             | Ty::ManyTexts
             | Ty::Tuple(_)
             | Ty::Many(_)
             | Ty::Map(_) => Ty::Bound(Rc::new(ty.clone()), name.into()).into(),
-            Ty::Function(_) | Ty::Method(..) | Ty::Lambda(_) | Ty::Other | Ty::Int(_) => {
-                Value::other()
+            Ty::Function(_) | Ty::Method(..) | Ty::Lambda(_) => {
+                Ty::Bound(Rc::new(Ty::Unknown), name.into()).into()
             }
-            Ty::Context(_) | Ty::Alias(_) => Value::unknown(),
+            Ty::Other | Ty::Int(_) => Value::other(),
+            Ty::Alias(value, _) => self.attribute(value, name, line),
+            Ty::Context(_) => Value::unknown(),
         })
     }
 
@@ -545,187 +556,10 @@ impl<'a> Walker<'_, 'a> {
         }
     }
 
-    /// A method that the class or one of its bases defines.
-    pub fn find(&mut self, class: Id, name: &str) -> Option<Value> {
-        let order = self.state.order(class);
-        self.read_bases(&order.classes);
-        let receiver = Receiver::of(class);
-        let mut all = order.classes.iter();
-        all.find_map(|c| self.methods_of(*c, name, receiver))
-    }
-
-    fn read_bases(&mut self, classes: &[Id]) {
-        for class in classes {
-            let key = Key::Bases(*class);
-            self.found.is_open |= self.state.get(key).is_none_or(Value::is_empty);
-            self.found.read.insert(key);
-        }
-    }
-
-    /// `receiver` has the class that was asked.
-    fn methods_of(&self, class: Id, name: &str, receiver: Receiver) -> Option<Value> {
-        let index = &self.project.index;
-        let all = index.classes[class].methods.get(name)?;
-        let real = all
-            .iter()
-            .filter(|id| !index.funcs[**id].is_decorated(&["overload", "setter"]));
-        let bind = |id: &Id| {
-            let func = &index.funcs[*id];
-            let is_static = func.is_decorated(&["staticmethod"]) || func.node.name == *"__new__";
-            let is_bound = match func.is_decorated(&["classmethod"]) {
-                true => true,
-                false => receiver.is_bound && !is_static,
-            };
-            Ty::Method(
-                *id,
-                Receiver {
-                    is_bound,
-                    ..receiver
-                },
-            )
-        };
-        let found: Value = real.map(bind).collect();
-        (!found.is_empty()).then_some(found)
-    }
-
-    fn derived(&self, class: Id) -> BTreeSet<Id> {
-        let derived = self.state.derived(self.project.index.classes.len());
-        derived.get(&class).cloned().unwrap_or_default()
-    }
-
-    fn of_class(&mut self, class: Id, name: &'a str, is_object: bool, line: u32) -> Value {
-        let order = self.state.order(class);
-        self.read_bases(&order.classes);
-        let mut value = Value::default();
-        let receiver = Receiver {
-            is_bound: is_object,
-            ..Receiver::of(class)
-        };
-        for &c in &order.classes {
-            if let Some(methods) = self.methods_of(c, name, receiver) {
-                return self.maybe_property(methods, is_object, line);
-            }
-            let key = Key::Attribute(c, name);
-            self.found.read.insert(key);
-            value = value.or(self.state.get(key).cloned().unwrap_or_default());
-        }
-        if !value.is_empty() {
-            return value;
-        }
-        self.found.is_open = true;
-        if !self.state.is_complete {
-            return value;
-        }
-        // Only a derived class has it.
-        for c in self.derived(class) {
-            let receiver = Receiver {
-                class: c,
-                maybe: true,
-                ..receiver
-            };
-            if let Some(methods) = self.methods_of(c, name, receiver) {
-                value = value.or(self.maybe_property(methods, is_object, line));
-            }
-            let key = Key::Attribute(c, name);
-            self.found.read.insert(key);
-            value = value.or(self.state.get(key).cloned().unwrap_or_default());
-        }
-        if !value.is_empty() {
-            return value;
-        }
-        let has_getter = order.classes.iter().any(|c| {
-            self.project.index.classes[*c]
-                .methods
-                .contains_key("__getattr__")
-        });
-        let mut unknown = has_getter || order.foreign.is_empty();
-        for foreign in &order.foreign {
-            match foreign {
-                Ty::External(path) => value = value.or(self.of_library(path, name, line)),
-                Ty::Other => {}
-                _ => unknown = true,
-            }
-        }
-        if unknown || value.is_empty() {
-            value.add(Ty::Bound(Rc::new(Ty::Unknown), name.into()));
-        }
-        value
-    }
-
-    /// An attribute that a class of a library gives to a class of the project.
-    fn of_library(&mut self, path: &str, name: &'a str, line: u32) -> Value {
-        if let Some(db) = libraries::instance(path) {
-            return self.attribute(&db.into(), name, line);
-        }
-        let is_model = path.starts_with("django.") && path.contains(".models.");
-        match name {
-            "objects" | "_default_manager" | "_base_manager" if is_model => {
-                Value::external("django.db.models.Manager")
-            }
-            _ if is_model && !path.contains("Manager") => {
-                Value::external(format!("django.db.models.Model.{name}"))
-            }
-            _ => external(path, &format!(".{name}")),
-        }
-    }
-
-    fn of_base(&mut self, class: Id, name: &'a str) -> Value {
-        let order = self.state.order(class);
-        self.read_bases(&order.classes);
-        let own = order.classes.iter().skip(1);
-        let mut own = own.filter_map(|c| self.methods_of(*c, name, Receiver::of(class)));
-        match own.next() {
-            Some(methods) => methods,
-            None if !self.state.is_complete => {
-                self.found.is_open = true;
-                Value::default()
-            }
-            None if name == "__new__" => Value::from(Ty::Instance(class, Own::Yes)).lambda(),
-            None => {
-                let foreign: Value = order.foreign.iter().cloned().collect();
-                let foreign = foreign.each(|ty| match ty {
-                    Ty::External(path) => self.of_library(path, name, 0),
-                    _ => Value::unknown(),
-                });
-                // Every class has the methods of `object`.
-                if foreign.is_empty() {
-                    Value::other()
-                } else {
-                    foreign
-                }
-            }
-        }
-    }
-
-    /// Reading a property calls it.
-    fn maybe_property(&mut self, methods: Value, is_object: bool, line: u32) -> Value {
-        let is_property = |ty: &Ty| match ty {
-            Ty::Method(id, _) => self.project.index.funcs[*id].is_property(),
-            _ => false,
-        };
-        match is_object && methods.iter().any(is_property) {
-            true => self.call_plain(&methods, line),
-            false => methods,
-        }
-    }
-
-    /// Writing one calls another method, which has the same name.
-    pub fn set_property(&mut self, class: Id, name: &str, line: u32) {
-        let order = self.state.order(class);
-        self.read_bases(&order.classes);
-        let index = &self.project.index;
-        let setter = order.classes.iter().find_map(|c| {
-            let all = index.classes[*c].methods.get(name)?;
-            all.iter()
-                .copied()
-                .find(|id| index.funcs[*id].is_decorated(&["setter"]))
-        });
-        if let Some(id) = setter {
-            self.refer(id, "CALLS", line);
-        }
-    }
-
     pub fn refer(&mut self, func: Id, kind: &'static str, line: u32) {
+        if self.in_alias && kind == "USES" {
+            self.called.insert(func);
+        }
         let home = self.project.index.funcs[func].home;
         // Inner functions belong to the one around them.
         if home != func && Some(home) == self.home {

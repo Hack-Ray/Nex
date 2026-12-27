@@ -5,7 +5,7 @@
 //! - `index` lists functions and classes, `modules` finds the file that an import means.
 //! - `solve` walks all code until every value is known that code gives to other code.
 //! - `walk` follows statements, `eval` expressions, `annotations` types and `calls` calls.
-//!   A `value` is all that an expression can be.
+//!   A `value` is all that an expression can be. `attributes` looks into classes.
 //! - `text` and `strings` put constant text together, with the line of each part.
 //! - `libraries` knows psycopg, asyncpg and SQLAlchemy, and `database` the SQL that their calls
 //!   run. `parameters` writes it in the way of the database.
@@ -15,6 +15,7 @@
 //! They start in [`libraries::Does::Maps`] and [`libraries::is_mapper`].
 
 mod annotations;
+mod attributes;
 mod calls;
 mod database;
 mod eval;
@@ -42,9 +43,10 @@ const LANGUAGE: &str = "python";
 const STACK: usize = 512 * 1024 * 1024;
 
 /// Results of another build of this analyzer are not used again.
-const BUILD: [&str; 18] = [
+const BUILD: [&str; 19] = [
     include_str!("mod.rs"),
     include_str!("annotations.rs"),
+    include_str!("attributes.rs"),
     include_str!("calls.rs"),
     include_str!("database.rs"),
     include_str!("eval.rs"),

@@ -6,7 +6,7 @@
 use super::libraries::Db;
 use super::modules::Module;
 use super::text::Text;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 /// Index of a class or function in [`super::index::Index`].
@@ -44,7 +44,7 @@ pub enum Ty {
     Lost(Rc<str>),
     /// The object can be in several files, as this text says.
     Unsure(Rc<str>),
-    Class(Id),
+    Class(Id, Own),
     Instance(Id, Own),
     Function(Id),
     Method(Id, Receiver),
@@ -60,8 +60,9 @@ pub enum Ty {
     Super(Id),
     /// `with` gives this value.
     Context(Rc<Value>),
-    /// What an annotation such as `Optional[X]` stands for.
-    Alias(Rc<Value>),
+    /// What an annotation such as `Optional[X]` stands for, and the functions that a framework
+    /// calls for it, as in `Annotated[X, Depends(f)]`.
+    Alias(Rc<Value>, Rc<[Id]>),
 }
 
 /// Of a dictionary.
@@ -82,17 +83,21 @@ impl Entries {
     }
 }
 
-/// Whether an object is `self`, which can be of a derived class.
+/// Whether an object can be of a derived class, or a class can be a derived one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Own {
+    /// It is `self` or `cls`.
     Yes,
     No,
+    /// It is known where it was made.
+    Exact,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Receiver {
     /// The class through which the method was found.
     pub class: Id,
+    pub own: Own,
     /// Only a derived class has the method.
     pub maybe: bool,
     /// The first parameter is the object or class itself, not an argument.
@@ -101,9 +106,10 @@ pub struct Receiver {
 
 impl Receiver {
     /// An object of the class.
-    pub fn of(class: Id) -> Self {
+    pub fn of(class: Id, own: Own) -> Self {
         Self {
             class,
+            own,
             maybe: false,
             is_bound: true,
         }
@@ -112,6 +118,18 @@ impl Receiver {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Value(Vec<Ty>);
+
+impl Ty {
+    /// What it is in a test, if that is known.
+    pub fn is_true(&self) -> Option<bool> {
+        match self {
+            Self::None => Some(false),
+            Self::Text(text) if text.whole => Some(!text.value.is_empty()),
+            Self::Tuple(all) => Some(!all.is_empty()),
+            _ => None,
+        }
+    }
+}
 
 impl From<Ty> for Value {
     fn from(ty: Ty) -> Self {
@@ -179,8 +197,9 @@ impl Value {
         self.wrap(Ty::Context)
     }
 
-    pub fn alias(self) -> Self {
-        self.wrap(Ty::Alias)
+    pub fn alias(self, called: BTreeSet<Id>) -> Self {
+        let value = self.flat();
+        Ty::Alias(Rc::new(value), called.into_iter().collect()).into()
     }
 
     fn wrap(self, with: fn(Rc<Self>) -> Ty) -> Self {
@@ -218,7 +237,7 @@ impl Value {
     fn depth(&self) -> usize {
         let one = |ty: &Ty| match ty {
             Ty::Tuple(all) => 1 + all.iter().map(Self::depth).max().unwrap_or(0),
-            Ty::Many(v) | Ty::Context(v) | Ty::Alias(v) | Ty::Lambda(v) => 1 + v.depth(),
+            Ty::Many(v) | Ty::Context(v) | Ty::Alias(v, _) | Ty::Lambda(v) => 1 + v.depth(),
             Ty::Map(entries) => 1 + entries.all().depth(),
             Ty::Bound(ty, _) => Self::from((**ty).clone()).depth(),
             _ => 0,
@@ -397,13 +416,48 @@ impl Value {
         !self.0.iter().any(vague) && self.0.iter().any(|ty| *ty != Ty::None)
     }
 
-    /// `self`, seen from outside, is an object of the class that it was called on.
-    pub fn seen_from(&self, class: Option<Id>) -> Self {
+    /// `self`, seen from outside, is the object that it was called on.
+    pub fn seen_from(&self, receiver: Option<(Id, Own)>) -> Self {
+        let at = |own: &Id| receiver.unwrap_or((*own, Own::No));
         let one = |ty: &Ty| match ty {
-            Ty::Instance(own, Own::Yes) => Ty::Instance(class.unwrap_or(*own), Own::No),
+            Ty::Instance(id, Own::Yes) => {
+                let (class, own) = at(id);
+                Ty::Instance(class, own)
+            }
+            Ty::Class(id, Own::Yes) => {
+                let (class, own) = at(id);
+                Ty::Class(class, own)
+            }
             other => other.clone(),
         };
         self.0.iter().map(one).collect()
+    }
+
+    /// Whether it says nothing about what it is, or only that it is a text.
+    pub fn is_blank(&self) -> bool {
+        self.0.iter().all(|ty| match ty {
+            Ty::Anything | Ty::Unknown | Ty::ManyTexts | Ty::None => true,
+            Ty::Text(text) => !text.whole,
+            _ => false,
+        })
+    }
+
+    /// It can also be something else, which only matters for a text.
+    pub fn incomplete(mut self) -> Self {
+        if self.has_text() {
+            self.add(Ty::Unknown);
+        }
+        self
+    }
+
+    fn has_text(&self) -> bool {
+        self.0.iter().any(|ty| match ty {
+            Ty::Text(text) | Ty::Statement(text) => text.whole,
+            Ty::Tuple(all) => all.iter().any(Self::has_text),
+            Ty::Many(v) | Ty::Lambda(v) | Ty::Context(v) => v.has_text(),
+            Ty::Map(entries) => entries.all().has_text(),
+            _ => false,
+        })
     }
 
     pub fn text_length(&self) -> usize {

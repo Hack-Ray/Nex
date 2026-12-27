@@ -159,6 +159,7 @@ impl Text {
                 "insert" | "merge" => has("into"),
                 "update" => has("set"),
                 "with" => has("as") && has("select"),
+                "copy" | "truncate" => first == first.to_uppercase(),
                 _ => false,
             }
     }

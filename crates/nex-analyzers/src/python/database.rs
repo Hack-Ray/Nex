@@ -53,10 +53,7 @@ impl<'a> Walker<'_, 'a> {
                 self.run_argument(&dialect, name, argument, style, call);
                 gives.map_or(Value::other(), Value::from)
             }
-            Does::Statement(argument, _) => {
-                self.statement(db, &dialect, name, argument, call);
-                Value::other()
-            }
+            Does::Statement(argument) => self.statement(db, &dialect, name, argument, call),
             Does::Procedure => {
                 self.procedure(&dialect, name, call);
                 Value::other()
@@ -86,9 +83,8 @@ impl<'a> Walker<'_, 'a> {
                 self.mapped(name, call.line);
                 Value::external("sqlalchemy.orm.Query")
             }
-            // Something that leads to the driver.
-            Does::Nothing if name.contains("raw") || name.starts_with("dbapi") => Value::unknown(),
             Does::Nothing => Value::other(),
+            Does::Something | Does::Unlisted => Value::unknown(),
         }
     }
 
@@ -161,7 +157,7 @@ impl<'a> Walker<'_, 'a> {
     }
 
     /// `execute` of SQLAlchemy gets `text()`, a query that it builds itself or, in old
-    /// versions, a string.
+    /// versions, a string. Rows of a text are only data, but a query can give any objects.
     fn statement(
         &mut self,
         db: &Db,
@@ -169,13 +165,24 @@ impl<'a> Walker<'_, 'a> {
         name: &str,
         argument: Argument,
         call: &Call<'a>,
-    ) {
+    ) -> Value {
+        let result = match name {
+            "scalar" => Value::unknown(),
+            _ => Db::Result.into(),
+        };
         let names = [argument, ("clause", 0), ("object_", 0), ("object", 0)];
         let Some((value, line)) = names.iter().find_map(|name| call.arguments.get(*name)) else {
-            return self.not_constant(name, call.line);
+            self.not_constant(name, call.line);
+            return result;
         };
         let is_built = |ty: &&Ty| matches!(ty, Ty::External(p) if p.starts_with("sqlalchemy") || p.starts_with("sqlmodel"));
-        if value.iter().any(|ty| is_built(&ty)) {
+        let is_text = |ty: &Ty| matches!(ty, Ty::Text(_) | Ty::Statement(_) | Ty::ManyTexts);
+        let result = match value.iter().all(is_text) {
+            true => Value::other(),
+            false => result,
+        };
+        let is_mapped = value.iter().any(|ty| is_built(&ty));
+        if is_mapped {
             self.mapped(name, call.line);
         }
         let of_session = matches!(db, Db::Session(_) | Db::Maker(_));
@@ -187,7 +194,11 @@ impl<'a> Walker<'_, 'a> {
             _ => Style::Colon,
         };
         if value.is_empty() {
-            return;
+            // In the end, nothing may stay without a finding.
+            if !is_mapped && self.state.is_complete {
+                self.not_constant(name, call.line);
+            }
+            return result;
         }
         for ty in value.iter() {
             if let Ty::Text(text) | Ty::Statement(text) = ty {
@@ -199,6 +210,7 @@ impl<'a> Walker<'_, 'a> {
         if value.texts().1 {
             self.not_constant(name, call.line);
         }
+        result
     }
 
     fn run_argument(
@@ -212,7 +224,9 @@ impl<'a> Walker<'_, 'a> {
         let Some((value, line)) = call.arguments.get(argument) else {
             return self.not_constant(name, call.line);
         };
-        let (texts, is_open) = value.texts();
+        let (texts, mut is_open) = value.texts();
+        // In the end, nothing may stay without a finding.
+        is_open |= value.is_empty() && self.state.is_complete;
         for text in texts {
             self.run_text(dialect, &text, style, line);
         }
@@ -275,13 +289,19 @@ impl<'a> Walker<'_, 'a> {
                 other => strings::shown(&other.clone().into()),
             }),
             Item::Identifier => {
+                let place = (self.file, call.line);
                 let parts = arguments.positions();
-                let parts: Option<Vec<_>> = parts.iter().map(|part| self.constant(part)).collect();
-                match parts.filter(|parts| !parts.is_empty() && !arguments.is_open) {
-                    Some(parts) => {
-                        let parts: Vec<_> = parts.iter().map(|part| quoted(part)).collect();
-                        Text::at(parts.join("."), (self.file, call.line)).into()
-                    }
+                let parts = parts.iter().map(|part| {
+                    part.each(|ty| match ty {
+                        Ty::Text(text) if text.whole => Text::at(quoted(&text.value), place).into(),
+                        _ => Text::unknown().into(),
+                    })
+                });
+                let point = Value::from(Text::at(".", place));
+                let name =
+                    parts.reduce(|all, part| strings::add(&strings::add(&all, &point), &part));
+                match name.filter(|_| !arguments.is_open) {
+                    Some(name) => name,
                     None => Text::unknown().into(),
                 }
             }
@@ -347,7 +367,9 @@ impl<'a> Walker<'_, 'a> {
         if !libraries::runs_sql(name) {
             let mut values = call.arguments.values();
             let any = values.any(|(_, value, _)| value.iter().any(is_statement));
-            return any && !libraries::keeps_text(name);
+            // This one of pandas gets the name of a table.
+            let fills_table = name == "to_sql" && !call.arguments.is_empty();
+            return fills_table || (any && !libraries::keeps_text(name));
         }
         let is_sql = |ty: &Ty| match ty {
             Ty::Statement(_) => true,

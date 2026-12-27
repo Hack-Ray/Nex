@@ -297,3 +297,15 @@ fn installed_packages_are_not_part_of_the_project() {
     let status = sandbox.ok(&["status"]);
     assert!(status.contains("current"), "{status}");
 }
+
+#[test]
+fn an_environment_that_is_a_source_itself_is_analyzed() {
+    let sandbox = Sandbox::empty();
+    sandbox.write("web/pyvenv.cfg", "home = /usr/bin\n");
+    sandbox.write("web/tool.py", "def run():\n    pass\n");
+    // The installed packages in it still belong to somebody else.
+    sandbox.write("web/lib/python3.12/site-packages/b.py", "x = 1\n");
+    let report = sandbox.json(&["scan", "--json"]);
+    assert_eq!(report["sources"][0]["files"], 1, "{report}");
+    assert_eq!(report["skipped"][".py"], 1);
+}

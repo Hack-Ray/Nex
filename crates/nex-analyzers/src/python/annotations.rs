@@ -45,9 +45,15 @@ impl<'a> Walker<'_, 'a> {
         let Some(name) = name else {
             return self.meaning(base);
         };
-        // Also a dependency of FastAPI is there.
         if name == Generic::Same {
-            all.iter().skip(1).for_each(|part| drop(self.eval(part)));
+            let value = all.first().map(|first| self.annotation(first));
+            let value = value.unwrap_or_else(Value::unknown);
+            // Also a dependency of FastAPI is there.
+            for part in all.iter().skip(1) {
+                let more = self.eval(part);
+                self.depend(part, &more, &value);
+            }
+            return value;
         }
         let mut at = |index: Option<usize>| match index.and_then(|index| all.get(index)) {
             Some(expr) => self.annotation(expr),
@@ -55,7 +61,7 @@ impl<'a> Walker<'_, 'a> {
         };
         let last = all.len().checked_sub(1);
         match name {
-            Generic::Same => at(Some(0)),
+            Generic::Same => unreachable!("handled above"),
             Generic::Optional => at(Some(0)).or(Ty::None.into()),
             Generic::Union => {
                 let all = (0..all.len()).map(|index| at(Some(index)));
@@ -70,7 +76,7 @@ impl<'a> Walker<'_, 'a> {
             }
             Generic::Tuple => Value::tuple((0..all.len()).map(|index| at(Some(index))).collect()),
             Generic::Class => at(Some(0)).each(|ty| match ty {
-                Ty::Instance(class, _) => Ty::Class(*class).into(),
+                Ty::Instance(class, own) => Ty::Class(*class, *own).into(),
                 _ => Value::unknown(),
             }),
             Generic::Text => Text::unknown().into(),
@@ -78,11 +84,78 @@ impl<'a> Walker<'_, 'a> {
         }
     }
 
+    /// Remember what a framework calls for a parameter that has `Depends()` in `part`.
+    fn depend(&mut self, part: &Expr, value: &Value, annotation: &Value) {
+        for ty in value.iter() {
+            let Ty::Alias(given, called) = ty else {
+                continue;
+            };
+            // The call itself is a use already.
+            if !part.is_call_expr() {
+                self.called.extend(called.iter());
+            }
+            // Without a function it is the type.
+            if **given != Value::other() || !called.is_empty() {
+                continue;
+            }
+            for ty in annotation.iter() {
+                if let Ty::Instance(class, own) = ty {
+                    let made = self.find(*class, *own, "__init__").unwrap_or_default();
+                    self.called.extend(made.iter().filter_map(|ty| match ty {
+                        Ty::Method(id, _) => Some(*id),
+                        _ => None,
+                    }));
+                }
+            }
+        }
+    }
+
+    /// The annotation of a parameter or field, and its default. A framework calls the
+    /// functions there for the function or class that has it.
+    pub fn typed(&mut self, annotation: Option<&'a Expr>, default: Option<&'a Expr>) -> Value {
+        let outer = std::mem::take(&mut self.called);
+        let given = default.map(|default| self.eval(default));
+        let value = annotation.map(|annotation| self.annotation(annotation));
+        if let (Some(part), Some(given)) = (default, &given) {
+            self.depend(part, given, value.as_ref().unwrap_or(&Value::default()));
+        }
+        let called = std::mem::replace(&mut self.called, outer);
+        if let Some(part) = annotation.or(default) {
+            let line = self.line(part);
+            for id in called {
+                self.refer(id, "USES", line);
+            }
+        }
+        let given = given.unwrap_or_default().each(|ty| match ty {
+            Ty::Alias(value, _) if **value == Value::other() => Value::default(),
+            Ty::Alias(value, _) => (**value).clone(),
+            other => other.clone().into(),
+        });
+        match value {
+            Some(value) if value.is_blank() => value.or(given),
+            Some(value) => value,
+            None => given.or(Value::unknown()),
+        }
+    }
+
+    /// A type that code gives a name, with the functions that belong to it.
+    pub fn alias(&mut self, make: impl FnOnce(&mut Self) -> Value) -> Value {
+        let outer = std::mem::take(&mut self.called);
+        let in_alias = std::mem::replace(&mut self.in_alias, true);
+        let value = make(self);
+        self.in_alias = in_alias;
+        let called = std::mem::replace(&mut self.called, outer);
+        value.alias(called)
+    }
+
     /// An object of a class.
     pub fn meaning(&mut self, class: &Value) -> Value {
         class.each(|ty| match ty {
-            Ty::Class(id) => Ty::Instance(*id, Own::No).into(),
-            Ty::Alias(value) => (**value).clone(),
+            Ty::Class(id, _) => Ty::Instance(*id, Own::No).into(),
+            Ty::Alias(value, called) => {
+                self.called.extend(called.iter());
+                (**value).clone()
+            }
             Ty::None => Ty::None.into(),
             Ty::Module(_) | Ty::Other => Value::other(),
             Ty::External(path) => {
@@ -104,6 +177,7 @@ impl<'a> Walker<'_, 'a> {
                         Some(Generic::Many | Generic::Tuple) => Value::unknown().many(),
                         Some(Generic::Map) => Value::unknown().map(),
                         Some(_) => Value::unknown(),
+                        None if &**path == "builtins.callable" => Value::unknown(),
                         None if path.starts_with("builtins.") => Value::other(),
                         // A type variable, for example.
                         None if path.contains('(') => Value::unknown(),

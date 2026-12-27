@@ -26,6 +26,10 @@ pub enum Db {
     /// Makes sessions. A `scoped_session` can also be used like one.
     Maker(Dialect),
     Link(Dialect),
+    /// Rows of a query that is not a text, which can have any objects.
+    Result,
+    /// Of a connection or session.
+    Transaction(Rc<Db>),
 }
 
 /// When a call has parameters. Without them psycopg does not touch `%`.
@@ -48,7 +52,7 @@ pub enum Does {
     Stays,
     Runs(Argument, Parameters, Option<Db>),
     /// `text()` or a query that SQLAlchemy builds.
-    Statement(Argument, Option<Db>),
+    Statement(Argument),
     Procedure,
     /// Fills or reads a table without SQL.
     Copies {
@@ -57,17 +61,81 @@ pub enum Does {
     },
     /// Works with mapped classes.
     Maps,
+    /// Gives data that has nothing to do with a database any more.
     Nothing,
+    /// Gives any object.
+    Something,
+    /// Nex does not know the method.
+    Unlisted,
 }
 
-use Does::{Copies, Gives, Maps, Nothing, Procedure, Runs, Stays};
+use Does::{Copies, Gives, Maps, Nothing, Procedure, Runs, Something, Stays, Unlisted};
 use Driver::{Asyncpg, Psycopg, Psycopg2};
 use Parameters::{Always, Native, Second};
 
+/// Methods and attributes that neither run SQL nor lead to an object that does.
+const PLAIN: &str = "add_listener add_log_listener add_notice_handler add_notify_handler add_query_logger add_termination_listener arraysize autocommit autoflush begin_twophase binary_types broken cancel cancel_safe check clear_compiled_cache close close_all closeall closed commit configure cursor_factory default_isolation_level deferrable description detach dialect dirty dispose driver dsn echo encoding expire expire_all expire_on_commit expunge expunge_all expire_connections fetchall fetchmany fetchone fileno flush format get_backend_pid get_execution_options get_idle_size get_isolation_level get_max_size get_min_size get_parameter_status get_server_pid get_server_version get_settings get_size get_stats get_transaction_status has_table identity_map in_nested_transaction in_transaction info invalidate invalidated is_active is_closed is_closing is_in_transaction is_modified isolation_level itersize lastrowid max_size min_size mogrify name new nextset no_autoflush notices notifies open pgconn pgresult pipeline poll pop_stats prepare_threshold prepared_max putconn read_only release reload_schema_state remove remove_listener remove_log_listener remove_notice_handler remove_notify_handler remove_query_logger reset reset_type_codec resize rollback row_factory rowcount rownumber schema_for_object scroll server_cursor_factory set_autocommit set_builtin_type_codec set_client_encoding set_deferrable set_isolation_level set_read_only set_result set_session set_type_codec start status statusmessage statusmessages terminate timeout tpc_begin tpc_commit tpc_prepare tpc_recover tpc_rollback transaction update_execution_options url wait withhold xid";
+
 impl Db {
+    /// Where an attribute without a call leads to.
+    pub fn attribute(&self, name: &str) -> Option<Self> {
+        match (self, name) {
+            (Self::Engine(_), "sync_engine" | "engine")
+            | (Self::Session(_) | Self::Maker(_), "sync_session" | "session_factory")
+            | (Self::Link(_), "sync_connection")
+            | (Self::Transaction(_), "sync_transaction") => Some(self.clone()),
+            (Self::Cursor(driver), "connection") => Some(Self::Connection(*driver)),
+            // SQLAlchemy puts something around the one of the driver.
+            (Self::Connection(_), "dbapi_connection" | "driver_connection") => Some(self.clone()),
+            (Self::Link(d), "connection") => Self::driver(d),
+            (Self::Link(d) | Self::Session(d) | Self::Maker(d), "engine" | "bind") => {
+                Some(Self::Engine(d.clone()))
+            }
+            (Self::Transaction(of), "session") if of.is_session() => Some((**of).clone()),
+            (Self::Transaction(of), "connection") if !of.is_session() => Some((**of).clone()),
+            _ => None,
+        }
+    }
+
+    fn is_session(&self) -> bool {
+        matches!(self, Self::Session(_) | Self::Maker(_))
+    }
+
+    /// The connection behind SQLAlchemy.
+    fn driver(dialect: &Dialect) -> Option<Self> {
+        let is_postgres = dialect.as_deref() == Some("postgresql");
+        is_postgres.then_some(Self::Connection(Psycopg2))
+    }
+
     pub fn method(&self, name: &str) -> Does {
         let query = ("query", 0);
         match (self, name) {
+            (_, "__enter__" | "__aenter__") => Stays,
+            (Self::Connection(_), "connect") => Stays,
+            (Self::Connection(Psycopg), "transaction")
+            | (Self::Link(_) | Self::Session(_), "begin")
+            | (Self::Link(_) | Self::Session(_) | Self::Maker(_), "begin_nested")
+            | (
+                Self::Link(_) | Self::Session(_) | Self::Maker(_),
+                "get_transaction" | "get_nested_transaction",
+            ) => Gives(Self::Transaction(Rc::new(self.clone()))),
+            (Self::Transaction(of), "connection") => match &**of {
+                Self::Session(d) | Self::Maker(d) => Gives(Self::Link(d.clone())),
+                _ => Unlisted,
+            },
+            (Self::Maker(d), "registry") => Gives(Self::Session(d.clone())),
+            (
+                Self::Result,
+                "scalars" | "mappings" | "unique" | "tuples" | "columns" | "yield_per"
+                | "partitions" | "execution_options",
+            ) => Stays,
+            (
+                Self::Result,
+                "all" | "first" | "one" | "one_or_none" | "scalar" | "scalar_one"
+                | "scalar_one_or_none" | "fetchall" | "fetchone" | "fetchmany" | "keys",
+            ) => Something,
+            (Self::Url(_), "set" | "update_query_dict") => Stays,
+            (Self::Url(_), _) => Nothing,
             (Self::Pool(Psycopg), "connection" | "getconn")
             | (Self::Pool(Psycopg2), "getconn")
             | (Self::Pool(Asyncpg), "acquire") => match self {
@@ -91,7 +159,6 @@ impl Db {
                 writes: name == "copy_from",
             },
             (Self::Cursor(Psycopg | Psycopg2), "callproc") => Procedure,
-            (Self::Cursor(driver), "connection") => Gives(Self::Connection(*driver)),
             (Self::Connection(Asyncpg) | Self::Pool(Asyncpg), _) => match name {
                 "execute" | "fetch" | "fetchrow" | "fetchval" | "fetchmany" | "copy_from_query" => {
                     Runs(query, Native, None)
@@ -102,24 +169,16 @@ impl Db {
                     table: ("table_name", 0),
                     writes: name != "copy_from_table",
                 },
-                _ => Nothing,
+                _ => Self::other(name),
             },
-            (Self::Url(_), "set" | "update_query_dict") => Stays,
             (Self::Engine(d), "connect" | "begin") => Gives(Self::Link(d.clone())),
-            (Self::Engine(_), "execution_options" | "sync_engine") => Stays,
-            (Self::Engine(d) | Self::Link(d), "raw_connection" | "connection") => {
-                match d.as_deref() {
-                    Some("postgresql") => Gives(Self::Connection(Psycopg2)),
-                    _ => Nothing,
-                }
-            }
+            (Self::Engine(d), "raw_connection") => Self::driver(d).map_or(Unlisted, Gives),
             (Self::Maker(d), "begin") => Gives(Self::Session(d.clone())),
-            (Self::Link(_), "execution_options" | "sync_connection") => Stays,
+            (Self::Engine(_) | Self::Link(_), "execution_options") => Stays,
             (Self::Link(_), "exec_driver_sql") => Runs(("statement", 0), Second, None),
             (Self::Session(d) | Self::Maker(d), _) => match name {
                 "connection" => Gives(Self::Link(d.clone())),
-                "get_bind" | "bind" => Gives(Self::Engine(d.clone())),
-                "sync_session" => Stays,
+                "get_bind" => Gives(Self::Engine(d.clone())),
                 "query"
                 | "add"
                 | "add_all"
@@ -131,26 +190,35 @@ impl Db {
                 | "bulk_save_objects"
                 | "bulk_insert_mappings"
                 | "bulk_update_mappings" => Maps,
-                "exec" => Does::Statement(("statement", 0), None),
-                _ => self.statement(name),
+                "exec" => Does::Statement(("statement", 0)),
+                _ => Self::statement(name),
             },
-            (Self::Engine(_) | Self::Link(_), _) => self.statement(name),
-            _ => Nothing,
+            (Self::Engine(_) | Self::Link(_), _) => Self::statement(name),
+            _ => Self::other(name),
         }
     }
 
-    fn statement(&self, name: &str) -> Does {
+    fn statement(name: &str) -> Does {
         match name {
             "execute" | "scalar" | "scalars" | "stream" | "stream_scalars" => {
-                Does::Statement(("statement", 0), None)
+                Does::Statement(("statement", 0))
             }
-            _ => Nothing,
+            _ => Self::other(name),
+        }
+    }
+
+    fn other(name: &str) -> Does {
+        match PLAIN.split(' ').any(|plain| plain == name) {
+            true => Nothing,
+            false => Unlisted,
         }
     }
 
     pub fn dialect(&self) -> Dialect {
         match self {
             Self::Connection(_) | Self::Cursor(_) | Self::Pool(_) => Some("postgresql".into()),
+            Self::Result => None,
+            Self::Transaction(of) => of.dialect(),
             Self::Url(d) | Self::Engine(d) | Self::Session(d) | Self::Maker(d) | Self::Link(d) => {
                 d.clone()
             }
@@ -244,15 +312,49 @@ pub fn instance(path: &str) -> Option<Db> {
     }
 }
 
+/// Whether a class with this base has only the constructor that it defines.
+pub fn is_plain_base(path: &str) -> bool {
+    let is_type = path.starts_with("typing.") || path.starts_with("typing_extensions.");
+    let is_data = path.ends_with(".NamedTuple") || path.ends_with(".TypedDict");
+    let known = ["abc.", "builtins.", "enum."];
+    (is_type && !is_data)
+        || known.iter().any(|start| path.starts_with(start))
+        || instance(path).is_some()
+}
+
 /// The kind of database that a URL such as `postgresql+psycopg://` or its first part names.
 pub fn dialect(url: &str) -> Dialect {
+    const OTHERS: [&str; 18] = [
+        "access",
+        "awsathena",
+        "bigquery",
+        "clickhouse",
+        "cockroachdb",
+        "databricks",
+        "db2",
+        "duckdb",
+        "firebird",
+        "hana",
+        "hive",
+        "mariadb",
+        "mysql",
+        "oracle",
+        "redshift",
+        "snowflake",
+        "sqlite",
+        "trino",
+    ];
     let name = url.split([':', '+']).next().filter(|name| {
         !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     })?;
     Some(match name {
         "postgresql" | "postgres" => "postgresql".into(),
         "mssql" => "sqlserver".into(),
-        other => other.to_lowercase().into(),
+        // Anything else can be a part of the text that nobody should see.
+        other => match OTHERS.contains(&other) {
+            true => other.into(),
+            false => "other".into(),
+        },
     })
 }
 
@@ -315,7 +417,10 @@ pub fn runs_sql(name: &str) -> bool {
             | "execute_batch"
             | "exec_driver_sql"
             | "callproc"
+            | "copy"
             | "copy_expert"
+            | "copy_from"
+            | "copy_to"
             | "fetch"
             | "fetchrow"
             | "fetchval"

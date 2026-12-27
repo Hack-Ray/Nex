@@ -69,6 +69,42 @@ fn single(value: &Value) -> Option<Text> {
     }
 }
 
+/// A part of a format for each text that it can be. `make` gets a function that chooses one of
+/// them, and runs once for each combination.
+fn each_way(make: impl Fn(&mut dyn FnMut(&Value) -> Option<Text>) -> Text) -> Value {
+    let mut done = Value::default();
+    // What was chosen for each part, and how many there are.
+    let mut ways: Vec<(usize, usize)> = Vec::new();
+    for _ in 0..MAX_PAIRS {
+        let mut at = 0;
+        let mut is_open = false;
+        let text = make(&mut |value| {
+            let shown = shown(value);
+            is_open |= shown.is_empty();
+            if at == ways.len() {
+                ways.push((0, shown.iter().len()));
+            }
+            at += 1;
+            single(&shown.iter().nth(ways[at - 1].0)?.clone().into())
+        });
+        if is_open {
+            return Value::default();
+        }
+        done = done.or(text.into());
+        ways.truncate(at);
+        while let Some((way, count)) = ways.pop() {
+            if way + 1 < count {
+                ways.push((way + 1, count));
+                break;
+            }
+        }
+        if ways.is_empty() {
+            return done;
+        }
+    }
+    Ty::ManyTexts.into()
+}
+
 pub fn percent(left: &Value, right: &Value) -> Value {
     if !has_text(left) || right.is_empty() {
         return other(left, right);
@@ -78,29 +114,32 @@ pub fn percent(left: &Value, right: &Value) -> Value {
             return ty.clone().into();
         };
         let results = right.each(|ty| {
-            let field = |field: Field| match (field, ty) {
-                (Field::Position(at), Ty::Tuple(all)) => single(all.get(at)?),
-                (Field::Position(0), Ty::Map(_)) => None,
-                (Field::Position(0), one) => single(&one.clone().into()),
-                (Field::Name(name), Ty::Map(entries)) => named(entries, name),
-                _ => None,
-            };
-            text::percent(text, field).into()
+            each_way(|choose| {
+                text::percent(text, |field| match (field, ty) {
+                    (Field::Position(at), Ty::Tuple(all)) => choose(all.get(at)?),
+                    (Field::Position(0), Ty::Map(_)) => None,
+                    (Field::Position(0), one) => choose(&one.clone().into()),
+                    (Field::Name(name), Ty::Map(entries)) => choose(named(entries, name)?),
+                    _ => None,
+                })
+            })
         });
         results
     })
 }
 
-fn named(entries: &Entries, name: &str) -> Option<Text> {
+fn named<'v>(entries: &'v Entries, name: &str) -> Option<&'v Value> {
     let is_sure = entries.rest.is_empty();
-    single(entries.named.get(name).filter(|_| is_sure)?)
+    entries.named.get(name).filter(|_| is_sure)
 }
 
 /// `named` has the arguments with a name. `None` stands for arguments that are not known.
-pub fn format(text: &Text, positions: Option<&[Value]>, named: Option<&Entries>) -> Text {
-    text::format(text, |field| match field {
-        Field::Position(at) => single(positions?.get(at)?),
-        Field::Name(name) => self::named(named?, name),
+pub fn format(text: &Text, positions: Option<&[Value]>, named: Option<&Entries>) -> Value {
+    each_way(|choose| {
+        text::format(text, |field| match field {
+            Field::Position(at) => choose(positions?.get(at)?),
+            Field::Name(name) => choose(self::named(named?, name)?),
+        })
     })
 }
 

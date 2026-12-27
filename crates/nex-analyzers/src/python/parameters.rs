@@ -19,12 +19,18 @@ pub enum Sign {
 pub fn percent(text: &str) -> String {
     let mut done = String::with_capacity(text.len());
     let mut rest = text;
+    // How much is left where a name can end. Without this, each `%(` would search for it.
+    let mut end = text.len() + 1;
     while let Some(at) = rest.find('%') {
         done.push_str(&rest[..at]);
         rest = &rest[at + 1..];
-        let named = rest.strip_prefix('(').and_then(|r| r.split_once(')'));
-        let named = named.filter(|(name, after)| !name.contains('\n') && is_format(after));
-        if let Some((_, after)) = named {
+        if rest.starts_with('(') && rest.len() < end {
+            end = rest.find([')', '\n']).map_or(0, |at| rest.len() - at);
+        }
+        let named = rest.starts_with('(').then(|| rest.len().checked_sub(end));
+        let named = named.flatten().and_then(|at| rest[at..].strip_prefix(')'));
+        let named = named.filter(|after| is_format(after));
+        if let Some(after) = named {
             done.push_str("$1");
             rest = &after[1..];
         } else if is_format(rest) {

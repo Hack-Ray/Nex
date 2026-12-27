@@ -4,7 +4,9 @@ use super::source::File;
 use super::value::Id;
 use nex_core::fingerprint::Fingerprint;
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{ExceptHandler, Expr, Pattern, Stmt, StmtClassDef, StmtFunctionDef};
+use ruff_python_ast::{
+    Decorator, ExceptHandler, Expr, Pattern, Stmt, StmtClassDef, StmtFunctionDef,
+};
 use ruff_text_size::{Ranged, TextSize};
 use std::collections::{HashMap, HashSet};
 
@@ -24,32 +26,122 @@ pub struct Func<'a> {
 }
 
 impl<'a> Func<'a> {
-    /// By the last part of its name, for example `property` in `functools.cached_property`.
     pub fn is_decorated(&self, names: &[&str]) -> bool {
         self.decorators().any(|name| names.contains(&name))
     }
 
     pub fn decorators(&self) -> impl Iterator<Item = &'a str> {
-        let name = |expression: &'a Expr| match expression {
-            Expr::Name(name) => name.id.as_str(),
-            Expr::Attribute(attribute) => attribute.attr.as_str(),
-            _ => "",
+        decorator_names(&self.node.decorator_list)
+    }
+
+    /// Whether only a derived class can say what it does.
+    pub fn is_stub(&self) -> bool {
+        let says_nothing = |stmt: &Stmt| match stmt {
+            Stmt::Expr(node) => node.value.is_literal_expr(),
+            Stmt::Pass(_) | Stmt::Raise(_) => true,
+            _ => false,
         };
-        let expressions = self.node.decorator_list.iter().map(|d| &d.expression);
-        expressions.map(move |e| match e {
-            Expr::Call(call) => name(&call.func),
-            _ => name(e),
-        })
+        self.is_decorated(&["abstractmethod"]) || self.node.body.iter().all(says_nothing)
     }
 
     pub fn is_property(&self) -> bool {
         self.is_decorated(&["property", "cached_property", "setter", "getter"])
+    }
+
+    /// The object keeps the value, so other code can set it.
+    pub fn is_cached(&self) -> bool {
+        self.is_decorated(&["cached_property"])
     }
 }
 
 pub struct Class<'a> {
     pub name: String,
     pub methods: HashMap<&'a str, Vec<Id>>,
+    /// Attributes with a value that the body always sets.
+    pub own: HashSet<&'a str>,
+    /// Attributes with only a type.
+    pub declared: HashSet<&'a str>,
+    /// Attributes that `@dataclass` and the like let the constructor set, in their order.
+    pub fields: Vec<&'a str>,
+    /// Something around the class can make a constructor for the fields.
+    pub is_decorated: bool,
+}
+
+impl<'a> Class<'a> {
+    fn new(name: String, node: &'a StmtClassDef) -> Self {
+        // Decorators that leave the class as it is.
+        const PLAIN: [&str; 4] = ["final", "runtime_checkable", "total_ordering", "unique"];
+        let mut decorators = decorator_names(&node.decorator_list);
+        let mut class = Self {
+            name,
+            methods: HashMap::new(),
+            own: HashSet::new(),
+            declared: HashSet::new(),
+            fields: Vec::new(),
+            is_decorated: decorators.any(|name| !PLAIN.contains(&name)),
+        };
+        for stmt in &node.body {
+            match stmt {
+                Stmt::Assign(node) => {
+                    for name in node.targets.iter().filter_map(Expr::as_name_expr) {
+                        class.own.insert(&name.id);
+                        // Without a type only `attr.ib()` makes a field.
+                        if field(&node.value) == Some(true) {
+                            class.fields.push(&name.id);
+                        }
+                    }
+                }
+                Stmt::AnnAssign(node) => {
+                    let Some(name) = node.target.as_name_expr() else {
+                        continue;
+                    };
+                    match &node.value {
+                        Some(_) => class.own.insert(&name.id),
+                        None => class.declared.insert(&name.id),
+                    };
+                    let annotation = match &*node.annotation {
+                        Expr::Subscript(node) => &node.value,
+                        other => other,
+                    };
+                    let is_field = node.value.as_ref().and_then(|value| field(value));
+                    if last_name(annotation) != "ClassVar" && is_field != Some(false) {
+                        class.fields.push(&name.id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let own = &class.own;
+        class.declared.retain(|name| !own.contains(name));
+        class
+    }
+}
+
+/// Whether the constructor can set what a call such as `field()` describes.
+fn field(value: &Expr) -> Option<bool> {
+    let call = value.as_call_expr()?;
+    if !["field", "Field", "ib", "attrib"].contains(&last_name(&call.func)) {
+        return None;
+    }
+    let init = call.arguments.find_keyword("init");
+    let init = init.and_then(|init| init.value.as_boolean_literal_expr());
+    Some(init.is_none_or(|init| init.value))
+}
+
+fn last_name(expression: &Expr) -> &str {
+    match expression {
+        Expr::Name(name) => &name.id,
+        Expr::Attribute(attribute) => &attribute.attr,
+        _ => "",
+    }
+}
+
+/// The last part of each name, for example `property` in `functools.cached_property`.
+fn decorator_names(all: &[Decorator]) -> impl Iterator<Item = &str> {
+    all.iter().map(|decorator| match &decorator.expression {
+        Expr::Call(call) => last_name(&call.func),
+        name => last_name(name),
+    })
 }
 
 /// What the core gets to know about a function. Equal names in a file are one object.
@@ -206,10 +298,8 @@ impl<'a> Collector<'_, 'a> {
 
     fn class(&mut self, node: &'a StmtClassDef) {
         let id = self.index.classes.len();
-        self.index.classes.push(Class {
-            name: self.full_name(&node.name),
-            methods: HashMap::new(),
-        });
+        let class = Class::new(self.full_name(&node.name), node);
+        self.index.classes.push(class);
         self.index
             .class_at
             .insert((self.file, node.range.start()), id);

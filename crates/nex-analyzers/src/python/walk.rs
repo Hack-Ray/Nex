@@ -1,6 +1,7 @@
 //! Follows the statements of a module or function in their order, with the values that names
 //! have at each place. Of branches every way counts.
 
+use super::libraries::Db;
 use super::modules::{Import, Module, Modules};
 use super::solve::{Key, Project, State, Unit};
 use super::source::File;
@@ -16,6 +17,8 @@ use std::rc::Rc;
 
 /// Bodies of loops in loops are walked again only up to this depth.
 const MAX_LOOPS: usize = 3;
+/// Of an `if` with many `elif`, the ones that count in the ways after them.
+const MAX_TESTS: usize = 8;
 
 /// Bytes of text in all names that one function or module binds. Each of them can be a bit
 /// longer than the last one.
@@ -75,8 +78,16 @@ pub struct Walker<'p, 'a> {
     names: Names<'a>,
     /// Names and their values before each change.
     changes: Vec<(&'a str, Option<Value>)>,
-    /// Nothing comes after a `return`.
-    is_dead: bool,
+    flow: Flow,
+    /// What names ever were in each `try`, `with` and loop around the code. An exception or a
+    /// `break` can come after any of these.
+    kept: Vec<Names<'a>>,
+    /// The innermost loop has a `break`, or a `break` or `continue`.
+    breaks: bool,
+    jumps: bool,
+    /// Functions that a framework calls for the annotation.
+    pub called: BTreeSet<Id>,
+    pub in_alias: bool,
     /// Everything that the names of the function ever were, for inner functions.
     ever: Names<'a>,
     outer: Vec<Rc<Names<'a>>>,
@@ -89,10 +100,21 @@ pub struct Walker<'p, 'a> {
     pub yields: Value,
 }
 
+/// Whether the code goes on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Flow {
+    #[default]
+    Always,
+    /// Only when a `with` hides an exception.
+    Perhaps,
+    /// Nothing comes after a `return`.
+    Never,
+}
+
 /// The names that one way through a branch changes.
-struct Way<'a> {
+pub struct Way<'a> {
     names: BTreeMap<&'a str, Option<Value>>,
-    is_dead: bool,
+    flow: Flow,
 }
 
 impl<'p, 'a> Walker<'p, 'a> {
@@ -108,7 +130,12 @@ impl<'p, 'a> Walker<'p, 'a> {
             found: Found::default(),
             names: Names::new(),
             changes: Vec::new(),
-            is_dead: false,
+            flow: Flow::Always,
+            kept: Vec::new(),
+            breaks: false,
+            jumps: false,
+            called: BTreeSet::new(),
+            in_alias: false,
             ever: Names::new(),
             outer: Vec::new(),
             globals: HashSet::new(),
@@ -206,6 +233,10 @@ impl<'p, 'a> Walker<'p, 'a> {
     }
 
     fn set(&mut self, name: &'a str, value: Option<Value>) {
+        if let (Some(kept), Some(value)) = (self.kept.last_mut(), &value) {
+            let all = kept.entry(name).or_default();
+            *all = std::mem::take(all).or(value.clone());
+        }
         let before = match value {
             Some(value) => self.names.insert(name, value),
             None => self.names.remove(name),
@@ -249,13 +280,13 @@ impl<'p, 'a> Walker<'p, 'a> {
         }
     }
 
-    fn give_attribute(&mut self, object: &Value, name: &'a str, value: Value, line: u32) {
+    pub fn give_attribute(&mut self, object: &Value, name: &'a str, value: Value, line: u32) {
         for ty in object.iter() {
             match ty {
-                Ty::Instance(class, _) | Ty::Class(class) => {
+                Ty::Instance(class, _) | Ty::Class(class, _) => {
                     self.set_property(*class, name, line);
                     let value = value.seen_from(None);
-                    self.give(Key::Attribute(*class, name), value);
+                    self.give(Key::Field(*class, name), value);
                 }
                 Ty::Module(module) => {
                     if let Some(file) = self.project.modules.file(module) {
@@ -301,11 +332,18 @@ impl<'p, 'a> Walker<'p, 'a> {
             }
             Expr::Attribute(attribute) => {
                 let object = self.eval(&attribute.value);
+                if attribute.attr == *"__dict__" {
+                    return self.forget_attributes(&object);
+                }
+                let line = self.line(&attribute.attr);
                 for ty in object.iter() {
-                    if let Ty::Instance(class, _) | Ty::Class(class) = ty {
-                        let key = Key::Attribute(*class, attribute.attr.as_str());
-                        let known = more(&self.read(key));
-                        self.give(key, known);
+                    if let Ty::Instance(class, _) | Ty::Class(class, _) = ty {
+                        let known = self.attribute(&ty.clone().into(), &attribute.attr, line);
+                        let is_container =
+                            |ty: &&Ty| matches!(ty, Ty::Tuple(_) | Ty::Many(_) | Ty::Map(_));
+                        let known: Value = known.iter().filter(is_container).cloned().collect();
+                        let key = Key::Field(*class, attribute.attr.as_str());
+                        self.give(key, more(&known));
                     }
                 }
             }
@@ -316,8 +354,9 @@ impl<'p, 'a> Walker<'p, 'a> {
     // ---- Branches ------------------------------------------------------------------------
 
     /// Go one way and come back.
-    fn way(&mut self, walk: impl FnOnce(&mut Self)) -> Way<'a> {
+    pub fn way(&mut self, walk: impl FnOnce(&mut Self)) -> Way<'a> {
         let mark = self.changes.len();
+        let before = self.flow;
         walk(self);
         let mut names = BTreeMap::new();
         for (name, before) in self.changes.split_off(mark).into_iter().rev() {
@@ -328,17 +367,20 @@ impl<'p, 'a> Walker<'p, 'a> {
             // The first one of these is the last value.
             names.entry(name).or_insert(now);
         }
-        let is_dead = std::mem::take(&mut self.is_dead);
-        Way { names, is_dead }
+        let flow = std::mem::replace(&mut self.flow, before);
+        Way { names, flow }
     }
 
     /// Go on after all ways. Unless one of them is always taken, nothing may have happened.
-    fn meet(&mut self, ways: Vec<Way<'a>>, is_complete: bool) {
-        if is_complete && !ways.is_empty() && ways.iter().all(|way| way.is_dead) {
-            self.is_dead = true;
-            return;
+    pub fn meet(&mut self, ways: Vec<Way<'a>>, is_complete: bool) {
+        let flow = ways.iter().map(|way| way.flow).min();
+        if let Some(flow) = flow.filter(|_| is_complete) {
+            self.flow = flow;
+            if flow == Flow::Never {
+                return;
+            }
         }
-        let live = ways.into_iter().filter(|way| !way.is_dead);
+        let live = ways.into_iter().filter(|way| way.flow != Flow::Never);
         let mut count = usize::from(!is_complete);
         let mut names: BTreeMap<&str, (usize, Value)> = BTreeMap::new();
         for way in live {
@@ -357,7 +399,24 @@ impl<'p, 'a> Walker<'p, 'a> {
         }
     }
 
-    fn looped(&mut self, body: &'a Suite, mut start: impl FnMut(&mut Self)) {
+    /// All values that names get on the way, also where it ends early.
+    fn keep(&mut self, walk: impl FnOnce(&mut Self)) -> Names<'a> {
+        self.kept.push(Names::new());
+        walk(self);
+        let kept = self.kept.pop().unwrap_or_default();
+        if let Some(outer) = self.kept.last_mut() {
+            for (name, value) in &kept {
+                let all = outer.entry(name).or_default();
+                *all = std::mem::take(all).or(value.clone());
+            }
+        }
+        kept
+    }
+
+    /// `body` runs any number of times, and then `last` unless there is a `break`.
+    fn looped(&mut self, body: &'a Suite, last: &'a Suite, mut start: impl FnMut(&mut Self)) {
+        let outer = (self.breaks, self.jumps);
+        (self.breaks, self.jumps) = (false, false);
         self.loops += 1;
         if self.loops > MAX_LOOPS {
             let mut assigned = Assigned::default();
@@ -369,13 +428,20 @@ impl<'p, 'a> Walker<'p, 'a> {
             }
         }
         for pass in 0..3 {
-            let way = self.way(|walker| {
-                start(walker);
-                walker.block(body);
+            let mut ways = Vec::new();
+            let mut kept = self.keep(|walker| {
+                ways.push(walker.way(|walker| {
+                    start(walker);
+                    walker.block(body);
+                }));
             });
-            let names: Vec<_> = way.names.keys().copied().collect();
+            if !self.jumps {
+                kept.clear();
+            }
+            let names: BTreeSet<_> = ways[0].names.keys().chain(kept.keys()).copied().collect();
             let before: Vec<_> = names.iter().map(|n| self.names.get(n).cloned()).collect();
-            self.meet(vec![way], false);
+            self.meet(ways, false);
+            self.apply(&kept);
             let mut grown: Vec<_> = names.into_iter().zip(before).collect();
             // Names that only exist in the body start anew each time.
             grown.retain(|(name, before)| {
@@ -392,6 +458,15 @@ impl<'p, 'a> Walker<'p, 'a> {
             }
         }
         self.loops -= 1;
+        let breaks = self.breaks;
+        (self.breaks, self.jumps) = outer;
+        match breaks {
+            true => {
+                let way = self.way(|walker| walker.block(last));
+                self.meet(vec![way], false);
+            }
+            false => self.block(last),
+        }
     }
 
     /// The value changes each time.
@@ -404,45 +479,75 @@ impl<'p, 'a> Walker<'p, 'a> {
     }
 
     fn try_block(&mut self, node: &'a StmtTry) {
-        let mark = self.changes.len();
-        let mut seen: Names = Names::new();
-        let body = self.way(|walker| {
-            walker.block(&node.body);
-            // An exception can come after any of these.
-            for (name, value) in &walker.changes[mark..] {
-                let now = walker.names.get(name).cloned().unwrap_or_default();
-                let all = seen.entry(name).or_insert(now);
-                *all = std::mem::take(all).or(value.clone().unwrap_or_default());
-            }
-            walker.block(&node.orelse);
-        });
-        let mut ways = vec![body];
-        for handler in &node.handlers {
-            let ast::ExceptHandler::ExceptHandler(handler) = handler;
-            ways.push(self.way(|walker| {
-                walker.apply(&seen);
-                if let Some(class) = &handler.type_ {
-                    walker.eval(class);
-                }
-                if let Some(name) = &handler.name {
-                    walker.bind(name, Value::other());
-                }
-                walker.block(&handler.body);
+        let mut ways = Vec::new();
+        let seen = self.keep(|walker| {
+            ways.push(walker.way(|walker| {
+                walker.block(&node.body);
+                walker.block(&node.orelse);
             }));
-        }
+        });
+        let raised = self.keep(|walker| {
+            for handler in &node.handlers {
+                let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                ways.push(walker.way(|walker| {
+                    walker.apply(&seen);
+                    if let Some(class) = &handler.type_ {
+                        walker.eval(class);
+                    }
+                    if let Some(name) = &handler.name {
+                        walker.bind(name, Value::other());
+                    }
+                    walker.block(&handler.body);
+                }));
+            }
+        });
         self.meet(ways, true);
-        if self.is_dead {
-            // It runs after a `return` too.
-            self.is_dead = false;
-            let last = self.way(|walker| {
-                walker.apply(&seen);
-                walker.block(&node.finalbody);
-            });
-            drop(last);
-            self.is_dead = true;
-        } else {
-            self.block(&node.finalbody);
+        if node.finalbody.is_empty() {
+            return;
         }
+        // It runs after a `return` or an exception too, but then nothing comes after it.
+        let flow = std::mem::take(&mut self.flow);
+        let names = seen.keys().chain(raised.keys()).copied();
+        let live: BTreeMap<_, _> = names.map(|n| (n, self.names.get(n).cloned())).collect();
+        self.apply(&seen);
+        self.apply(&raised);
+        let mark = self.changes.len();
+        self.block(&node.finalbody);
+        let changed: HashSet<_> = self.changes[mark..].iter().map(|(name, _)| *name).collect();
+        for (name, value) in live {
+            if !changed.contains(name) {
+                self.set(name, value);
+            }
+        }
+        self.flow = self.flow.max(flow);
+    }
+
+    fn with_block(&mut self, node: &'a ast::StmtWith) {
+        let mut can_hide = false;
+        for item in &node.items {
+            let context = self.eval(&item.context_expr);
+            can_hide |= context.iter().any(can_hide_exceptions);
+            let line = self.line(&item.context_expr);
+            let value = self.enter_context(&context, line);
+            if let Some(target) = &item.optional_vars {
+                self.give_names(target, value);
+            }
+        }
+        let mark = self.changes.len();
+        let mut kept = self.keep(|walker| walker.block(&node.body));
+        if can_hide {
+            // The first change has the value from before.
+            let mut seen = HashSet::new();
+            for (name, before) in &self.changes[mark..] {
+                if let (true, Some(before)) = (seen.insert(*name), before) {
+                    let all = kept.entry(name).or_default();
+                    *all = std::mem::take(all).or(before.clone());
+                }
+            }
+            self.apply(&kept);
+        }
+        // Nobody sees whether the object hides exceptions.
+        self.flow = self.flow.min(Flow::Perhaps);
     }
 
     fn apply(&mut self, seen: &Names<'a>) {
@@ -458,7 +563,7 @@ impl<'p, 'a> Walker<'p, 'a> {
 
     fn block(&mut self, body: &'a [Stmt]) {
         for stmt in body {
-            if self.is_dead {
+            if self.flow == Flow::Never {
                 return;
             }
             self.stmt(stmt);
@@ -475,14 +580,19 @@ impl<'p, 'a> Walker<'p, 'a> {
                 }
             }
             Stmt::AnnAssign(node) => {
-                let annotation = self.annotation(&node.annotation);
                 let value = match &node.value {
+                    // It can have a dependency too.
+                    Some(value) if self.in_class && value.is_call_expr() => {
+                        self.typed(Some(&node.annotation), Some(value))
+                    }
                     Some(value) => {
+                        let annotation = self.annotation(&node.annotation);
                         let value = self.eval(value);
                         refine(annotation, value)
                     }
                     // Fields of a class are given to its constructor.
-                    None => annotation,
+                    None if self.in_class => self.typed(Some(&node.annotation), None),
+                    None => self.annotation(&node.annotation),
                 };
                 self.give_names(&node.target, value);
             }
@@ -496,48 +606,36 @@ impl<'p, 'a> Walker<'p, 'a> {
                 let value = node.value.as_ref().map(|value| self.eval(value));
                 let value = value.unwrap_or(Ty::None.into());
                 self.returns = std::mem::take(&mut self.returns).or(value);
-                self.is_dead = true;
+                self.flow = Flow::Never;
             }
             Stmt::Raise(node) => {
                 for part in node.exc.iter().chain(&node.cause) {
                     self.eval(part);
                 }
-                self.is_dead = true;
+                self.flow = Flow::Never;
             }
             Stmt::If(node) => self.if_block(node),
             Stmt::For(node) => {
                 let all = self.eval(&node.iter);
                 let line = self.line(&*node.iter);
                 let item = self.iterate(&all, line);
-                self.looped(&node.body, |walker| {
+                self.looped(&node.body, &node.orelse, |walker| {
                     walker.give_names(&node.target, item.clone())
                 });
-                self.block(&node.orelse);
             }
             Stmt::While(node) => {
-                self.looped(&node.body, |walker| {
+                self.looped(&node.body, &node.orelse, |walker| {
                     walker.eval(&node.test);
-                    walker.narrow(&node.test);
+                    walker.narrow(&node.test, true);
                 });
                 self.eval(&node.test);
-                self.block(&node.orelse);
             }
-            Stmt::With(node) => {
-                for item in &node.items {
-                    let context = self.eval(&item.context_expr);
-                    let line = self.line(&item.context_expr);
-                    let value = self.enter_context(&context, line);
-                    if let Some(target) = &item.optional_vars {
-                        self.give_names(target, value);
-                    }
-                }
-                self.block(&node.body);
-            }
+            Stmt::With(node) => self.with_block(node),
             Stmt::Try(node) => self.try_block(node),
             Stmt::Match(node) => self.match_block(node),
             Stmt::Assert(node) => {
                 self.eval(&node.test);
-                self.narrow(&node.test);
+                self.narrow(&node.test, true);
                 if let Some(message) = &node.msg {
                     self.eval(message);
                 }
@@ -555,27 +653,30 @@ impl<'p, 'a> Walker<'p, 'a> {
                     .extend(node.names.iter().map(|name| name.as_str()));
             }
             Stmt::TypeAlias(node) => {
-                let value = self.annotation(&node.value).alias();
+                let value = self.alias(|walker| walker.annotation(&node.value));
                 self.give_names(&node.name, value);
             }
             Stmt::Import(node) => self.import(node),
             Stmt::ImportFrom(node) => self.import_from(node),
             Stmt::FunctionDef(node) => self.define(node),
             Stmt::ClassDef(node) => self.class(node),
-            Stmt::Nonlocal(_)
-            | Stmt::Pass(_)
-            | Stmt::Break(_)
-            | Stmt::Continue(_)
-            | Stmt::IpyEscapeCommand(_) => {}
+            Stmt::Break(_) | Stmt::Continue(_) => {
+                self.breaks |= stmt.is_break_stmt();
+                self.jumps = true;
+                self.flow = Flow::Never;
+            }
+            Stmt::Nonlocal(_) | Stmt::Pass(_) | Stmt::IpyEscapeCommand(_) => {}
         }
     }
 
     fn if_block(&mut self, node: &'a ast::StmtIf) {
         self.eval(&node.test);
         let mut ways = vec![self.way(|walker| {
-            walker.narrow(&node.test);
+            walker.narrow(&node.test, true);
             walker.block(&node.body);
         })];
+        // Tests that were not true before a clause.
+        let mut failed = vec![&*node.test];
         let mut is_complete = false;
         for clause in &node.elif_else_clauses {
             if let Some(test) = &clause.test {
@@ -583,22 +684,45 @@ impl<'p, 'a> Walker<'p, 'a> {
             }
             is_complete |= clause.test.is_none();
             ways.push(self.way(|walker| {
+                failed.iter().for_each(|test| walker.narrow(test, false));
                 if let Some(test) = &clause.test {
-                    walker.narrow(test);
+                    walker.narrow(test, true);
                 }
                 walker.block(&clause.body);
             }));
+            failed.extend(clause.test.iter().filter(|_| ways.len() < MAX_TESTS));
         }
-        self.meet(ways, is_complete);
+        if !is_complete {
+            ways.push(self.way(|walker| {
+                failed.iter().for_each(|test| walker.narrow(test, false));
+            }));
+        }
+        self.meet(ways, true);
     }
 
-    /// Where `isinstance(name, Class)` is true, the name has that type.
-    fn narrow(&mut self, test: &'a Expr) {
+    /// The name has only values for which the test is true, or not. Where
+    /// `isinstance(name, Class)` is true, it has that type.
+    pub fn narrow(&mut self, test: &'a Expr, is_true: bool) {
         match test {
-            Expr::BoolOp(node) if node.op == ast::BoolOp::And => {
-                node.values.iter().for_each(|value| self.narrow(value));
+            Expr::UnaryOp(node) if node.op == ast::UnaryOp::Not => {
+                self.narrow(&node.operand, !is_true);
             }
-            Expr::Call(call) => {
+            Expr::BoolOp(node) if (node.op == ast::BoolOp::And) == is_true => {
+                let values = node.values.iter();
+                values.for_each(|value| self.narrow(value, is_true));
+            }
+            Expr::Name(name) => {
+                let Some(value) = self.names.get(name.id.as_str()) else {
+                    return;
+                };
+                let fits = |ty: &&Ty| ty.is_true().is_none_or(|is| is == is_true);
+                let fitting: Value = value.iter().filter(fits).cloned().collect();
+                // Otherwise something that nobody sees has changed it.
+                if !fitting.is_empty() && fitting != *value {
+                    self.set(&name.id, Some(fitting));
+                }
+            }
+            Expr::Call(call) if is_true => {
                 let is_test = matches!(&*call.func, Expr::Name(name) if name.id == "isinstance");
                 let [Expr::Name(name), class] = &*call.arguments.args else {
                     return;
@@ -725,10 +849,25 @@ impl<'p, 'a> Walker<'p, 'a> {
         for Alias { name, asname, .. } in &node.names {
             if name != "*" {
                 let line = self.line(node);
-                let value = self.attribute(&from, name, line);
+                let value = match self.part_of_itself(&from, name) {
+                    Some(part) => Ty::Module(part).into(),
+                    None => self.attribute(&from, name, line),
+                };
                 self.bind(asname.as_ref().unwrap_or(name), value);
             }
         }
+    }
+
+    /// `from . import name` in `__init__.py` means the file with this name. The name in the file
+    /// itself is only what this import gives it.
+    fn part_of_itself(&self, from: &Value, name: &str) -> Option<Module> {
+        let modules = &self.project.modules;
+        from.iter().find_map(|ty| match ty {
+            Ty::Module(module) if modules.file(module) == Some(self.file) => {
+                modules.child(module, name)
+            }
+            _ => None,
+        })
     }
 
     // ---- Functions and classes -----------------------------------------------------------
@@ -770,7 +909,7 @@ impl<'p, 'a> Walker<'p, 'a> {
             let value = self.eval(base);
             // `Base[T]` with a library class is that class.
             bases.push(value.each(|ty| match ty {
-                Ty::Alias(_) => Value::other(),
+                Ty::Alias(..) => Value::other(),
                 other => other.clone().into(),
             }));
         }
@@ -784,20 +923,23 @@ impl<'p, 'a> Walker<'p, 'a> {
         self.outer.extend(around);
         let names = std::mem::take(&mut self.names);
         let changes = std::mem::take(&mut self.changes);
+        let kept = std::mem::take(&mut self.kept);
+        let flow = self.flow;
         let in_class = std::mem::replace(&mut self.in_class, true);
         self.block(&node.body);
         self.in_class = in_class;
         self.changes = changes;
+        self.kept = kept;
+        self.flow = flow;
         let own = std::mem::replace(&mut self.names, names);
         self.outer.truncate(outer);
-        self.is_dead = false;
         let methods = &self.project.index.classes[id].methods;
         for (name, value) in own {
             if !methods.contains_key(name) {
                 self.give(Key::Attribute(id, name), value);
             }
         }
-        self.bind(&node.name, Ty::Class(id).into());
+        self.bind(&node.name, Ty::Class(id, Own::Exact).into());
     }
 
     fn function(&mut self, id: Id, outer: Vec<Rc<Names<'a>>>) {
@@ -808,13 +950,14 @@ impl<'p, 'a> Walker<'p, 'a> {
         self.globals.clear();
         self.outer = outer;
         self.func = Some(id);
-        self.is_dead = false;
+        self.flow = Flow::Always;
+        self.kept.clear();
         self.returns = Value::default();
         self.yields = Value::default();
         let known = self.inner.len();
         self.parameters(id, &func.node.parameters);
         self.block(&func.node.body);
-        if !self.is_dead {
+        if self.flow == Flow::Always {
             self.returns = std::mem::take(&mut self.returns).or(Ty::None.into());
         }
         let ever = Rc::new(std::mem::take(&mut self.ever));
@@ -881,18 +1024,14 @@ impl<'p, 'a> Walker<'p, 'a> {
         for parameter in all.chain(&parameters.kwonlyargs) {
             if let Some(class) = class.take() {
                 let value = match of_class {
-                    true => Ty::Class(class),
+                    true => Ty::Class(class, Own::Yes),
                     false => Ty::Instance(class, Own::Yes),
                 };
                 self.bind(parameter.name(), value.into());
                 continue;
             }
             // It belongs to the function, since frameworks give it a meaning there.
-            let default = parameter.default().map(|e| self.eval(e));
-            let mut value = match parameter.annotation() {
-                Some(annotation) => self.annotation(annotation),
-                None => default.unwrap_or_default().or(Value::unknown()),
-            };
+            let mut value = self.typed(parameter.annotation(), parameter.default());
             if value.is_vague() {
                 let given = self.read(Key::Parameter(id, parameter.name().as_str()));
                 // Callers that nobody sees can give anything else.
@@ -919,6 +1058,7 @@ impl<'p, 'a> Walker<'p, 'a> {
     /// The body belongs to the code around it.
     pub fn lambda(&mut self, node: &'a ast::ExprLambda) -> Value {
         let mut value = Value::default();
+        let kept = std::mem::take(&mut self.kept);
         self.way(|walker| {
             for parameter in node.parameters.iter().flat_map(|p| p.iter()) {
                 if let Some(default) = parameter.default() {
@@ -928,6 +1068,7 @@ impl<'p, 'a> Walker<'p, 'a> {
             }
             value = walker.eval(&node.body);
         });
+        self.kept = kept;
         value.lambda()
     }
 
@@ -938,6 +1079,7 @@ impl<'p, 'a> Walker<'p, 'a> {
         element: impl FnOnce(&mut Self) -> Value,
     ) -> Value {
         let mut value = Value::default();
+        let kept = std::mem::take(&mut self.kept);
         self.way(|walker| {
             for generator in generators {
                 let all = walker.eval(&generator.iter);
@@ -951,6 +1093,7 @@ impl<'p, 'a> Walker<'p, 'a> {
             }
             value = element(walker);
         });
+        self.kept = kept;
         value
     }
 
@@ -964,14 +1107,25 @@ impl<'p, 'a> Walker<'p, 'a> {
             Operator::Add => super::strings::add(left, right),
             Operator::Mod => super::strings::percent(left, right),
             Operator::BitOr => {
-                let is_type = |ty: &Ty| matches!(ty, Ty::Class(_) | Ty::External(_) | Ty::Alias(_));
+                let is_type =
+                    |ty: &Ty| matches!(ty, Ty::Class(..) | Ty::External(_) | Ty::Alias(..));
                 match left.iter().any(is_type) || right.iter().any(is_type) {
-                    true => self.meaning(left).or(self.meaning(right)).alias(),
+                    true => self.alias(|w| w.meaning(left).or(w.meaning(right))),
                     false => super::strings::other(left, right),
                 }
             }
             _ => super::strings::other(left, right),
         }
+    }
+}
+
+/// Whether a `with` can go on after an exception in its body.
+fn can_hide_exceptions(context: &Ty) -> bool {
+    match context {
+        Ty::Db(Db::Transaction(_)) => true,
+        Ty::Db(_) => false,
+        Ty::External(path) => &**path != "builtins.open()",
+        _ => true,
     }
 }
 
