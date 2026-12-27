@@ -1,7 +1,7 @@
 //! SQL Server scripts, parsed offline by the .NET worker in `workers/Nex.SqlServer`.
 //! Everything specific to T-SQL is here or in that worker.
 
-use crate::worker::{find, Worker};
+use crate::worker::{find, Worker, VERSION};
 use nex_core::analysis::Registry;
 use nex_core::error::Result;
 use nex_core::DatabaseRules;
@@ -30,7 +30,7 @@ impl DatabaseRules for SqlServer {
 }
 
 pub fn sql_server(program: PathBuf) -> Worker {
-    Worker::new(program, "tsql", EXTENSIONS, Some(&SqlServer), PATIENCE)
+    Worker::new(program, "tsql", EXTENSIONS, Some(&SqlServer), PATIENCE).release(VERSION)
 }
 
 pub(crate) fn register(registry: &mut Registry) -> Result<()> {

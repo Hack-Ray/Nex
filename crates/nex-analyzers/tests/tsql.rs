@@ -702,3 +702,62 @@ GRANT SELECT ON dbo.T TO $(Reader);
         assert!(result.definitions.is_empty() && result.surroundings.is_none());
     }
 }
+
+/// An update of nex or its removal deletes the files of a worker that runs. It loads its
+/// libraries when it first needs them, so what it still finds then is not certain.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn given_a_library_that_goes_away_then_the_worker_never_finishes() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    use std::{env, fs, path::PathBuf};
+    let installed = PathBuf::from(env::var_os(WORKER_VARIABLE).unwrap());
+    let folder = env::temp_dir().join(format!("nex-gone-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    for entry in fs::read_dir(installed.parent().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            fs::copy(&path, folder.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    let run = |goes_away: bool| {
+        let mut worker = Command::new(folder.join(installed.file_name().unwrap()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = worker.stdin.take().unwrap();
+        let mut output = BufReader::new(worker.stdout.take().unwrap());
+        let mut line = String::new();
+        writeln!(input, r#"{{"type":"hello","protocol":2}}"#).unwrap();
+        output.read_line(&mut line).unwrap();
+        assert!(line.contains("hello"), "{line}");
+        // Never loaded for this input, so Windows can delete it too and nothing else fails.
+        let library = folder.join("System.Collections.Immutable.dll");
+        if goes_away {
+            fs::remove_file(library).unwrap();
+        }
+        let file = r#"{"type":"analyze","id":0,"language":"tsql","database_kind":"sqlserver","file":"a.sql","parameters":"","text":"SELECT 1"}"#;
+        writeln!(input, "{file}\n{{\"type\":\"end\",\"count\":1}}").unwrap();
+        drop(input);
+        let (mut rest, mut error) = (String::new(), String::new());
+        output.read_to_string(&mut rest).unwrap();
+        worker
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut error)
+            .unwrap();
+        let is_done = rest.contains(r#""type":"end""#);
+        (worker.wait().unwrap().success(), is_done, error)
+    };
+    assert_eq!(run(false), (true, true, String::new()));
+    let (success, is_done, error) = run(true);
+    let _ = fs::remove_dir_all(&folder);
+    assert!(!success && !is_done, "{error}");
+    assert!(
+        error.contains("System.Collections.Immutable.dll is gone"),
+        "{error}"
+    );
+}

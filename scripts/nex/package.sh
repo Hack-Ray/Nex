@@ -1,0 +1,94 @@
+#!/bin/sh
+# Collects what a nex package holds: nex, both workers with one .NET runtime, and licenses.
+# Usage: package.sh <linux-x64 | win-x64> <nex binary> <new directory>
+# Needs the .NET SDK, cargo and jq, for Linux also the package musl-dev. The caller compresses the directory.
+set -eu
+rid=$1
+nex=$2
+out=$3
+workers=$(cd "$(dirname "$0")/../../workers" && pwd)
+parts=$out.parts
+fail() { echo "package.sh: $1" >&2; exit 1; }
+case $rid in
+    linux-x64) exe= ;;
+    win-x64) exe=.exe ;;
+    *) fail "unknown runtime $rid" ;;
+esac
+rm -rf "$parts"
+mkdir "$out"
+
+for worker in SqlServer CSharp; do
+    dotnet publish "$workers/Nex.$worker" --configuration Release --runtime "$rid" --self-contained true \
+        -p:DebugType=None --output "$parts/$worker"
+    # Both workers use the files of one folder, so none may need another version of a file.
+    (cd "$parts/$worker" && find . -type f) >"$parts/files"
+    while IFS= read -r file; do
+        if [ -e "$out/$file" ] && ! cmp -s "$parts/$worker/$file" "$out/$file"; then
+            fail "the workers need different versions of $file"
+        fi
+    done <"$parts/files"
+    cp -R "$parts/$worker/." "$out/"
+done
+cp "$nex" "$out/nex$exe"
+version=$(cargo pkgid --manifest-path "$workers/../Cargo.toml" -p nex-cli | tr -d '\r' | sed 's/.*[#@]//')
+echo "$version" >"$out/VERSION"
+
+# The notices come from the packages themselves. An unknown license stops the packaging.
+cache=$(dotnet nuget locals global-packages --list | tr -d '\r' | sed 's/^[^:]*: *//' | tr '\\' /)
+jq -r '.targets[] | to_entries[] | select(.value.runtime or .value.native) | .key' "$out"/nex-*-worker.deps.json |
+    tr -d '\r' | sed '/^nex-/d; s/^runtimepack\.//' | sort -u >"$parts/packages"
+[ -s "$parts/packages" ] || fail "no packages found"
+while IFS=/ read -r id number; do
+    package=$cache/$(echo "$id" | tr '[:upper:]' '[:lower:]')/$number
+    notices=$out/licenses/$id
+    mkdir -p "$notices"
+    cp "$package"/*.nuspec "$notices/"
+    grep -q '<license type="expression">MIT</license>' "$notices"/*.nuspec || fail "check the license of $id $number"
+    for file in "$package"/LICENSE.TXT "$package"/THIRD-PARTY-NOTICES.TXT "$package"/ThirdPartyNotices.rtf; do
+        [ ! -f "$file" ] || cp "$file" "$notices/"
+    done
+done <"$parts/packages"
+# Some packages only name the license, so add its text below their own copyright notice.
+permission=$(sed -n '/^Permission is hereby granted/,$p' "$out/licenses/System.Collections.Immutable/LICENSE.TXT")
+[ -n "$permission" ] || fail "the text of the MIT license was not found"
+for notices in "$out"/licenses/*; do
+    [ ! -f "$notices/LICENSE.TXT" ] || continue
+    copyright=$(sed -n 's:.*<copyright>\(.*\)</copyright>.*:\1:p' "$notices"/*.nuspec)
+    [ -n "$copyright" ] || fail "no copyright notice in $notices"
+    printf 'MIT License\n\n%s\n\n%s\n' "$copyright" "$permission" >"$notices/LICENSE.TXT"
+done
+
+# The same for what is compiled into nex. A package has the texts of all licenses it offers.
+case $rid in
+    linux-x64) target=x86_64-unknown-linux-musl ;;
+    win-x64) target=x86_64-pc-windows-msvc ;;
+esac
+cargo metadata --format-version 1 --locked --manifest-path "$workers/../Cargo.toml" --filter-platform "$target" >"$parts/metadata"
+jq -r '.packages[] | select(.source) | [.name, .version, .license, .manifest_path] | @tsv' "$parts/metadata" |
+    tr -d '\r' | tr '\\' / >"$parts/crates"
+grep -q libsqlite3-sys "$parts/crates" || fail "no Rust packages found"
+notices=$out/licenses/nex
+mkdir "$notices"
+tab=$(printf '\t')
+while IFS=$tab read -r id number license manifest; do
+    case $license in
+        MIT | "MIT OR Apache-2.0" | "Apache-2.0 OR MIT" | MIT/Apache-2.0 | "Unlicense OR MIT") texts=MIT ;;
+        "(MIT OR Apache-2.0) AND Unicode-3.0") texts="MIT UNICODE" ;;
+        *) fail "check the license $license of $id $number" ;;
+    esac
+    for text in $texts; do
+        file=${manifest%/*}/LICENSE-$text
+        [ -f "$file" ] || file=${manifest%/*}/LICENSE
+        printf '==== %s %s ====\n\n' "$id" "$number"
+        cat "$file"
+        echo
+    done
+done <"$parts/crates" >"$notices/packages.txt"
+printf '==== SQLite ====\n\nSQLite is in the public domain, see https://sqlite.org/copyright.html\n' >>"$notices/packages.txt"
+# The standard library of Rust, and on Linux the C library.
+cp "$(rustc --print sysroot | tr -d '\r' | tr '\\' /)/share/doc/rust/COPYRIGHT-library.html" "$notices/rust-library.html"
+[ "$rid" != linux-x64 ] || cp /usr/share/doc/musl-dev/copyright "$notices/musl.txt"
+
+find "$out" -type f -exec chmod 644 {} +
+chmod 755 "$out/nex$exe" "$out"/nex-*-worker"$exe"
+rm -rf "$parts"
