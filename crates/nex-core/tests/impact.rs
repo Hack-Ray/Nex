@@ -626,4 +626,12 @@ fn a_new_source_inside_of_another_deletes_nothing() {
     let now = status(&sandbox.open(), &sandbox.registry()).unwrap();
     let changed: Vec<_> = now.sources[2].changes.iter().map(|c| &*c.file).collect();
     assert_eq!(changed, ["more/old.sql"]);
+
+    // The published comparison must still distinguish an actual deletion from
+    // a file that could have been reassigned to the new nested source.
+    sandbox.scan();
+    let (_, published) =
+        published_impact(&sandbox.open(), &sandbox.registry(), None, usize::MAX).unwrap();
+    assert_eq!(changes(&published), changes(&report));
+    assert_eq!(published.sources[2].files, report.sources[2].files);
 }

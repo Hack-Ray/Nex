@@ -282,3 +282,29 @@ fn given_live_settings_changes_then_default_impact_still_compares_published_sour
     assert_eq!(stale["snapshot"], comparison["snapshot"]);
     assert_eq!(stale["data"], comparison["data"]);
 }
+
+#[test]
+fn given_a_new_nested_source_then_published_impact_does_not_claim_a_deletion() {
+    let p = Project::new("nested");
+    fs::create_dir(p.0.join("src")).unwrap();
+    let sample = p.0.join("src/sample.py");
+    fs::write(&sample, "def sample():\n    return 1\n").unwrap();
+    p.cli(&["scan"]);
+    p.cli(&["add", "src", "--as", "nested"]);
+    p.cli(&["scan"]);
+    let cli: Value = serde_json::from_str(&p.cli(&["impact", "--base", "1", "--json"])).unwrap();
+    let query = [("nex_impact", json!({}))];
+    let first = p.calls(&query);
+    let impact = &first[0]["result"]["structuredContent"]["data"];
+    for report in [&cli, impact] {
+        assert_eq!(report["changes"][0]["change"], "unconfirmed", "{report}");
+        assert_eq!(report["changes"][0]["reason"], "moved_source");
+        assert_eq!(report["sources"][0]["files"], json!([]));
+    }
+    p.cli(&["remove", "nested"]);
+    fs::remove_file(sample).unwrap();
+    let after = p.calls(&query);
+    let stale = &after[0]["result"]["structuredContent"];
+    assert_eq!(stale["stale"], true);
+    assert_eq!(&stale["data"], impact);
+}

@@ -350,7 +350,7 @@ pub fn published_impact(
             "comparison needs two versioned snapshots",
         ));
     };
-    let paths = Paths::at_version(after);
+    let paths = Paths::at_version(before, after);
     let comparison = Comparison::new(
         Side::new(&old.graph, before),
         Side::new(&now.graph, after),
@@ -890,8 +890,17 @@ impl<'a> Comparison<'a> {
                     if let Some(around) = self.new.files.closed_around(&d.source, &d.file) {
                         problem = problem.or(Some(("unreadable".into(), around.file.clone())));
                     } else if let Some(other) = self.paths.moved(&d.source, &d.file) {
-                        let detail =
-                            format!("{} belongs to the source {} now", d.file, self.alias(other));
+                        let detail = match other {
+                            compare::Reassignment::Known(id) => {
+                                format!("{} belongs to the source {} now", d.file, self.alias(id))
+                            }
+                            compare::Reassignment::Possible => {
+                                format!(
+                                    "{} may belong to a nested source in the published snapshot",
+                                    d.file
+                                )
+                            }
+                        };
                         return unsure("moved_source", detail);
                     } else if self.paths.has(&d.source, &d.file) {
                         // An analyzer that cannot run may declare fewer types.
