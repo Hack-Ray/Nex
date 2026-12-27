@@ -214,6 +214,10 @@ fn a_method_name_alone_is_no_proof_of_a_database() {
             &["2 f ? unknown_command", "3 f ? unknown_command", "4 f ? unknown_command"],
         ),
         (
+            "from sqlalchemy import text\nasync def f(session):\n    await session.stream_scalars(text('/* audit */ SELECT id FROM orders'))\n    session.exec(text('SELECT* FROM orders'))\n    session.exec('run a task')\n",
+            &["3 f ? unknown_command", "4 f ? unknown_command"],
+        ),
+        (
             "def f(conn):\n    conn.execute('/* unfinished SELECT 1')\n    conn.execute('select_order')\n    conn.execute('delete2')\n    conn.execute('select$task')\n",
             &[],
         ),

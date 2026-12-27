@@ -371,8 +371,11 @@ impl<'a> Walker<'_, 'a> {
 
     /// Without a known receiver only the names and the text tell something.
     pub fn looks_like_sql(&self, name: &str, call: &Call) -> bool {
-        // Asyncpg accepts SQL in these calls, while other drivers may not.
-        let needs_sql_argument = matches!(name, "cursor" | "copy_from_query" | "fetchmany");
+        // These methods can take SQL, depending on the driver.
+        let needs_sql_argument = matches!(
+            name,
+            "cursor" | "copy_from_query" | "fetchmany" | "stream_scalars" | "exec"
+        );
         let is_statement = |ty: &Ty| match ty {
             Ty::Text(text) | Ty::Statement(text) => text.is_statement(),
             Ty::External(path) => libraries::is_query(path),
