@@ -74,22 +74,27 @@ jq -r --rawfile linked "$parts/linked" '($linked | split("\n")) as $linked | .pa
     select(.source and ("\(.name) \(.version)" | IN($linked[]))) |
     [.name, .version, .license, .manifest_path] | @tsv' "$parts/metadata" |
     tr -d '\r' | tr '\\' / >"$parts/crates"
-for id in libsqlite3-sys pg_query; do
+for id in libsqlite3-sys pg_query ruff_python_parser; do
     grep -q "^$id$tab" "$parts/crates" || fail "the Rust package $id was not found"
 done
 notices=$out/licenses/nex
 mkdir "$notices"
 while IFS=$tab read -r id number license manifest; do
     case $license in
-        MIT | "MIT OR Apache-2.0" | "Apache-2.0 OR MIT" | MIT/Apache-2.0 | "Unlicense OR MIT") texts=MIT ;;
-        Apache-2.0) texts=APACHE ;;
-        "(MIT OR Apache-2.0) AND Unicode-3.0") texts="MIT UNICODE" ;;
+        MIT | "MIT OR Apache-2.0" | "Apache-2.0 OR MIT" | MIT/Apache-2.0 | "Unlicense OR MIT" | \
+            "Zlib OR Apache-2.0 OR MIT") texts=MIT ;;
+        Apache-2.0 | "Apache-2.0 OR BSL-1.0") texts=APACHE ;;
+        "(MIT OR Apache-2.0) AND Unicode-3.0" | \
+            "(MIT OR Apache-2.0) AND Unicode-DFS-2016") texts="MIT UNICODE" ;;
         *) fail "check the license $license of $id $number" ;;
     esac
     for text in $texts; do
         file=${manifest%/*}/LICENSE-$text
+        [ -f "$file" ] || file=$file.md
         [ -f "$file" ] || file=${manifest%/*}/LICENSE
         [ -f "$file" ] || file=$licenses/$id-$number.txt
+        # All parts of Ruff have the license of the whole, which its source package has.
+        [ -f "$file" ] || file=$licenses/${id%%_*}-$number.txt
         [ -f "$file" ] || fail "no license text for $id $number"
         printf '==== %s %s ====\n\n' "$id" "$number"
         cat "$file"

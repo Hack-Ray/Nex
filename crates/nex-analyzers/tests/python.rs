@@ -208,6 +208,20 @@ fn a_method_name_alone_is_no_proof_of_a_database() {
             "class Runner:\n    def execute(self, sql): pass\n    def go(self): self.execute('DELETE FROM orders')\nclass Child(Runner): pass\nRunner().execute('DELETE FROM orders')\nChild().execute('DELETE FROM orders')\n",
             &["3 Runner.go CALLS Runner.execute", "5 - CALLS Runner.execute", "6 - CALLS Runner.execute"],
         ),
+        // What a call gets can be clear although its name is not, but not every sentence is SQL.
+        (
+            "from lib import execute, load\nimport lib\ndef f(x, log):\n    execute('DELETE FROM orders')\n    load('SELECT * FROM orders')\n    lib.db().rows(sql='insert into orders values (1)')\n    x.ask('UPDATE orders SET a = 1')\n    log.info('DELETE FROM orders')\n    x.ask('Select an order from the list')\n    x.ask('SELECT one')\n",
+            &["4 f ? unknown_command", "5 f ? unknown_command", "6 f ? unknown_command", "7 f ? unknown_command"],
+        ),
+        (
+            "from django.db import connections\ndef f():\n    connections['a'].cursor().execute('SELECT 1')\n",
+            &["3 f ? unsupported_database_call"],
+        ),
+        // Something else calls the method, with a text that is not there.
+        (
+            "import psycopg\ndef f(texts):\n    cur = psycopg.connect().cursor()\n    list(map(cur.execute, texts))\n    run(cur.close)\n",
+            &["4 f ? dynamic_sql"],
+        ),
         // Libraries that nex does not analyze.
         (
             "import sqlite3, celery, pandas as pd, logging\nfrom django.db import connection\ndef f(app):\n    sqlite3.connect('x').execute('SELECT 1')\n    with connection.cursor() as c:\n        c.execute('SELECT 1')\n    pd.read_sql('SELECT 1', x)\n    celery.Task().execute(1)\n    logging.info('SELECT 1')\n    open('x').write('SELECT 1')\n",

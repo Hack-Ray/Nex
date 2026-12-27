@@ -87,6 +87,10 @@ impl SourceAnalyzer for PythonAnalyzer {
         true
     }
 
+    fn is_built_in(&self) -> bool {
+        true
+    }
+
     fn skips_packages(&self) -> bool {
         true
     }

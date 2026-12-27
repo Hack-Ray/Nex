@@ -99,6 +99,7 @@ impl<'a> Walker<'_, 'a> {
         };
         let arguments = self.arguments(&node.arguments);
         self.pass_classes(&callee, &arguments);
+        self.pass_methods(&arguments);
         if let Expr::Attribute(method) = &*node.func {
             self.fill(&callee, method, &arguments);
         }
@@ -431,9 +432,13 @@ impl<'a> Walker<'_, 'a> {
 
     /// Nothing shows what the object is.
     fn call_unknown(&mut self, name: &str, call: &Call<'a>) {
-        if call.receiver.is_some() && self.looks_like_sql(name, call) {
-            let receiver = call.receiver.unwrap_or_default();
-            let detail = format!("{name} gets a text, but the type of {receiver} is unknown");
+        if self.looks_like_sql(name, call) {
+            let detail = match call.receiver {
+                Some(receiver) => {
+                    format!("{name} gets a text, but the type of {receiver} is unknown")
+                }
+                None => format!("{name} gets a text, but it is not known what that is"),
+            };
             self.report("unknown_command", detail, call.line);
         } else if self.project.index.known.contains(name) && !name.starts_with("__") {
             self.unresolved(name, call.line);
@@ -511,7 +516,7 @@ impl<'a> Walker<'_, 'a> {
                 let detail = format!("nex does not analyze {name} of {library}");
                 self.report("unsupported_database_call", detail, call.line);
             }
-        } else if path.contains('.') && self.looks_like_sql(name, call) {
+        } else if self.looks_like_sql(name, call) {
             self.call_unknown(name, call);
         }
         eval::external(path, "()")

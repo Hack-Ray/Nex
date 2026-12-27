@@ -335,6 +335,32 @@ pub fn runs_sql(name: &str) -> bool {
     )
 }
 
+/// Methods that write a text somewhere or make another one of it.
+pub fn keeps_text(name: &str) -> bool {
+    matches!(
+        name,
+        "add"
+            | "append"
+            | "critical"
+            | "debug"
+            | "error"
+            | "exception"
+            | "extend"
+            | "info"
+            | "insert"
+            | "log"
+            | "print"
+            | "put"
+            | "set"
+            | "setdefault"
+            | "text"
+            | "update"
+            | "warn"
+            | "warning"
+            | "write"
+    )
+}
+
 /// Names that people give to connections and the like, or to SQL.
 pub fn sounds_like_sql(name: &str) -> bool {
     let name = name.to_lowercase();

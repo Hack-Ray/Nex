@@ -52,6 +52,12 @@ pub trait SourceAnalyzer {
         false
     }
 
+    /// Whether it is a part of nex and can always run. A report then has it only when it was
+    /// used, since there is nothing else to tell.
+    fn is_built_in(&self) -> bool {
+        false
+    }
+
     /// Those of [`Self::extensions`] that are not text. nex does not open such files; the
     /// unit has only a [`Unit::path`].
     fn binaries(&self) -> &[&str] {

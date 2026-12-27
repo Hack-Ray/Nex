@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 /// Parts of the way to something in a library.
-const MAX_PATH: usize = 6;
+const MAX_PATH: usize = 10;
 /// Modules that take names from others with `*`.
 const MAX_STARS: usize = 8;
 

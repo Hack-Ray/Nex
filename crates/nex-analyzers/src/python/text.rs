@@ -143,6 +143,26 @@ impl Text {
         }
     }
 
+    /// Whether it can hardly be anything but SQL that uses a table or procedure.
+    pub fn is_statement(&self) -> bool {
+        let mut words = self.value.split_whitespace();
+        let first = words.next().unwrap_or_default();
+        // `Select an order from the list` is a sentence.
+        let one_case = [first.to_uppercase(), first.to_lowercase()].contains(&first.to_owned());
+        let has = |word: &str| {
+            let mut words = self.value.split_whitespace();
+            words.any(|w| w.eq_ignore_ascii_case(word))
+        };
+        one_case
+            && match first.to_ascii_lowercase().as_str() {
+                "select" | "delete" => has("from"),
+                "insert" | "merge" => has("into"),
+                "update" => has("set"),
+                "with" => has("as") && has("select"),
+                _ => false,
+            }
+    }
+
     /// Whether it starts like a statement.
     pub fn is_sql(&self) -> bool {
         const FIRST: [&str; 15] = [

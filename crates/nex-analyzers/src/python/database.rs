@@ -92,6 +92,24 @@ impl<'a> Walker<'_, 'a> {
         }
     }
 
+    /// Whoever gets `cursor.execute` runs a text that is not in the call.
+    pub fn pass_methods(&mut self, arguments: &Arguments) {
+        for (_, value, line) in arguments.values() {
+            for ty in value.iter() {
+                let Ty::Bound(object, name) = ty else {
+                    continue;
+                };
+                let Ty::Db(db) = &**object else { continue };
+                if matches!(
+                    db.method(name),
+                    Does::Runs(..) | Does::Statement(..) | Does::Procedure
+                ) {
+                    self.not_constant(name, *line);
+                }
+            }
+        }
+    }
+
     pub fn mapped(&mut self, name: &str, line: u32) {
         self.found
             .mapped
@@ -322,8 +340,14 @@ impl<'a> Walker<'_, 'a> {
 
     /// Without a known receiver only the names and the text tell something.
     pub fn looks_like_sql(&self, name: &str, call: &Call) -> bool {
+        let is_statement = |ty: &Ty| match ty {
+            Ty::Text(text) | Ty::Statement(text) => text.is_statement(),
+            _ => false,
+        };
         if !libraries::runs_sql(name) {
-            return false;
+            let mut values = call.arguments.values();
+            let any = values.any(|(_, value, _)| value.iter().any(is_statement));
+            return any && !libraries::keeps_text(name);
         }
         let is_sql = |ty: &Ty| match ty {
             Ty::Statement(_) => true,

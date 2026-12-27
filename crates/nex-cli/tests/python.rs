@@ -260,6 +260,22 @@ fn impact_and_status_know_python() {
 }
 
 #[test]
+fn a_project_without_python_has_the_same_report_as_before() {
+    let sandbox = Sandbox::empty();
+    sandbox.ok(&["database", "local", "postgresql"]);
+    sandbox.write("web/orders.sql", SCRIPT);
+    let report = sandbox.json(&["scan", "--json"]);
+    let all = report["analyzers"].as_array().unwrap();
+    let languages: Vec<_> = all
+        .iter()
+        .map(|a| a["language"].as_str().unwrap())
+        .collect();
+    assert_eq!(languages, ["tsql", "pgsql", "csharp"]);
+    let status = sandbox.ok(&["status"]);
+    assert!(status.contains("current"), "{status}");
+}
+
+#[test]
 fn installed_packages_are_not_part_of_the_project() {
     let sandbox = Sandbox::empty();
     sandbox.write("web/app.py", "def run():\n    pass\n");
