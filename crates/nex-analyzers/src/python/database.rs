@@ -371,12 +371,14 @@ impl<'a> Walker<'_, 'a> {
 
     /// Without a known receiver only the names and the text tell something.
     pub fn looks_like_sql(&self, name: &str, call: &Call) -> bool {
+        // Asyncpg accepts SQL in these calls, while other drivers may not.
+        let needs_sql_argument = matches!(name, "cursor" | "copy_from_query" | "fetchmany");
         let is_statement = |ty: &Ty| match ty {
             Ty::Text(text) | Ty::Statement(text) => text.is_statement(),
             Ty::External(path) => libraries::is_query(path),
             _ => false,
         };
-        if !libraries::runs_sql(name) {
+        if !needs_sql_argument && !libraries::runs_sql(name) {
             let mut values = call.arguments.values();
             let any = values.any(|(_, value, _)| value.iter().any(is_statement));
             // This one of pandas gets the name of a table.
@@ -391,7 +393,7 @@ impl<'a> Walker<'_, 'a> {
             _ => false,
         };
         let mut values = call.arguments.values();
-        let sounds = call.receiver.is_some_and(libraries::sounds_like_sql);
+        let sounds = !needs_sql_argument && call.receiver.is_some_and(libraries::sounds_like_sql);
         values.any(|(_, value, _)| value.iter().any(is_sql)) || (sounds && self.gets_text(call))
     }
 }

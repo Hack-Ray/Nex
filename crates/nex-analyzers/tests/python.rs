@@ -208,6 +208,11 @@ fn a_method_name_alone_is_no_proof_of_a_database() {
             "def f(conn):\n    conn.execute('/* audit */ DELETE FROM orders')\n    conn.execute('SELECT* FROM orders')\n    conn.execute('-- note\\n(/* outer /* inner */ end */ select(1))')\n",
             &["2 f ? unknown_command", "3 f ? unknown_command", "4 f ? unknown_command"],
         ),
+        // These asyncpg methods can take SQL without a known receiver type.
+        (
+            "async def f(conn, size):\n    await conn.copy_from_query('/* audit */ SELECT * FROM orders', output='out.csv')\n    conn.cursor('SELECT* FROM orders')\n    await conn.fetchmany('-- audit\\nSELECT* FROM orders')\n    conn.cursor()\n    conn.cursor('named_cursor')\n    conn.fetchmany(size)\n",
+            &["2 f ? unknown_command", "3 f ? unknown_command", "4 f ? unknown_command"],
+        ),
         (
             "def f(conn):\n    conn.execute('/* unfinished SELECT 1')\n    conn.execute('select_order')\n    conn.execute('delete2')\n    conn.execute('select$task')\n",
             &[],
