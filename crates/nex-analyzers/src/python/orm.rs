@@ -166,9 +166,12 @@ impl<'a> Walker<'_, 'a> {
     }
 
     pub fn orm_builder(&mut self, path: &str, call: &Call<'a>) -> Option<Value> {
+        // The external path folds adjacent identical names (django.apps.apps).
         if matches!(
             path,
-            "django.apps.apps.get_model" | "django.apps.registry.apps.get_model"
+            "django.apps.get_model"
+                | "django.apps.apps.get_model"
+                | "django.apps.registry.apps.get_model"
         ) {
             self.mapped("get_model", call.line);
             return Some(Value::external("django.db.models.Model"));

@@ -340,11 +340,15 @@ from sqlalchemy.orm import Session
 class Order:
     __tablename__ = "orders"
     __table_args__ = {"schema": schema}
-def f(s: Session, name):
+def f(s: Session):
     s.add(Order())
+def g(name):
     apps.get_model("shop", name).objects.all()
 "#,
-        &["7 f ? unsupported_database_call"],
+        &[
+            "7 f ? unsupported_database_call",
+            "9 g ? unsupported_database_call",
+        ],
     )]);
 }
 
