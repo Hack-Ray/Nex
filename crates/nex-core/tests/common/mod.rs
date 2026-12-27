@@ -262,6 +262,7 @@ fn code(unit: &Unit, all: &[Unit]) -> Analysis {
                     None => format!("uses {name}"),
                 },
                 database_kind: Some("demo".into()),
+                if_bound: false,
                 parameters: String::new(),
                 lines: vec![line],
             }),
@@ -269,6 +270,7 @@ fn code(unit: &Unit, all: &[Unit]) -> Analysis {
                 from,
                 text: text.replace(';', "\n"),
                 database_kind: Some("demo".into()),
+                if_bound: false,
                 parameters: String::new(),
                 lines: vec![line; text.split(';').count()],
             }),
@@ -394,6 +396,14 @@ impl Sandbox {
         registry.register(Box::new(Sql { identity, log })).unwrap();
         let (identity, log) = (None, self.log.clone());
         registry.register(Box::new(Code { identity, log })).unwrap();
+        registry
+    }
+
+    /// Like a nex that did not know the second language at all.
+    pub fn older(&self) -> Registry {
+        let mut registry = Registry::default();
+        let (identity, log) = (Some("1".to_owned()), self.log.clone());
+        registry.register(Box::new(Sql { identity, log })).unwrap();
         registry
     }
 

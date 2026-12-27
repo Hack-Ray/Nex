@@ -46,6 +46,18 @@ pub trait SourceAnalyzer {
         false
     }
 
+    /// Whether files in folders of installed packages, such as a virtual environment, are not
+    /// part of the project. They then count as files that no analyzer declares.
+    fn skips_packages(&self) -> bool {
+        false
+    }
+
+    /// Whether it is a part of nex and can always run. A report then has it only when it was
+    /// used, since there is nothing else to tell.
+    fn is_built_in(&self) -> bool {
+        false
+    }
+
     /// Those of [`Self::extensions`] that are not text. nex does not open such files; the
     /// unit has only a [`Unit::path`].
     fn binaries(&self) -> &[&str] {
@@ -226,6 +238,10 @@ pub struct Fragment {
     pub text: String,
     /// `None` when the program does not show which database it uses.
     pub database_kind: Option<String>,
+    /// The program does not show the kind either, but it is this one if a binding connects
+    /// the source with such a database.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub if_bound: bool,
     pub parameters: String,
     /// The source line of every line of `text`.
     pub lines: Vec<u32>,
