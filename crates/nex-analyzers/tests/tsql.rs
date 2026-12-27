@@ -778,6 +778,8 @@ fn start() -> std::process::Child {
 #[ignore = "needs the .NET worker"]
 fn given_nex_is_killed_then_the_worker_stops() {
     use std::io::{BufRead, BufReader, Read, Write};
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
     // Any process can stand in for nex. This one waits for its input.
     let mut nex = start();
     let mut worker = start();
@@ -796,10 +798,21 @@ fn given_nex_is_killed_then_the_worker_stops() {
     nex.kill().unwrap();
     nex.wait().unwrap();
     // The input is still open, so nothing else tells the worker.
+    let begin = Instant::now();
+    let status = loop {
+        if let Some(status) = worker.try_wait().unwrap() {
+            break status;
+        }
+        if begin.elapsed() > Duration::from_secs(60) {
+            worker.kill().unwrap();
+            panic!("the worker still runs");
+        }
+        sleep(Duration::from_millis(20));
+    };
+    assert!(!status.success());
     line.clear();
     output.read_to_string(&mut line).unwrap();
     assert_eq!(line, "");
-    assert!(!worker.wait().unwrap().success());
     drop(input);
 }
 
