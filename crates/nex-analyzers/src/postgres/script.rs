@@ -1,7 +1,8 @@
 //! Splits scripts into statements, like psql does.
 
 use super::lex::{starts_name, tokens, Kind, Lexer, Place, Token, Unterminated};
-use super::walk::{Path, Walker};
+use super::session::Session;
+use super::walk::Walker;
 use std::ops::Range;
 
 /// Stands in a name for a variable. It is as long as the shortest `:x` and no letter.
@@ -198,7 +199,10 @@ impl Walker<'_> {
                 Style::Parameters(b'@') => Some("@"),
                 Style::Parameters(_) => Some(":"),
             };
-            if sign.is_some_and(|s| token.is(text, s)) && statement.brackets == 0 {
+            // `JSON_OBJECT('a':b)` has no variable.
+            let after_text = matches!(statement.tokens.last(), Some(t) if t.kind == Kind::Text);
+            let can_be = statement.brackets == 0 && !after_text;
+            if sign.is_some_and(|s| token.is(text, s)) && can_be {
                 if let Some((end, edit)) = variable(text, token.end) {
                     token.end = end;
                     token.kind = match edit {
@@ -279,7 +283,8 @@ impl Walker<'_> {
         let (name, arguments) = rest.split_at(length);
         let line = self.line(start);
         match name {
-            "g" | "gx" | "gset" | "gexec" | "gdesc" | "crosstabview" => {
+            "g" | "gx" | "gset" | "gexec" | "gdesc" | "crosstabview" | "watch" | "parse"
+            | "sendpipeline" => {
                 self.finish_statement(text, lexer, statement, Style::Plain);
                 if name == "gexec" {
                     self.report("dynamic_sql", "\\gexec runs the rows of its query", line);
@@ -306,7 +311,7 @@ impl Walker<'_> {
                         }
                     }
                 }
-                self.path = Path::default();
+                self.flow.session = Session::default();
             }
             "copy" => {
                 // The statement can hold parentheses with line ends in newer versions of psql.
@@ -336,6 +341,15 @@ impl Walker<'_> {
                 lexer.at = end;
                 return;
             }
+            // `\bind 1 \g` has another command after its parameters.
+            "bind" | "bind_named" => {
+                if let Some(at) = arguments.rfind('\\') {
+                    end = lexer.at + length + at;
+                }
+            }
+            "if" => self.flow.enter(),
+            "elif" | "else" => self.flow.other(name == "else"),
+            "endif" => self.flow.leave(false),
             _ => {}
         }
         if !matches!(name, "restrict" | "unrestrict") {

@@ -136,13 +136,14 @@ Unconfirmed:
 - **schema** 沒寫 schema 時，只接受唯一且位於 `public` 的物件，否則列出候選。檔案中的 `SET search_path` 與 `set_config` 會依順序套用到後面的陳述式，函式本體則只看函式自己的 `SET search_path` 子句，因為執行時由呼叫端決定。含有 `"$user"` 的其他設定視為不確定。
 - **多載** 函式名稱包含參數型別，例如 `save_order(integer,numeric)`，查詢時可以省略。`int4` 與 `integer` 等寫法視為相同型別。呼叫依引數的個數與名稱排除不可能的多載，剩下不只一個時列為 `ambiguous`，不從引數推測型別。
 - **內建函式** 不列入。`pg_catalog` 與 `information_schema` 的物件也不列入。來源中有函式與內建函式同名而呼叫沒寫 schema 時，列為 `ambiguous`。不是內建又找不到的函式，例如擴充套件提供的函式，列為 `not_found`。
-- **缺口** `EXECUTE` 的內容是常數時照常分析，其他列為 `dynamic_sql`。其他語言的本體列為 `external_code`。`ALTER … RENAME`、`SET SCHEMA`，以及用 `ALTER FUNCTION` 修改 `search_path` 列為 `unsupported_statement`，nex 只認得原本的定義。
-- **語法錯誤** 只略過出錯的陳述式並列出行號。引號或註解沒有結尾時，該處以後不分析。巢狀太深或太大的陳述式列為 `analysis_failed`。
+- **暫存表** 不列入，存在期間同名的資料表會被它遮住。`COMMIT`、`ROLLBACK`、savepoint、`ON COMMIT DROP`、`DROP` 與 `DISCARD` 都會計入，函式之間互不影響。只在某個分支或迴圈中建立，或檔案沒有寫 `BEGIN` 卻有 `ROLLBACK` 或 `ON COMMIT DROP` 時，無法確認它是否還在，存取同名的資料表列為 `ambiguous`。`search_path` 也會隨交易還原。
+- **缺口** `EXECUTE` 的內容是常數時照常分析，其他列為 `dynamic_sql`。其他語言的本體列為 `external_code`。`ALTER … RENAME`、`SET SCHEMA`，以及用 `ALTER FUNCTION` 修改 `search_path` 列為 `unsupported_statement`，nex 只認得原本的定義。`IMPORT FOREIGN SCHEMA` 也是，因為引入的資料表未知。
+- **語法錯誤** 只略過出錯的陳述式並列出行號。引號或註解沒有結尾時，該處以後不分析。巢狀太深的陳述式，或扣除 `VALUES` 中的常數列後仍超過 100 萬個詞彙單元的陳述式，列為 `analysis_failed`。
 - **psql 與 pg_dump** 可以直接分析 `pg_dump` 的輸出，`COPY … FROM stdin` 的資料會略過。`\copy` 視為讀寫，`\connect` 之後的物件屬於該資料庫，`\i` 列為 `included_file`，被引入的檔案若在來源內會單獨分析。用 `:name` 變數組成的物件名稱列為 `dynamic_sql`。`\if` 的每個分支都分析。
 - **與 SQL Server 並存** 不同種類的物件不會互相對應，即使名稱相同或綁定錯誤。C# 中 Npgsql 執行的 SQL 目前列為 `unknown_database_kind`。
 - **改變種類** 該來源的檔案會重新分析。`nex impact` 列出 `database_kind_changed`，不把原有物件當作刪除。
 - **舊版 nex** 指定 `postgresql` 後，`.nex/config.toml` 會多一個 `database_kind` 欄位。不認識它的舊版會停止並回報設定無效，不會改寫檔案。只用 SQL Server 時檔案內容與以前相同。
-- **未涵蓋** 以下目前不分析，也不會列為缺口：序列（`nextval`）、型別與 domain 的使用、`%ROWTYPE`、權限、`COMMENT`、`LOCK`、`ALTER ROLE` 或 `ALTER DATABASE` 設定的 `search_path`、不加括號的欄位式函式呼叫（`row.func`），以及自訂運算子背後的函式。索引與 RLS 的運算式只列出呼叫的函式，並算在檔案上。觸發程序用 `REFERENCING` 命名的資料表只有和函式寫在同一個檔案時才能排除。
+- **未涵蓋** 以下目前不分析，也不會列為缺口：序列（`nextval`、`OWNED BY`）、型別與 domain 的使用、`%ROWTYPE`、權限、`COMMENT`、`LOCK`、`ALTER ROLE`、`ALTER DATABASE` 或 `ALTER SYSTEM` 設定的 `search_path`、不加括號的欄位式函式呼叫（`row.func`）、自訂運算子與運算子類別背後的函式、文字中的物件名稱（`'orders'::regclass`、`to_regclass`、`pg_get_serial_sequence`）、PL/pgSQL 的 `INTO` 與 `FETCH` 目標註標中的函式、函式外的 `DROP`、函式內資料表與 View 以外的 `DROP`、publication 的 `FOR ALL TABLES` 與 `TABLES IN SCHEMA`，以及 `search_path` 把 `pg_temp` 放在最後的情形，此時同名的資料表其實優先於暫存表。索引、RLS 與 `CREATE STATISTICS` 的運算式只列出呼叫的函式，並算在檔案上。觸發程序用 `REFERENCING` 命名的資料表只有和函式寫在同一個檔案時才能排除。
 
 #### C# 專案
 
@@ -310,7 +311,7 @@ curl -fsSL https://github.com/Hack-Ray/Nex/releases/latest/download/uninstall.sh
 ### 實作方向
 
 - **Rust 核心** 管理 CLI、來源、排程、跨來源解析、圖查詢、SQLite 快照與 MCP。每個工作區使用獨立的 `.nex/`，保留既有 XScanner 資料。
-- **分析器** 掃描時才啟動 .NET worker，使用 Roslyn 和 ScriptDom 解析 C# 與 T-SQL。PostgreSQL 使用編譯在 nex 內的 PostgreSQL 解析器（`pg_query`），從原始碼建置時需要 C 編譯器與 libclang。T-SQL 分批處理，C# 一次處理所有來源。第一階段以本機 SQL 腳本為主。分析器以註冊方式接入，共用 `crates/nex-core/src/analysis.rs` 的輸出契約與 `contract.rs` 的測試。worker 的協定寫在 `crates/nex-analyzers/src/worker.rs`。
+- **分析器** 掃描時才啟動 .NET worker，使用 Roslyn 和 ScriptDom 解析 C# 與 T-SQL。PostgreSQL 使用編譯在 nex 內的 PostgreSQL 解析器（`pg_query`），從原始碼建置時需要 C 編譯器與 libclang。`PATH` 中有 `protoc` 時，`pg_query` 會用它重新產生程式，並可能改寫 cargo 下載的原始碼，建置時請避免。T-SQL 分批處理，C# 一次處理所有來源。第一階段以本機 SQL 腳本為主。分析器以註冊方式接入，共用 `crates/nex-core/src/analysis.rs` 的輸出契約與 `contract.rs` 的測試。worker 的協定寫在 `crates/nex-analyzers/src/worker.rs`。
 - **效能** 無變更時沿用保存的分析。掃描中斷保留上一份完整快照。用相同輸入比對 XScanner 與 Nex 的時間、CPU、峰值記憶體及解析結果。
 - **Agent** 查詢固定工作區與快照，回傳相對路徑、行號及缺口。MCP 不執行掃描或任意 SQL。連接外部模型前請確認哪些專案資訊可分享。
 

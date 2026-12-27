@@ -315,6 +315,31 @@ TABLE u;
 }
 
 #[test]
+fn a_table_is_no_temporary_one_after_the_transaction() {
+    let sandbox = Sandbox::postgres();
+    sandbox.write(
+        "db/a.sql",
+        "BEGIN;\nCREATE TEMP TABLE orders ON COMMIT DROP AS SELECT 1;\nDELETE FROM orders;\nCOMMIT;\nDELETE FROM orders;\nCREATE FUNCTION g(b boolean) RETURNS void LANGUAGE plpgsql AS $$ BEGIN\n  IF b THEN CREATE TEMP TABLE orders (id int); END IF;\n  DELETE FROM orders;\nEND $$;",
+    );
+    let gaps = sandbox.gaps();
+    let gaps: Vec<_> = gaps.iter().filter(|g| g.starts_with("a.sql")).collect();
+    assert_eq!(
+        gaps,
+        ["a.sql:8 ambiguous: orders may be db::public.orders or no object"]
+    );
+    let writers: Vec<_> = sandbox
+        .ok(&["refs", "db::orders"])
+        .lines()
+        .filter(|l| l.contains("a.sql"))
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        writers.len() == 1 && writers[0].contains("a.sql:5"),
+        "{writers:?}"
+    );
+}
+
+#[test]
 fn incremental_and_complete_scans_agree() {
     let sandbox = Sandbox::postgres();
     sandbox.ok(&["scan"]);

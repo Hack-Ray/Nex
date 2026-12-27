@@ -779,3 +779,416 @@ fn long_scripts_take_little_time_and_memory() {
     let many = "CREATE TABLE t (id int);\n".repeat(20_000);
     assert_eq!(analyze(&many).definitions.last().unwrap().line, 20_000);
 }
+
+/// Statements that name functions or tables in other ways than queries do.
+#[test]
+fn functions_and_tables_in_other_definitions() {
+    expect(&[
+        (
+            "CREATE DOMAIN d AS int CHECK (fx(VALUE) = 1);\nALTER DOMAIN d ADD CONSTRAINT c CHECK (fx(VALUE) = 1) NOT VALID;\nALTER DOMAIN d SET DEFAULT fx(1);\nALTER DOMAIN d DROP CONSTRAINT c;\nALTER DOMAIN d VALIDATE CONSTRAINT c;\nALTER DOMAIN d DROP DEFAULT;",
+            &["1 - EXECUTES fx/1", "2 - EXECUTES fx/1", "3 - EXECUTES fx/1"],
+        ),
+        (
+            "ALTER TABLE a ALTER COLUMN x SET EXPRESSION AS (fx(id));\nALTER TABLE a ADD EXCLUDE USING gist (fy(x) WITH =) WHERE (fz(x));\nALTER TABLE a ALTER x TYPE int USING fx(x);\nALTER TABLE a ALTER x DROP EXPRESSION, ALTER x SET STATISTICS 5, SET (fillfactor = 10), ENABLE TRIGGER t, REPLICA IDENTITY USING INDEX i, NO INHERIT b;",
+            &[
+                "1 a EXECUTES fx/1",
+                "1 change table a",
+                "2 a EXECUTES fy/1",
+                "2 a EXECUTES fz/1",
+                "2 change table a",
+                "3 a EXECUTES fx/1",
+                "3 change table a",
+                "4 change table a",
+            ],
+        ),
+        (
+            "CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (fx(1)) TO (fy(2));\nCREATE TABLE m2 PARTITION OF m FOR VALUES IN (fx(1));\nALTER TABLE m ATTACH PARTITION m3 FOR VALUES IN (fx(1));",
+            &[
+                "1 define table m1",
+                "1 m1 EXECUTES fx/1",
+                "1 m1 EXECUTES fy/1",
+                "1 m1 INHERITS m",
+                "2 define table m2",
+                "2 m2 EXECUTES fx/1",
+                "2 m2 INHERITS m",
+                "3 change table m",
+                "3 change table m3",
+                "3 m3 EXECUTES fx/1",
+                "3 m3 INHERITS m",
+            ],
+        ),
+        (
+            "CREATE CAST (int AS s.money2) WITH FUNCTION s.fx(int, bool);\nCREATE CAST (int AS money2) WITH FUNCTION fx;\nCREATE CAST (int AS money2) WITHOUT FUNCTION;\nCREATE CONVERSION c FOR 'UTF8' TO 'LATIN1' FROM fx;\nCREATE TRANSFORM FOR t LANGUAGE sql (FROM SQL WITH FUNCTION fx(internal), TO SQL WITH FUNCTION fy(internal));\nCREATE LANGUAGE l HANDLER fx INLINE fy VALIDATOR s.fz;\nCREATE ACCESS METHOD am TYPE INDEX HANDLER fx;",
+            &[
+                "1 - EXECUTES s.fx/2",
+                "2 - EXECUTES fx",
+                "4 - EXECUTES fx",
+                "5 - EXECUTES fx/1",
+                "5 - EXECUTES fy/1",
+                "6 - EXECUTES fx",
+                "6 - EXECUTES fy",
+                "6 - EXECUTES s.fz",
+                "7 - EXECUTES fx",
+            ],
+        ),
+        (
+            "CREATE OPERATOR CLASS c DEFAULT FOR TYPE t USING btree AS OPERATOR 1 <, FUNCTION 1 fx(t, t), STORAGE int;\nALTER OPERATOR FAMILY f USING btree ADD FUNCTION 1 (t, t) fx(t, t);\nALTER OPERATOR FAMILY f USING btree DROP FUNCTION 1 (t, t);\nCREATE OPERATOR === (PROCEDURE = fx, LEFTARG = t, RESTRICT = fy);\nALTER OPERATOR === (t, t) SET (RESTRICT = fx, JOIN = NONE);",
+            &[
+                "1 - EXECUTES fx/2",
+                "2 - EXECUTES fx/2",
+                "4 - EXECUTES fx",
+                "4 - EXECUTES fy",
+                "5 - EXECUTES fx",
+            ],
+        ),
+        (
+            "CREATE TYPE t (INPUT = fx, OUTPUT = 'fy', LIKE = int, CATEGORY = 'x');\nCREATE TYPE r AS RANGE (SUBTYPE = int, SUBTYPE_DIFF = s.fx);\nALTER TYPE t SET (ANALYZE = fx);\nCREATE TEXT SEARCH PARSER p (START = fx, GETTOKEN = fy, END = fz, LEXTYPES = fw);\nCREATE TEXT SEARCH TEMPLATE t (LEXIZE = fx);\nCREATE TEXT SEARCH DICTIONARY d (TEMPLATE = t, START = x);\nCREATE FOREIGN DATA WRAPPER w HANDLER fx VALIDATOR s.fy;\nALTER FOREIGN DATA WRAPPER w NO HANDLER VALIDATOR fx;\nCREATE FUNCTION f() RETURNS int LANGUAGE sql SUPPORT fx AS '';\nALTER FUNCTION f() SUPPORT fx;",
+            &[
+                "1 - EXECUTES fx",
+                "1 - EXECUTES fy",
+                "2 - EXECUTES s.fx",
+                "3 - EXECUTES fx",
+                "4 - EXECUTES fw",
+                "4 - EXECUTES fx",
+                "4 - EXECUTES fy",
+                "4 - EXECUTES fz",
+                "5 - EXECUTES fx",
+                "7 - EXECUTES fx",
+                "7 - EXECUTES s.fy",
+                "8 - EXECUTES fx",
+                "9 define function f()",
+                "9 f EXECUTES fx",
+                "10 - EXECUTES fx",
+            ],
+        ),
+        (
+            "CREATE STATISTICS s ON (fx(id)), total FROM a;\nCREATE PUBLICATION p FOR TABLE a WHERE (fx(id) > 1), b, TABLES IN SCHEMA s;\nALTER PUBLICATION p ADD TABLE c;\nALTER PUBLICATION p DROP TABLE a;\nIMPORT FOREIGN SCHEMA x FROM SERVER s INTO public;\nALTER TRIGGER t ON a RENAME TO u;\nALTER RULE r ON a RENAME TO q;",
+            &[
+                "1 - EXECUTES fx/1",
+                "2 - EXECUTES fx/1",
+                "2 - READS a",
+                "2 - READS b",
+                "3 - READS c",
+                "5 - ? unsupported_statement",
+                "6 - ? unsupported_statement",
+                "7 - ? unsupported_statement",
+            ],
+        ),
+        // Nothing depends on these, so they are no gaps.
+        (
+            "GRANT SELECT ON a TO joe; REVOKE ALL ON a FROM joe; ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO joe; CREATE ROLE r; ALTER ROLE r SET work_mem = 1; DROP ROLE r; COMMENT ON TABLE a IS ''; VACUUM a; ANALYZE a; CLUSTER a; REINDEX TABLE a; CHECKPOINT; SHOW x; LOCK a; NOTIFY n; LISTEN n; UNLISTEN n; CREATE SEQUENCE s OWNED BY a.id; ALTER SEQUENCE s RESTART; CREATE TYPE t AS (x int); CREATE TYPE t AS ENUM ('a'); ALTER TYPE t ADD VALUE 'b'; ALTER TYPE t ADD ATTRIBUTE y int; ALTER TYPE t OWNER TO joe; CREATE EXTENSION e; ALTER EXTENSION e UPDATE; ALTER EXTENSION e ADD TABLE a; CREATE SERVER s FOREIGN DATA WRAPPER w; CREATE USER MAPPING FOR joe SERVER s; CREATE SUBSCRIPTION s CONNECTION '' PUBLICATION p; DROP SUBSCRIPTION s; CREATE COLLATION c FROM \"C\"; CREATE TEXT SEARCH CONFIGURATION c (COPY = simple); ALTER TEXT SEARCH CONFIGURATION c ADD MAPPING FOR word WITH simple; ALTER STATISTICS s SET STATISTICS 1; ALTER INDEX i RENAME TO j; ALTER INDEX i SET (fillfactor = 1); ALTER EVENT TRIGGER e DISABLE; SET CONSTRAINTS ALL DEFERRED; DEALLOCATE ALL; CREATE DATABASE x; ALTER DATABASE x SET work_mem = 1; DROP DATABASE x; ALTER SYSTEM SET work_mem = 1; CREATE TABLESPACE t LOCATION 'x'; DROP OWNED BY joe; REASSIGN OWNED BY joe TO me; SECURITY LABEL ON TABLE a IS ''; DISCARD PLANS; DROP INDEX i; DROP FUNCTION f(int); FETCH c; CLOSE c; LOAD 'x'; ALTER FUNCTION f() DEPENDS ON EXTENSION e; COMMIT PREPARED 'x';",
+            &[],
+        ),
+    ]);
+}
+
+/// `maybe` when the temporary table may be gone, or was maybe never there.
+#[test]
+fn temporary_tables_end_with_their_transaction() {
+    let cases = [
+        ("CREATE TEMP TABLE a (x int); COMMIT;", ""),
+        ("BEGIN; CREATE TEMP TABLE a (x int); COMMIT;", ""),
+        ("BEGIN; CREATE TEMP TABLE a (x int); END;", ""),
+        ("BEGIN; CREATE TEMP TABLE a (x int); ROLLBACK;", "WRITES a"),
+        (
+            "BEGIN; CREATE TEMP TABLE a ON COMMIT DROP AS SELECT 1;",
+            "",
+        ),
+        (
+            "BEGIN; CREATE TEMP TABLE a ON COMMIT DROP AS SELECT 1; COMMIT;",
+            "WRITES a",
+        ),
+        (
+            "BEGIN; CREATE TEMP TABLE a (x int) ON COMMIT DROP; COMMIT;",
+            "WRITES a",
+        ),
+        (
+            "BEGIN; CREATE TEMP TABLE a (x int) ON COMMIT DELETE ROWS; COMMIT;",
+            "",
+        ),
+        (
+            "CREATE TEMP TABLE a (x int); BEGIN; DROP TABLE a; ROLLBACK;",
+            "",
+        ),
+        ("BEGIN; SELECT 1 INTO TEMP a; ABORT;", "WRITES a"),
+        ("BEGIN; CREATE TEMP VIEW a AS SELECT 1; ROLLBACK;", "WRITES a"),
+        // Savepoints
+        (
+            "BEGIN; SAVEPOINT s; CREATE TEMP TABLE a (x int); ROLLBACK TO s;",
+            "WRITES a",
+        ),
+        (
+            "BEGIN; CREATE TEMP TABLE a (x int); SAVEPOINT s; ROLLBACK TO s; COMMIT;",
+            "",
+        ),
+        (
+            "BEGIN; SAVEPOINT s; CREATE TEMP TABLE a (x int); RELEASE s; COMMIT;",
+            "",
+        ),
+        (
+            "BEGIN; SAVEPOINT s; SAVEPOINT t; CREATE TEMP TABLE a (x int); RELEASE t; ROLLBACK TO s;",
+            "WRITES a",
+        ),
+        (
+            "BEGIN; SAVEPOINT s; SAVEPOINT s; CREATE TEMP TABLE a (x int); RELEASE s; ROLLBACK TO s;",
+            "WRITES a",
+        ),
+        (
+            "BEGIN; SAVEPOINT s; CREATE TEMP TABLE a (x int); SAVEPOINT s; RELEASE s; ROLLBACK TO s;",
+            "WRITES a",
+        ),
+        (
+            "BEGIN; CREATE TEMP TABLE a (x int); ROLLBACK TO unknown;",
+            "maybe WRITES a",
+        ),
+        // The next transaction starts at once.
+        (
+            "BEGIN; CREATE TEMP TABLE a (x int); COMMIT AND CHAIN; DROP TABLE a; ROLLBACK;",
+            "",
+        ),
+        // Whatever runs the script may have begun the transaction, or no one has.
+        ("CREATE TEMP TABLE a (x int); ROLLBACK;", "maybe WRITES a"),
+        (
+            "CREATE TEMP TABLE a (x int) ON COMMIT DROP;",
+            "maybe WRITES a",
+        ),
+        (
+            "CREATE TEMP TABLE a (x int) ON COMMIT DROP; BEGIN;",
+            "maybe WRITES a",
+        ),
+        (
+            "CREATE TEMP TABLE a (x int) ON COMMIT DROP; COMMIT;",
+            "WRITES a",
+        ),
+        // Other ways to end them
+        (
+            "CREATE TEMP TABLE a (x int); DROP TABLE pg_temp.a;",
+            "WRITES a",
+        ),
+        ("CREATE TEMP TABLE a (x int); DROP TABLE public.a;", ""),
+        ("CREATE TEMP VIEW a AS SELECT 1; DROP VIEW a;", "WRITES a"),
+        ("CREATE TEMP TABLE a (x int); DISCARD TEMP;", "WRITES a"),
+        ("CREATE TEMP TABLE a (x int); DISCARD ALL;", "WRITES a"),
+        ("CREATE TEMP TABLE a (x int); DISCARD PLANS;", ""),
+        (
+            "CREATE TEMP TABLE a (x int);\n\\connect - joe\n",
+            "WRITES a",
+        ),
+        // Blocks of code
+        ("DO $$ BEGIN CREATE TEMP TABLE a (x int); END $$;", ""),
+        (
+            "DO $$ BEGIN CREATE TEMP TABLE a (x int); ROLLBACK; END $$;",
+            "WRITES a",
+        ),
+        (
+            "BEGIN; DO $$ BEGIN CREATE TEMP TABLE a (x int) ON COMMIT DROP; END $$; COMMIT;",
+            "WRITES a",
+        ),
+        (
+            "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ BEGIN CREATE TEMP TABLE a (x int); END $$;",
+            "WRITES a",
+        ),
+        // Branches of psql
+        (
+            "\\if :x\nCREATE TEMP TABLE a (x int);\n\\endif\n",
+            "maybe WRITES a",
+        ),
+        (
+            "\\if :x\nCREATE TEMP TABLE a (x int);\n\\else\nCREATE TEMP TABLE a (y int);\n\\endif\n",
+            "",
+        ),
+        (
+            "BEGIN; CREATE TEMP TABLE a (x int);\n\\if :x\nROLLBACK;\n\\else\nCOMMIT;\n\\endif\n",
+            "maybe WRITES a",
+        ),
+    ];
+    for (before, expected) in cases {
+        let found = analyze(&format!("{before} DELETE FROM a;"));
+        let found = describe(&found);
+        let found: Vec<_> = found.iter().filter(|l| l.contains(" - ")).collect();
+        let found: Vec<_> = found
+            .iter()
+            .map(|l| l.split_once(" - ").unwrap().1)
+            .collect();
+        let expected: Vec<_> = Some(expected)
+            .filter(|e| !e.is_empty())
+            .into_iter()
+            .collect();
+        assert_eq!(found, expected, "{before}");
+    }
+    expect(&[(
+        "CREATE TEMP TABLE a (x int);\nROLLBACK;\nALTER TABLE a ADD y int DEFAULT f(1);\nDROP TABLE a;\nTABLE a;",
+        &["3 - EXECUTES f/1", "3 - maybe ALTERS a", "5 - READS a"],
+    )]);
+}
+
+#[test]
+fn temporary_tables_in_branches_of_plpgsql() {
+    let temporary = "CREATE TEMP TABLE a (x int);";
+    for (code, expected) in [
+        ("IF b THEN {t} END IF;", "maybe "),
+        ("IF b THEN {t} ELSE {t} END IF;", "none"),
+        ("IF b THEN {t} ELSIF c THEN {t} END IF;", "maybe "),
+        (
+            "IF b THEN {t} ELSIF c THEN NULL; ELSE {t} END IF;",
+            "maybe ",
+        ),
+        ("IF b THEN NULL; ELSE {t} END IF;", "maybe "),
+        ("{t} IF b THEN DROP TABLE a; END IF;", "maybe "),
+        ("{t} IF b THEN DROP TABLE a; {t} END IF;", "none"),
+        ("CASE x WHEN 1 THEN {t} WHEN 2 THEN {t} END CASE;", "none"),
+        ("CASE WHEN b THEN {t} ELSE NULL; END CASE;", "maybe "),
+        ("WHILE b LOOP {t} END LOOP;", "maybe "),
+        ("FOR i IN 1..2 LOOP {t} END LOOP;", "maybe "),
+        ("{t} LOOP EXIT WHEN b; END LOOP;", "none"),
+        ("LOOP {t} EXIT; DROP TABLE a; END LOOP;", "maybe "),
+        (
+            "<<l>> LOOP LOOP {t} EXIT l WHEN b; DROP TABLE a; END LOOP; END LOOP;",
+            "maybe ",
+        ),
+        ("BEGIN {t} END;", "none"),
+        ("BEGIN {t} EXCEPTION WHEN OTHERS THEN NULL; END;", "maybe "),
+        (
+            "BEGIN {t} EXCEPTION WHEN x THEN {t} WHEN OTHERS THEN {t} END;",
+            "none",
+        ),
+        (
+            "{t} BEGIN NULL; EXCEPTION WHEN x THEN DROP TABLE a; END;",
+            "maybe ",
+        ),
+        ("{t} COMMIT;", "none"),
+        ("{t} ROLLBACK;", ""),
+        ("{t} COMMIT; ROLLBACK;", "none"),
+        ("{t} IF b THEN COMMIT; END IF; ROLLBACK;", "maybe "),
+        ("CREATE TEMP TABLE a ON COMMIT DROP AS SELECT 1;", "none"),
+        (
+            "CREATE TEMP TABLE a ON COMMIT DROP AS SELECT 1; COMMIT;",
+            "",
+        ),
+        ("EXECUTE 'CREATE TEMP TABLE a (x int)';", "none"),
+        (
+            "DROP TABLE IF EXISTS pg_temp.a; {t} DROP TABLE pg_temp.a;",
+            "",
+        ),
+    ] {
+        let code = code.replace("{t}", temporary);
+        let found = describe(&analyze(&body(&format!(
+            "BEGIN {code}\nDELETE FROM a; END"
+        ))));
+        let found: Vec<_> = found.iter().filter(|l| l.starts_with("3 ")).collect();
+        let expected = match expected {
+            "none" => Vec::new(),
+            maybe => vec![format!("3 f {maybe}WRITES a")],
+        };
+        assert_eq!(found, expected.iter().collect::<Vec<_>>(), "{code}");
+    }
+    expect_body(&[
+        (
+            "BEGIN\n IF b THEN CREATE TEMP TABLE a (x int); DELETE FROM a;\n ELSE DELETE FROM a; END IF; END",
+            &["4 f WRITES a"],
+        ),
+        // The second round of a loop does not see the table of the first one.
+        (
+            "BEGIN\n CREATE TEMP TABLE a (x int); LOOP\n DELETE FROM a; DROP TABLE a;\n END LOOP; END",
+            &["5 f maybe READS a"],
+        ),
+        (
+            "BEGIN\n CREATE TEMP TABLE a (x int); LOOP\n DELETE FROM a; DROP TABLE a; CREATE TEMP TABLE a (y int);\n END LOOP; END",
+            &[],
+        ),
+        // The handler runs without the table, unless it is from an earlier call.
+        (
+            "BEGIN\n CREATE TEMP TABLE a (x int);\nEXCEPTION WHEN duplicate_table THEN\n TRUNCATE a; END",
+            &["5 f maybe WRITES a"],
+        ),
+        // The name is for a temporary table of the last call.
+        (
+            "BEGIN\n DROP TABLE IF EXISTS a; DROP TABLE IF EXISTS b;\n CREATE TEMP TABLE a (x int); DELETE FROM a;\n DROP VIEW v; DROP TABLE a; DROP TABLE a; END",
+            &["3 f DROPS b", "3 f maybe DROPS a", "5 f DROPS a", "5 f DROPS v"],
+        ),
+    ]);
+    // Functions do not see the tables of others.
+    let own = |name: &str, code: &str| {
+        format!("CREATE FUNCTION {name}() RETURNS void LANGUAGE plpgsql AS $$ BEGIN {code} END $$;")
+    };
+    let script = "CREATE TEMP TABLE a (x int);\n".to_owned() + &own("f", "TABLE a;");
+    assert_eq!(
+        describe(&analyze(&script)),
+        ["2 define function f()", "2 f READS a"]
+    );
+    let two = own("f", "CREATE TEMP TABLE a (x int); TABLE a;") + "\n" + &own("g", "TABLE a;");
+    assert_eq!(
+        describe(&analyze(&(two + "\nTABLE a;"))),
+        [
+            "1 define function f()",
+            "2 define function g()",
+            "2 g READS a",
+            "3 - READS a",
+        ]
+    );
+}
+
+#[test]
+fn transactions_and_branches_take_back_the_search_path() {
+    expect(&[
+        (
+            "SET search_path = o;\nBEGIN; SET search_path = s; ROLLBACK;\nTABLE a;\nBEGIN; SET search_path = s; COMMIT;\nTABLE a;\nBEGIN; SAVEPOINT p; SET LOCAL search_path = t; ROLLBACK TO p;\nTABLE a;\nSET LOCAL search_path = u; RELEASE p;\nTABLE a; COMMIT;\nTABLE a;",
+            &[
+                "3 - READS o.a",
+                "5 - READS s.a",
+                "7 - READS s.a",
+                "9 - READS u.a",
+                "10 - READS s.a",
+            ],
+        ),
+        (
+            "\\if :x\nSET search_path = s;\nTABLE a;\n\\else\nSET search_path = t;\nTABLE a;\n\\endif\nCREATE TABLE a (x int);",
+            &["3 - READS s.a", "6 - READS t.a", "8 - ? unknown_schema"],
+        ),
+        // Without BEGIN nobody knows what it takes back.
+        (
+            "SET search_path = s;\nROLLBACK;\nCREATE TABLE a (x int);",
+            &["3 - ? unknown_schema"],
+        ),
+    ]);
+    expect_body(&[(
+        "BEGIN\n SET search_path = s; IF b THEN SET search_path = t;\n TABLE a; END IF;\n CREATE TABLE a (x int); ROLLBACK;\n TABLE a; END",
+        &["4 f READS t.a", "5 f ? unknown_schema",
+            "5 f WRITES a", "6 f READS a"],
+    )]);
+}
+
+#[test]
+fn more_notations_of_psql() {
+    expect(&[
+        (
+            "TABLE a \\watch 5\nSELECT * FROM b WHERE x = $1 \\bind 'y' \\g\nSELECT 1 \\parse p\n\\bind_named p 1 \\g\nTABLE c;",
+            &["1 - READS a", "2 - READS b", "5 - READS c"],
+        ),
+        (
+            "SELECT JSON_OBJECT('a':f(1), 'b' : id), :'x', :y FROM t;",
+            &["1 - EXECUTES f/1", "1 - READS t"],
+        ),
+    ]);
+}
+
+/// The syntax tree would take a hundred times the size of the text.
+#[test]
+fn statements_that_are_too_large_are_not_parsed() {
+    let calls = format!(
+        "INSERT INTO a VALUES (f(){});\nTABLE b;",
+        ", f()".repeat(300_000)
+    );
+    let constants = format!(
+        "INSERT INTO a VALUES (1){};\nTABLE b;",
+        ", (1)".repeat(300_000)
+    );
+    assert_eq!(
+        describe(&analyze(&calls)),
+        ["1 - ? analysis_failed", "2 - READS b"]
+    );
+    assert_eq!(
+        describe(&analyze(&constants)),
+        ["1 - WRITES a", "2 - READS b"]
+    );
+}

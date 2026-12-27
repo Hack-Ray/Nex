@@ -22,7 +22,10 @@ struct Body<'b, 'w, 'a> {
     text: &'w str,
     tokens: Vec<Token>,
     at: usize,
+    /// The walker has a branch for each.
     open: Vec<Block>,
+    /// The innermost CASE or EXCEPTION comes to its first WHEN.
+    first: bool,
     cursors: HashSet<String>,
     /// The text cannot be a body, which is said once.
     broken: bool,
@@ -37,13 +40,13 @@ pub fn run(walker: &mut Walker, text: &str) {
             return walker.report("parse_error", detail, line);
         }
     };
-    let in_branch = walker.in_branch;
     let mut body = Body {
         walker,
         text,
         tokens,
         at: 0,
         open: Vec::new(),
+        first: false,
         cursors: HashSet::new(),
         broken: false,
     };
@@ -59,7 +62,9 @@ pub fn run(walker: &mut Walker, text: &str) {
     if !body.open.is_empty() || !done {
         body.wrong(body.tokens.len().saturating_sub(1));
     }
-    walker.in_branch = in_branch;
+    while body.open.pop().is_some() {
+        body.walker.flow.leave(true);
+    }
 }
 
 impl Body<'_, '_, '_> {
@@ -134,7 +139,6 @@ impl Body<'_, '_, '_> {
     fn piece(&mut self, from: usize, to: usize, mode: ParserOptions) {
         match self.sql(from, to) {
             Some((start, sql, tokens)) => {
-                self.walker.in_branch = self.open.len() > 1;
                 self.walker.piece(&sql, tokens, start, mode);
             }
             None => self.wrong(from),
@@ -183,7 +187,6 @@ impl Body<'_, '_, '_> {
             sql.replace_range(blank.clone(), &" ".repeat(blank.len()));
             break;
         }
-        self.walker.in_branch = self.open.len() > 1;
         // `PERFORM f(x)` is a SELECT without a result.
         if self.word(from, "perform") {
             sql.replace_range(..7, " SELECT");
@@ -270,18 +273,26 @@ impl Body<'_, '_, '_> {
                 }
             }
             "begin" => {
-                self.open.push(Block::Begin);
+                self.enter(Block::Begin);
                 self.at = next;
             }
             "exception" => {
                 match self.open.last_mut() {
-                    Some(block @ Block::Begin) => *block = Block::Exception,
+                    Some(block @ Block::Begin) => {
+                        *block = Block::Exception;
+                        self.walker.flow.failed();
+                        self.first = true;
+                    }
                     _ => self.wrong(at),
                 }
                 self.at = next;
             }
             "when" => {
                 let end = self.until(next, &["then"]);
+                let first = std::mem::take(&mut self.first);
+                if !first && matches!(self.open.last(), Some(Block::Case | Block::Exception)) {
+                    self.walker.flow.other(false);
+                }
                 match self.open.last() {
                     Some(Block::Case) => self.list(next, end),
                     Some(Block::Exception) => {}
@@ -290,17 +301,24 @@ impl Body<'_, '_, '_> {
                 self.expect(end, "then");
             }
             "if" => {
-                self.open.push(Block::If);
+                self.condition(next, "then");
+                self.enter(Block::If);
+            }
+            "elsif" | "elseif" => {
+                self.other(false);
                 self.condition(next, "then");
             }
-            "elsif" | "elseif" => self.condition(next, "then"),
-            "else" => self.at = next,
+            "else" => {
+                self.other(true);
+                self.at = next;
+            }
             "case" => {
-                self.open.push(Block::Case);
                 let end = self.until(next, &["when"]);
                 if end > next {
                     self.expression(next, end);
                 }
+                self.enter(Block::Case);
+                self.first = true;
                 self.at = end;
             }
             "while" => {
@@ -327,6 +345,7 @@ impl Body<'_, '_, '_> {
                 if when < end {
                     self.expression(when + 1, end);
                 }
+                self.jump(next < when.min(end));
                 self.at = end + 1;
             }
             "return" => {
@@ -393,8 +412,34 @@ impl Body<'_, '_, '_> {
         self.expect(end, word);
     }
 
+    fn enter(&mut self, block: Block) {
+        self.open.push(block);
+        self.walker.flow.enter();
+    }
+
+    /// `ELSIF` or `ELSE`
+    fn other(&mut self, last: bool) {
+        if matches!(self.open.last(), Some(Block::If | Block::Case)) {
+            self.walker.flow.other(last);
+        }
+    }
+
+    /// `EXIT` or `CONTINUE`, out of the innermost loop or up to a label.
+    fn jump(&mut self, has_label: bool) {
+        let ends = |block: &Block| match has_label {
+            true => !matches!(block, Block::If | Block::Case),
+            false => *block == Block::Loop,
+        };
+        let all = self.open.iter().rev().enumerate();
+        let levels = all.filter(|(_, b)| ends(b)).map(|(level, _)| level);
+        let most = if has_label { usize::MAX } else { 1 };
+        for level in levels.take(most) {
+            self.walker.flow.reaches_end(level);
+        }
+    }
+
     fn start_loop(&mut self) {
-        self.open.push(Block::Loop);
+        self.enter(Block::Loop);
         self.expect(self.at, "loop");
     }
 
@@ -402,6 +447,13 @@ impl Body<'_, '_, '_> {
     fn end(&mut self) {
         let next = self.at + 1;
         let block = self.open.pop();
+        if block == Some(Block::Loop) {
+            self.walker.starts_again(self.line(self.at));
+        }
+        if let Some(block) = block {
+            let always = !matches!(block, Block::If | Block::Loop);
+            self.walker.flow.leave(always);
+        }
         let expected = match block {
             Some(Block::If) => Some("if"),
             Some(Block::Loop) => Some("loop"),
@@ -539,7 +591,6 @@ impl Body<'_, '_, '_> {
         let to = self.until(from, &["into", "using"]).min(end);
         match self.constant(from, to) {
             Some((sql, points)) => {
-                self.walker.in_branch = self.open.len() > 1;
                 self.walker.nested(points, |w| w.run(&sql, Style::Plain));
             }
             None => {

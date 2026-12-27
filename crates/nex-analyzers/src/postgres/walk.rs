@@ -2,18 +2,20 @@
 
 use super::lex::{self, Kind, Lines, Place, Token};
 use super::script::{feed, feed_raw, part, relative, shifted, Style, VARIABLE};
+use super::session::{Flow, Session};
 use super::{is_builtin, plpgsql};
 use nex_core::analysis::{Analysis, Arguments, Definition, Finding, Overload, Reference};
 use nex_core::fingerprint::of_bytes;
 use pg_query::protobuf::{
-    a_const, AlterTableStmt, AlterTableType, CoercionForm, CommonTableExpr, CreateFunctionStmt,
-    CreateStmt, CreateTableAsStmt, CreateTrigStmt, DefElem, DefineStmt, FuncCall,
-    FunctionParameter, FunctionParameterMode, IntoClause, JsonBehavior, JsonTablePathSpec,
-    JsonValueExpr, ObjectType, RangeVar, SelectStmt, TransactionStmtKind, TypeName,
-    VariableSetKind, VariableSetStmt, WindowDef, WithClause,
+    a_const, AlterPublicationAction, AlterTableStmt, AlterTableType, CoercionForm, CommonTableExpr,
+    CreateFunctionStmt, CreateStmt, CreateTableAsStmt, CreateTrigStmt, DefElem, DefineStmt,
+    DiscardMode, DropStmt, FuncCall, FunctionParameter, FunctionParameterMode, IntoClause,
+    JsonBehavior, JsonTablePathSpec, JsonValueExpr, ObjectType, ObjectWithArgs, OnCommitAction,
+    PartitionBoundSpec, PublicationObjSpec, RangeVar, SelectStmt, TransactionStmt,
+    TransactionStmtKind, TypeName, VariableSetKind, VariableSetStmt, WindowDef, WithClause,
 };
 use pg_query::{Node, NodeEnum, ParserOptions};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
@@ -21,6 +23,9 @@ use std::sync::{Mutex, PoisonError};
 const TABLES: &[&str] = &["table", "view"];
 const FUNCTIONS: &[&str] = &["function", "aggregate"];
 const PROCEDURES: &[&str] = &["procedure"];
+
+/// Statements with more tokens are not parsed. Each takes 0.6 to 2.4 KB while they are.
+const MOST_TOKENS: usize = 1_000_000;
 
 /// Which schemas an unqualified name can be in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -159,10 +164,8 @@ fn parse(sql: &str, mode: ParserOptions) -> Result<Vec<Node>, Failure> {
 pub struct Saved {
     owner: Option<usize>,
     in_body: bool,
-    temporary: HashSet<String>,
     expressions: Vec<String>,
-    path: Path,
-    path_after: Option<Path>,
+    session: Session,
 }
 
 pub struct Walker<'a> {
@@ -181,13 +184,10 @@ pub struct Walker<'a> {
     bare: HashSet<usize>,
     owner: Option<usize>,
     in_body: bool,
-    pub path: Path,
-    /// The path after the transaction.
-    path_after: Option<Path>,
-    /// Only one of several branches sets the path.
-    pub in_branch: bool,
-    /// Temporary tables so far. They hide others with the same name.
-    temporary: HashSet<String>,
+    /// The search_path and temporary tables, which hide others with the same name.
+    pub flow: Flow,
+    /// References of `DROP TABLE IF EXISTS`, by the name of the table.
+    dropped: HashMap<String, usize>,
     /// Common table expressions that the current query sees.
     expressions: Vec<String>,
     prepared: HashSet<String>,
@@ -213,10 +213,8 @@ impl<'a> Walker<'a> {
             bare: HashSet::new(),
             owner: None,
             in_body: false,
-            path: Path::Default,
-            path_after: None,
-            in_branch: false,
-            temporary: HashSet::new(),
+            flow: Flow::default(),
+            dropped: HashMap::new(),
             expressions: Vec::new(),
             prepared: HashSet::new(),
             transitions: Vec::new(),
@@ -280,8 +278,6 @@ impl<'a> Walker<'a> {
 
     pub fn connect(&mut self, database: Option<String>) {
         self.database = Some(database);
-        self.temporary.clear();
-        self.path_after = None;
     }
 
     /// Text that is no statement but can change what the file means.
@@ -336,10 +332,19 @@ impl<'a> Walker<'a> {
         let state = self.save();
         let (depth, new_schema) = (self.depth, self.new_schema.clone());
         let place = self.place.clone();
-        let done = catch_unwind(AssertUnwindSafe(|| match parse(sql, mode) {
+        // Rows that were taken out of the text cost nothing.
+        let is_large = self.tokens.len() > MOST_TOKENS && {
+            let left = |t: &&Token| sql.as_bytes().get(t.start) != Some(&b' ');
+            self.tokens.iter().filter(left).count() > MOST_TOKENS
+        };
+        let parsed = || match is_large {
+            true => Err(Failure::Limit),
+            false => parse(sql, mode),
+        };
+        let done = catch_unwind(AssertUnwindSafe(|| match parsed() {
             Ok(nodes) => nodes.iter().for_each(|node| self.utility(node)),
             Err(Failure::Limit) => {
-                let detail = "the statement is too large or nested too deeply for PostgreSQL";
+                let detail = "the statement is too large or nested too deeply";
                 self.report("analysis_failed", detail, self.line(0));
             }
             Err(Failure::Syntax { at_end }) => {
@@ -392,20 +397,16 @@ impl<'a> Walker<'a> {
         Saved {
             owner: self.owner,
             in_body: self.in_body,
-            temporary: self.temporary.clone(),
             expressions: self.expressions.clone(),
-            path: self.path.clone(),
-            path_after: self.path_after.clone(),
+            session: self.flow.session.clone(),
         }
     }
 
     fn restore(&mut self, saved: Saved) {
         self.owner = saved.owner;
         self.in_body = saved.in_body;
-        self.temporary = saved.temporary;
         self.expressions = saved.expressions;
-        self.path = saved.path;
-        self.path_after = saved.path_after;
+        self.flow.session = saved.session;
     }
 
     // ---- Objects -----------------------------------------------------------------------
@@ -422,7 +423,7 @@ impl<'a> Walker<'a> {
             return None;
         }
         let schema = name.schema.or_else(|| self.new_schema.clone());
-        let schema = match (schema, &self.path) {
+        let schema = match (schema, self.flow.session.path()) {
             (Some(schema), _) => Some(schema),
             (None, Path::Default) => None,
             (None, Path::Schemas(all)) if all.len() == 1 || !partial => all.first().cloned(),
@@ -490,7 +491,7 @@ impl<'a> Walker<'a> {
                 self.bare.insert(self.found.references.len());
                 // Elements of CREATE SCHEMA see the new schema first.
                 let new = self.new_schema.iter().cloned();
-                match self.path.schemas() {
+                match self.flow.session.path().schemas() {
                     all if all.is_empty() && self.new_schema.is_some() => {
                         new.chain(["public".into()]).collect()
                     }
@@ -512,13 +513,33 @@ impl<'a> Walker<'a> {
         });
     }
 
+    /// Whether the name means a temporary table. `Some(false)` if nobody can know.
+    fn hides(&self, name: &Name) -> Option<bool> {
+        let session = &self.flow.session;
+        let hidden = name.schema.is_none().then(|| session.hides(&name.name));
+        hidden.flatten()
+    }
+
+    /// A loop starts again without temporary tables that hid others in its first round.
+    pub fn starts_again(&mut self, line: u32) {
+        for name in self.flow.uncovered() {
+            let name = Name {
+                name,
+                ..Name::default()
+            };
+            self.refer("READS", TABLES, name, line, true, None);
+        }
+    }
+
     fn table(&mut self, kind: &str, table: &RangeVar) {
         let name = Name::table(table);
-        if name.schema.is_none() && self.temporary.contains(&name.name) {
+        let hidden = self.hides(&name);
+        if hidden == Some(true) {
             return;
         }
         // Extensions add tables like that too, but mostly PostgreSQL has them.
-        let uncertain = name.schema.is_none() && name.name.starts_with("pg_");
+        let system = name.schema.is_none() && name.name.starts_with("pg_");
+        let uncertain = system || hidden.is_some();
         self.refer(
             kind,
             TABLES,
@@ -566,8 +587,8 @@ impl<'a> Walker<'a> {
 
     // ---- Statements --------------------------------------------------------------------
 
-    /// Statements that are no queries. What is not here has no static dependency that nex
-    /// knows; README.md lists it.
+    /// Statements that are no queries. README.md lists those that name objects but are
+    /// not analyzed.
     fn utility(&mut self, node: &Node) {
         let Some(node) = &node.node else { return };
         let start = self.line(0);
@@ -587,7 +608,7 @@ impl<'a> Walker<'a> {
                 self.maybe(&s.query);
                 self.restore(outer);
                 if is_temporary {
-                    self.temporary.insert(view.relname.clone());
+                    self.hide(view, true, false);
                 }
             }
             NodeEnum::CreateFunctionStmt(s) => self.function(s),
@@ -596,6 +617,46 @@ impl<'a> Walker<'a> {
                 self.executes(Name::of(&s.funcname), Some(0), start);
             }
             NodeEnum::DefineStmt(s) => self.define_other(s),
+            NodeEnum::CreateRangeStmt(s) => self.named_functions(&s.params),
+            NodeEnum::AlterTypeStmt(s) => self.named_functions(&s.options),
+            NodeEnum::AlterOperatorStmt(s) => self.named_functions(&s.options),
+            NodeEnum::CreateFdwStmt(s) => self.named_functions(&s.func_options),
+            NodeEnum::AlterFdwStmt(s) => self.named_functions(&s.func_options),
+            NodeEnum::CreatePlangStmt(s) => {
+                for name in [&s.plhandler, &s.plinline, &s.plvalidator] {
+                    self.executes(Name::of(name), None, start);
+                }
+            }
+            NodeEnum::CreateAmStmt(s) => {
+                self.executes(Name::of(&s.handler_name), None, start);
+            }
+            NodeEnum::CreateConversionStmt(s) => {
+                self.executes(Name::of(&s.func_name), None, start);
+            }
+            NodeEnum::CreateCastStmt(s) => self.signature(&s.func),
+            NodeEnum::CreateTransformStmt(s) => {
+                self.signature(&s.fromsql);
+                self.signature(&s.tosql);
+            }
+            NodeEnum::CreateOpClassStmt(s) => self.support_functions(&s.items),
+            NodeEnum::AlterOpFamilyStmt(s) if !s.is_drop => self.support_functions(&s.items),
+            NodeEnum::CreateStatsStmt(s) => {
+                for part in &s.exprs {
+                    if let Some(NodeEnum::StatsElem(e)) = &part.node {
+                        self.maybe(&e.expr);
+                    }
+                }
+            }
+            NodeEnum::CreatePublicationStmt(s) => self.published(&s.pubobjects),
+            NodeEnum::AlterPublicationStmt(s) => {
+                if s.action != AlterPublicationAction::ApDropObjects as i32 {
+                    self.published(&s.pubobjects);
+                }
+            }
+            NodeEnum::ImportForeignSchemaStmt(_) => {
+                let detail = "the tables that this imports are not known";
+                self.report("unsupported_statement", detail, start);
+            }
             NodeEnum::RuleStmt(s) => {
                 let Some(table) = &s.relation else { return };
                 let outer = self.save();
@@ -629,20 +690,8 @@ impl<'a> Walker<'a> {
                 self.maybe(&s.with_check);
             }
             NodeEnum::CreateDomainStmt(s) => self.all(&s.constraints),
-            NodeEnum::DropStmt(s) if s.remove_type == ObjectType::ObjectTable as i32 => {
-                for object in &s.objects {
-                    let Some(NodeEnum::List(parts)) = &object.node else {
-                        continue;
-                    };
-                    let Some(name) = Name::of(&parts.items) else {
-                        continue;
-                    };
-                    let temporary = name.schema.is_none() && self.temporary.remove(&name.name);
-                    if self.in_body && !temporary {
-                        self.refer("DROPS", &["table"], name, start, false, None);
-                    }
-                }
-            }
+            NodeEnum::AlterDomainStmt(s) => self.maybe(&s.def),
+            NodeEnum::DropStmt(s) => self.drop(s),
             NodeEnum::RenameStmt(s) if is_known(s.rename_type) => {
                 self.report("unsupported_statement", RENAMED, start);
             }
@@ -650,6 +699,7 @@ impl<'a> Walker<'a> {
                 self.report("unsupported_statement", RENAMED, start);
             }
             NodeEnum::AlterFunctionStmt(s) => {
+                self.named_functions(&s.actions);
                 let sets = |e: &DefElem| match e.arg.as_ref().and_then(|a| a.node.as_ref()) {
                     Some(NodeEnum::VariableSetStmt(s)) => s.name == "search_path",
                     _ => false,
@@ -691,14 +741,14 @@ impl<'a> Walker<'a> {
                 }
             }
             NodeEnum::VariableSetStmt(s) => self.set(s),
-            NodeEnum::TransactionStmt(s) => {
-                let ends = [
-                    TransactionStmtKind::TransStmtCommit as i32,
-                    TransactionStmtKind::TransStmtRollback as i32,
-                    TransactionStmtKind::TransStmtPrepare as i32,
-                ];
-                if ends.contains(&s.kind) {
-                    self.path = self.path_after.take().unwrap_or(self.path.clone());
+            NodeEnum::TransactionStmt(s) => self.transaction(s),
+            NodeEnum::DiscardStmt(s) => {
+                let all = s.target == DiscardMode::DiscardAll as i32;
+                if all {
+                    self.flow.session.change_path(Path::Default, false);
+                }
+                if all || s.target == DiscardMode::DiscardTemp as i32 {
+                    self.flow.session.discard_temporary();
                 }
             }
             NodeEnum::ExplainStmt(s) => s.query.iter().for_each(|q| self.utility(q)),
@@ -720,7 +770,136 @@ impl<'a> Walker<'a> {
             | NodeEnum::DeleteStmt(_)
             | NodeEnum::MergeStmt(_)
             | NodeEnum::PlassignStmt(_) => self.inner(node),
+            // The guards above leave these. Nex does not use the names of other objects.
+            NodeEnum::RenameStmt(_)
+            | NodeEnum::AlterObjectSchemaStmt(_)
+            | NodeEnum::AlterOpFamilyStmt(_)
+            // They name no table or function, or change nothing about what depends on what.
+            | NodeEnum::GrantStmt(_)
+            | NodeEnum::GrantRoleStmt(_)
+            | NodeEnum::AlterDefaultPrivilegesStmt(_)
+            | NodeEnum::CreateRoleStmt(_)
+            | NodeEnum::AlterRoleStmt(_)
+            | NodeEnum::AlterRoleSetStmt(_)
+            | NodeEnum::DropRoleStmt(_)
+            | NodeEnum::AlterOwnerStmt(_)
+            | NodeEnum::DropOwnedStmt(_)
+            | NodeEnum::ReassignOwnedStmt(_)
+            | NodeEnum::CommentStmt(_)
+            | NodeEnum::SecLabelStmt(_)
+            | NodeEnum::LockStmt(_)
+            | NodeEnum::VacuumStmt(_)
+            | NodeEnum::ClusterStmt(_)
+            | NodeEnum::ReindexStmt(_)
+            | NodeEnum::CheckPointStmt(_)
+            | NodeEnum::VariableShowStmt(_)
+            | NodeEnum::ConstraintsSetStmt(_)
+            | NodeEnum::DeallocateStmt(_)
+            | NodeEnum::FetchStmt(_)
+            | NodeEnum::ClosePortalStmt(_)
+            | NodeEnum::NotifyStmt(_)
+            | NodeEnum::ListenStmt(_)
+            | NodeEnum::UnlistenStmt(_)
+            | NodeEnum::LoadStmt(_)
+            | NodeEnum::CreateSeqStmt(_)
+            | NodeEnum::AlterSeqStmt(_)
+            | NodeEnum::CompositeTypeStmt(_)
+            | NodeEnum::CreateEnumStmt(_)
+            | NodeEnum::AlterEnumStmt(_)
+            | NodeEnum::AlterCollationStmt(_)
+            | NodeEnum::CreateOpFamilyStmt(_)
+            | NodeEnum::AlterTsdictionaryStmt(_)
+            | NodeEnum::AlterTsconfigurationStmt(_)
+            | NodeEnum::AlterStatsStmt(_)
+            | NodeEnum::AlterEventTrigStmt(_)
+            | NodeEnum::CreateExtensionStmt(_)
+            | NodeEnum::AlterExtensionStmt(_)
+            | NodeEnum::AlterExtensionContentsStmt(_)
+            | NodeEnum::AlterObjectDependsStmt(_)
+            | NodeEnum::CreateForeignServerStmt(_)
+            | NodeEnum::AlterForeignServerStmt(_)
+            | NodeEnum::CreateUserMappingStmt(_)
+            | NodeEnum::AlterUserMappingStmt(_)
+            | NodeEnum::DropUserMappingStmt(_)
+            | NodeEnum::CreateSubscriptionStmt(_)
+            | NodeEnum::AlterSubscriptionStmt(_)
+            | NodeEnum::DropSubscriptionStmt(_)
+            | NodeEnum::CreateTableSpaceStmt(_)
+            | NodeEnum::AlterTableSpaceOptionsStmt(_)
+            | NodeEnum::AlterTableMoveAllStmt(_)
+            | NodeEnum::DropTableSpaceStmt(_)
+            | NodeEnum::CreatedbStmt(_)
+            | NodeEnum::AlterDatabaseStmt(_)
+            | NodeEnum::AlterDatabaseSetStmt(_)
+            | NodeEnum::AlterDatabaseRefreshCollStmt(_)
+            | NodeEnum::DropdbStmt(_)
+            | NodeEnum::AlterSystemStmt(_) => {}
+            _ => self.report("unsupported_statement", UNKNOWN, start),
+        }
+    }
+
+    fn transaction(&mut self, s: &TransactionStmt) {
+        // The code of a procedure is always in a transaction.
+        let next = s.chain || self.depth > 0;
+        match TransactionStmtKind::try_from(s.kind) {
+            Ok(TransactionStmtKind::TransStmtBegin | TransactionStmtKind::TransStmtStart) => {
+                self.flow.begin();
+            }
+            Ok(TransactionStmtKind::TransStmtCommit | TransactionStmtKind::TransStmtPrepare) => {
+                self.flow.commit(next);
+            }
+            Ok(TransactionStmtKind::TransStmtRollback) => self.flow.rollback(next),
+            Ok(TransactionStmtKind::TransStmtSavepoint) => self.flow.savepoint(&s.savepoint_name),
+            Ok(TransactionStmtKind::TransStmtRelease) => self.flow.release(&s.savepoint_name),
+            Ok(TransactionStmtKind::TransStmtRollbackTo) => {
+                self.flow.rollback_to(&s.savepoint_name);
+            }
             _ => {}
+        }
+    }
+
+    fn drop(&mut self, s: &DropStmt) {
+        let is = |kinds: [ObjectType; 2]| kinds.iter().any(|&kind| s.remove_type == kind as i32);
+        let targets = if is([ObjectType::ObjectTable, ObjectType::ObjectForeignTable]) {
+            &TABLES[..1]
+        } else if is([ObjectType::ObjectView, ObjectType::ObjectMatview]) {
+            &TABLES[1..]
+        } else {
+            return;
+        };
+        for object in &s.objects {
+            let Some(NodeEnum::List(parts)) = &object.node else {
+                continue;
+            };
+            let Some(name) = Name::of(&parts.items) else {
+                continue;
+            };
+            let hidden = self.hides(&name);
+            let is_own = |schema: &String| schema.starts_with("pg_temp");
+            if name.schema.as_ref().is_none_or(is_own) {
+                self.flow.session.remove_temporary(&name.name);
+            }
+            if self.in_body && hidden != Some(true) {
+                if s.missing_ok && name.schema.is_none() {
+                    let index = self.found.references.len();
+                    self.dropped.insert(name.name.clone(), index);
+                }
+                let uncertain = hidden.is_some();
+                self.refer("DROPS", targets, name, self.line(0), uncertain, None);
+            }
+        }
+    }
+
+    /// Tables of a publication and which of their rows it has.
+    fn published(&mut self, objects: &[Node]) {
+        for object in objects {
+            if let Some(NodeEnum::PublicationObjSpec(object)) = &object.node {
+                let PublicationObjSpec { pubtable, .. } = &**object;
+                if let Some(table) = pubtable {
+                    table.relation.iter().for_each(|t| self.table("READS", t));
+                    self.maybe(&table.where_clause);
+                }
+            }
         }
     }
 
@@ -738,8 +917,17 @@ impl<'a> Walker<'a> {
         if let Some(spec) = &s.partspec {
             self.all(&spec.part_params);
         }
+        self.bound(&s.partbound);
         self.tables("INHERITS", &s.inh_relations);
-        self.leave_table(outer, table);
+        self.leave_table(outer, table, s.oncommit, s.if_not_exists);
+    }
+
+    /// Which rows a partition has.
+    fn bound(&mut self, bound: &Option<PartitionBoundSpec>) {
+        let Some(bound) = bound else { return };
+        self.all(&bound.listdatums);
+        self.all(&bound.lowerdatums);
+        self.all(&bound.upperdatums);
     }
 
     /// A temporary table is no object, but hides others.
@@ -753,10 +941,23 @@ impl<'a> Walker<'a> {
         self.owner = self.define_table("table", table).or(self.owner);
     }
 
-    fn leave_table(&mut self, outer: Saved, table: &RangeVar) {
+    fn leave_table(&mut self, outer: Saved, table: &RangeVar, on_commit: i32, optional: bool) {
         self.restore(outer);
         if is_temporary(table) {
-            self.temporary.insert(table.relname.clone());
+            let stays = on_commit != OnCommitAction::OncommitDrop as i32;
+            self.hide(table, stays, optional);
+        }
+    }
+
+    /// From here on the name means a temporary table.
+    fn hide(&mut self, table: &RangeVar, stays: bool, optional: bool) {
+        let name = &table.relname;
+        self.flow.session.add_temporary(name, stays, optional);
+        // `DROP TABLE IF EXISTS` before it was probably for the one of the last call.
+        let dropped = self.dropped.remove(name);
+        let dropped = dropped.and_then(|index| self.found.references.get_mut(index));
+        if let Some(r) = dropped.filter(|r| r.from == self.owner && r.name == *name) {
+            r.uncertain = true;
         }
     }
 
@@ -772,7 +973,8 @@ impl<'a> Walker<'a> {
         if let Some(query) = &s.query {
             self.utility(query);
         }
-        self.leave_table(outer, table);
+        let on_commit = s.into.as_ref().map_or(0, |i| i.on_commit);
+        self.leave_table(outer, table, on_commit, s.if_not_exists);
     }
 
     /// `SELECT ... INTO orders` makes a table. The definition has no query of its own.
@@ -782,7 +984,7 @@ impl<'a> Walker<'a> {
         };
         let outer = self.save();
         self.new_table(table);
-        self.leave_table(outer, table);
+        self.leave_table(outer, table, 0, false);
     }
 
     fn alter_table(&mut self, s: &AlterTableStmt) {
@@ -805,13 +1007,17 @@ impl<'a> Walker<'a> {
             .filter(|c| c.subtype != AlterTableType::AtChangeOwner as i32)
             .collect();
         let name = Name::table(table);
-        let hidden = name.schema.is_none() && self.temporary.contains(&name.name);
-        if commands.is_empty() || hidden {
+        let hidden = self.hides(&name);
+        if commands.is_empty() || hidden == Some(true) {
             return;
         }
         let outer = self.save();
         let line = self.line_of(table.location);
-        self.owner = self.define(kind, name, line, true, None).or(outer.owner);
+        if hidden.is_some() {
+            self.refer("ALTERS", &[kind], name, line, true, None);
+        } else {
+            self.owner = self.define(kind, name, line, true, None).or(outer.owner);
+        }
         for command in commands {
             match command.def.as_ref().and_then(|d| d.node.as_ref()) {
                 Some(NodeEnum::PartitionCmd(c)) => {
@@ -823,6 +1029,7 @@ impl<'a> Walker<'a> {
                         if let Some(child) = self.define("table", name, line, true, None) {
                             self.owner = Some(child);
                             self.table("INHERITS", table);
+                            self.bound(&c.bound);
                         }
                         self.owner = parent;
                     }
@@ -833,9 +1040,13 @@ impl<'a> Walker<'a> {
                     }
                 }
                 Some(node @ (NodeEnum::ColumnDef(_) | NodeEnum::Constraint(_))) => self.inner(node),
-                Some(node) if command.subtype == AlterTableType::AtColumnDefault as i32 => {
+                Some(node)
+                    if command.subtype == AlterTableType::AtColumnDefault as i32
+                        || command.subtype == AlterTableType::AtSetExpression as i32 =>
+                {
                     self.inner(node);
                 }
+                // The others have settings, or names of parts of the table itself.
                 _ => {}
             }
         }
@@ -879,11 +1090,87 @@ impl<'a> Walker<'a> {
         self.refer("EXECUTES", FUNCTIONS, name, line, builtin, arguments);
     }
 
-    /// Aggregates and operators.
+    /// The same with the types of its parameters.
+    fn signature(&mut self, function: &Option<ObjectWithArgs>) {
+        let Some(function) = function else { return };
+        let count = function.objargs.len() as u32;
+        let count = (!function.args_unspecified).then_some(count);
+        self.executes(Name::of(&function.objname), count, self.line(0));
+    }
+
+    /// `FUNCTION 1 compare(int, int)` in classes and families of operators.
+    fn support_functions(&mut self, items: &[Node]) {
+        const FUNCTION: i32 = 2;
+        for item in items {
+            if let Some(NodeEnum::CreateOpClassItem(item)) = &item.node {
+                if item.itemtype == FUNCTION {
+                    self.signature(&item.name);
+                }
+            }
+        }
+    }
+
+    /// Options like `SFUNC = add_one` or `HANDLER f`.
+    fn named_functions(&mut self, options: &[Node]) {
+        const KNOWN: &[&str] = &[
+            // Aggregates
+            "sfunc",
+            "sfunc1",
+            "finalfunc",
+            "combinefunc",
+            "serialfunc",
+            "deserialfunc",
+            "msfunc",
+            "minvfunc",
+            "mfinalfunc",
+            // Operators
+            "function",
+            "procedure",
+            "restrict",
+            "join",
+            // Types
+            "input",
+            "output",
+            "receive",
+            "send",
+            "typmod_in",
+            "typmod_out",
+            "analyze",
+            "subscript",
+            "canonical",
+            "subtype_diff",
+            // Parsers and templates of text search
+            "start",
+            "gettoken",
+            "end",
+            "headline",
+            "lextypes",
+            "init",
+            "lexize",
+            // Foreign-data wrappers and functions
+            "handler",
+            "validator",
+            "support",
+        ];
+        for e in elements(options).filter(|e| KNOWN.contains(&e.defname.as_str())) {
+            let Some(value) = e.arg.as_deref() else {
+                continue;
+            };
+            let name = match &value.node {
+                Some(NodeEnum::TypeName(t)) => Name::of(&t.names),
+                Some(NodeEnum::List(list)) => Name::of(&list.items),
+                _ => Name::of(std::slice::from_ref(value)),
+            };
+            self.executes(name, None, self.line_of(e.location));
+        }
+    }
+
+    /// Aggregates, operators, types and parts of text search.
     fn define_other(&mut self, s: &DefineStmt) {
+        let is = |kind: ObjectType| s.kind == kind as i32;
         let outer = self.save();
         let line = self.line(0);
-        if s.kind == ObjectType::ObjectAggregate as i32 {
+        if is(ObjectType::ObjectAggregate) {
             let parameters = s.args.iter().find_map(|n| match &n.node {
                 Some(NodeEnum::List(list)) => Some(list.items.as_slice()),
                 _ => None,
@@ -894,31 +1181,11 @@ impl<'a> Walker<'a> {
             if let Some(name) = Name::of(&s.defnames) {
                 self.owner = self.define("aggregate", name, line, false, overload);
             }
-        } else if s.kind != ObjectType::ObjectOperator as i32 {
+        } else if is(ObjectType::ObjectCollation) || is(ObjectType::ObjectTsdictionary) {
+            // Their options are no functions.
             return;
         }
-        for e in elements(&s.definition) {
-            let functions = [
-                "sfunc",
-                "finalfunc",
-                "combinefunc",
-                "serialfunc",
-                "deserialfunc",
-                "msfunc",
-                "minvfunc",
-                "mfinalfunc",
-                "function",
-                "procedure",
-                "restrict",
-                "join",
-                "sfunc1",
-            ];
-            if let Some(NodeEnum::TypeName(t)) = e.arg.as_ref().and_then(|a| a.node.as_ref()) {
-                if functions.contains(&e.defname.as_str()) {
-                    self.executes(Name::of(&t.names), None, self.line_of(e.location));
-                }
-            }
-        }
+        self.named_functions(&s.definition);
         self.restore(outer);
     }
 
@@ -951,22 +1218,21 @@ impl<'a> Walker<'a> {
                 }
                 ("set", Some(NodeEnum::VariableSetStmt(s))) if s.name == "search_path" => {
                     path = match s.kind == VariableSetKind::VarSetCurrent as i32 {
-                        true => self.path.clone(),
+                        true => self.flow.session.path().clone(),
                         false => path_of(s),
                     };
                 }
                 _ => {}
             }
         }
+        self.named_functions(&s.options);
         self.in_body = true;
         if let Some(body) = &s.sql_body {
             // PostgreSQL looks these names up now, with the path of the script.
             self.body_node(body);
         } else if let Some((code, at)) = code {
             // The path of the caller decides, unless the function has its own.
-            self.path = path;
-            self.path_after = None;
-            self.temporary = HashSet::new();
+            self.flow.session = Session::new(path);
             let at = usize::try_from(at).unwrap_or(0);
             let mut tokens = self.tokens.iter().skip_while(|t| t.start < at);
             let token = tokens.nth(1).copied();
@@ -1003,10 +1269,12 @@ impl<'a> Walker<'a> {
             self.report("analysis_failed", detail, line);
             return;
         };
+        let session = self.flow.enter_body();
         self.nested(shifted(points, token.start), |walker| match language {
             "sql" => walker.run(value, Style::Plain),
             _ => plpgsql::run(walker, value),
         });
+        self.flow.leave_body(session);
         self.body = Some(token.start);
     }
 
@@ -1034,7 +1302,7 @@ impl<'a> Walker<'a> {
             }
         }
         if s.name == "search_path" || all {
-            self.change_path(path_of(s), s.is_local);
+            self.flow.session.change_path(path_of(s), s.is_local);
         }
     }
 
@@ -1051,17 +1319,7 @@ impl<'a> Walker<'a> {
             },
             _ => false,
         };
-        self.change_path(path, local);
-    }
-
-    fn change_path(&mut self, path: Path, local: bool) {
-        let path = if self.in_branch { Path::Unknown } else { path };
-        let before = std::mem::replace(&mut self.path, path);
-        if local {
-            self.path_after.get_or_insert(before);
-        } else {
-            self.path_after = None;
-        }
+        self.flow.session.change_path(path, local);
     }
 
     // ---- Queries and expressions -------------------------------------------------------
@@ -1292,6 +1550,7 @@ impl<'a> Walker<'a> {
                     self.table("REFERENCES", table);
                 }
                 self.maybe(&c.raw_expr);
+                self.all(&c.exclusions);
                 self.maybe(&c.where_clause);
             }
             NodeEnum::TableLikeClause(l) => {
@@ -1381,15 +1640,13 @@ impl<'a> Walker<'a> {
             | NodeEnum::Boolean(_)
             | NodeEnum::BitString(_)
             | NodeEnum::TypeName(_) => {}
-            _ => {
-                let detail = "a part of this statement is of a form that nex does not know";
-                self.report("unsupported_statement", detail, self.line(0));
-            }
+            _ => self.report("unsupported_statement", UNKNOWN, self.line(0)),
         }
         self.expressions.truncate(visible);
     }
 }
 
+const UNKNOWN: &str = "a part of this statement is of a form that nex does not know";
 const RENAMED: &str = "an object gets another name or schema; nex knows only the old one";
 
 /// Kinds whose names nex uses.
@@ -1404,6 +1661,8 @@ fn is_known(kind: i32) -> bool {
         ObjectType::ObjectRoutine,
         ObjectType::ObjectAggregate,
         ObjectType::ObjectSchema,
+        ObjectType::ObjectTrigger,
+        ObjectType::ObjectRule,
     ]
     .iter()
     .any(|known| *known as i32 == kind)
