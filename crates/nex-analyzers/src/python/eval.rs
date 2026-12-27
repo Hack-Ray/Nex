@@ -24,7 +24,11 @@ impl<'a> Walker<'_, 'a> {
         let value = self.callee(expr);
         let value = self.settle(value);
         if let Expr::Call(call) = expr {
-            self.read_query(&value, self.line(&call.func));
+            let line = match &*call.func {
+                Expr::Attribute(attribute) => self.line(&attribute.attr),
+                _ => self.line(expr),
+            };
+            self.read_query(&value, line);
         }
         if matches!(expr, Expr::Name(_) | Expr::Attribute(_)) {
             let line = match expr {

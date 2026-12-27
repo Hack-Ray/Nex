@@ -258,17 +258,94 @@ fn a_method_name_alone_is_no_proof_of_a_database() {
 }
 
 #[test]
-fn queries_of_an_orm_are_a_gap_and_not_silence() {
+fn only_the_unresolved_orm_calls_are_gaps() {
     cases(&[
         (
             "from sqlalchemy import select, Table, MetaData\nfrom sqlalchemy.orm import Session\norders = Table('orders', MetaData())\ndef f(s: Session, order):\n    s.query(order).all()\n    s.add(order)\n    s.execute(select(orders))\n    s.commit()\ndef g(s: Session):\n    s.execute(orders.insert())\n",
-            &["5 f ? unsupported_database_call", "10 g ? unsupported_database_call"],
+            &[
+                "5 f ? unsupported_database_call",
+                "7 f bound: SELECT * FROM \"orders\"",
+                "10 g bound: INSERT INTO \"orders\" DEFAULT VALUES",
+            ],
         ),
         (
             "from django.db import models\nclass Order(models.Model):\n    total = models.IntegerField()\ndef f():\n    for o in Order.objects.filter(total=1): pass\ndef g():\n    order = Order(total=1)\n    order.save()\n",
             &["5 f ? unsupported_database_call", "8 g ? unsupported_database_call"],
         ),
     ]);
+}
+
+#[test]
+fn sqlalchemy_maps_schema_and_table_and_waits_for_execution() {
+    cases(&[(
+        r#"import sqlalchemy as sa
+from sqlalchemy.orm import Session, DeclarativeBase
+class Order(DeclarativeBase):
+    __tablename__ = "Orders"
+    __table_args__ = {"schema": "sales"}
+audit = sa.Table("events", sa.MetaData(), schema="logs")
+def f(s: Session):
+    unused = sa.delete(Order)
+    statement = sa.select(Order).limit(5)
+    s.execute(statement)
+    s.add(Order())
+    s.execute(audit.update().values(total=3))
+    s.query(Order).filter_by(total=3).delete()
+    s.get(Order, 1)
+"#,
+        &[
+            "10 f bound: SELECT * FROM \"sales\".\"Orders\"",
+            "11 f bound: INSERT INTO \"sales\".\"Orders\" DEFAULT VALUES",
+            "12 f bound: INSERT INTO \"logs\".\"events\" DEFAULT VALUES",
+            "13 f bound: INSERT INTO \"sales\".\"Orders\" DEFAULT VALUES",
+            "14 f bound: SELECT * FROM \"sales\".\"Orders\"",
+        ],
+    )]);
+}
+
+#[test]
+fn django_uses_the_app_of_the_model_and_flags_unknown_relationships() {
+    expect(
+        &[
+            (
+                "shop/models.py",
+                "from django.db import models\nclass LineItem(models.Model): pass\n",
+            ),
+            (
+                "service.py",
+                r#"from shop.models import LineItem
+def f():
+    LineItem.objects.filter(total=1).update(total=2)
+    LineItem.objects.exclude(total=0).count()
+    LineItem.objects.select_related("owner").all()
+    LineItem().save()
+"#,
+            ),
+        ],
+        &[
+            "service.py:3 service.f bound: INSERT INTO \"shop_lineitem\" DEFAULT VALUES",
+            "service.py:4 service.f bound: SELECT * FROM \"shop_lineitem\"",
+            "service.py:5 service.f ? unsupported_database_call",
+            "service.py:5 service.f bound: SELECT * FROM \"shop_lineitem\"",
+            "service.py:6 service.f bound: INSERT INTO \"shop_lineitem\" DEFAULT VALUES",
+        ],
+    );
+}
+
+#[test]
+fn unresolved_schema_and_django_model_never_invent_a_table() {
+    cases(&[(
+        r#"from django.apps import apps
+from sqlalchemy.orm import Session
+class Order:
+    __tablename__ = "orders"
+    __table_args__ = {"schema": schema}
+def f(s: Session, name):
+    s.add(Order())
+    apps.get_model("shop", name).objects.all()
+"#,
+        &["7 f ? unsupported_database_call"],
+    )]);
 }
 
 #[test]
