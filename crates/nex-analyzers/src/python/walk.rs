@@ -3,7 +3,7 @@
 
 use super::libraries::Db;
 use super::modules::{Import, Module, Modules};
-use super::solve::{Key, Project, State, Unit};
+use super::solve::{Key, Project, Stage, State, Unit};
 use super::source::File;
 use super::value::{Entries, Id, Own, Ty, Value};
 use ruff_python_ast::visitor::{self, Visitor};
@@ -92,7 +92,9 @@ pub struct Walker<'p, 'a> {
     ever: Names<'a>,
     outer: Vec<Rc<Names<'a>>>,
     globals: HashSet<&'a str>,
-    in_class: bool,
+    /// Names of the innermost scope whose annotation is an object.
+    types: Names<'a>,
+    in_class: Option<Id>,
     loops: usize,
     bound: usize,
     inner: Vec<(Id, Vec<Rc<Names<'a>>>)>,
@@ -139,7 +141,8 @@ impl<'p, 'a> Walker<'p, 'a> {
             ever: Names::new(),
             outer: Vec::new(),
             globals: HashSet::new(),
-            in_class: false,
+            types: Names::new(),
+            in_class: None,
             loops: 0,
             bound: 0,
             inner: Vec::new(),
@@ -190,8 +193,23 @@ impl<'p, 'a> Walker<'p, 'a> {
 
     /// What is not known yet stays empty. In the end it is unknown.
     pub fn read(&mut self, key: Key<'a>) -> Value {
+        let value = self.known(key);
+        self.settle(value)
+    }
+
+    /// The same, but nobody waits for it.
+    pub fn known(&mut self, key: Key<'a>) -> Value {
         self.found.read.insert(key);
-        self.settle(self.state.get(key).cloned().unwrap_or_default())
+        self.state.get(key).cloned().unwrap_or_default()
+    }
+
+    /// Without `None`. When there is nothing else, the real value can still come.
+    pub fn present(&mut self, value: &Value) -> Value {
+        let some = value.some();
+        if some.iter().all(|ty| *ty == Ty::None) && !self.state.is_complete() {
+            return self.settle(Value::default());
+        }
+        some
     }
 
     pub fn settle(&mut self, value: Value) -> Value {
@@ -199,9 +217,18 @@ impl<'p, 'a> Walker<'p, 'a> {
             return value;
         }
         self.found.is_open = true;
-        match self.state.is_complete {
+        match self.state.is_complete() {
             true => Value::unknown(),
             false => value,
+        }
+    }
+
+    /// The value of something with an annotation.
+    pub fn refine(&self, annotation: Value, value: Value) -> Value {
+        let is_all = value.is_empty() && self.state.stage >= Stage::Annotations;
+        match is_all && annotation.has_object() {
+            true => annotation,
+            false => refine(annotation, value),
         }
     }
 
@@ -215,7 +242,10 @@ impl<'p, 'a> Walker<'p, 'a> {
     pub fn bind(&mut self, name: &'a str, mut value: Value) {
         self.bound += value.text_length();
         if self.bound > MAX_BOUND {
-            value.add(Ty::ManyTexts);
+            value = value.without_end();
+        }
+        if let Some(annotation) = self.types.get(name) {
+            value = self.refine(annotation.clone(), value);
         }
         if self.globals.contains(name) {
             return self.give(Key::Global(self.file, name), value);
@@ -474,7 +504,10 @@ impl<'p, 'a> Walker<'p, 'a> {
         let has_text = value
             .iter()
             .any(|ty| matches!(ty, Ty::Text(_) | Ty::Statement(_)));
-        value.add(if has_text { Ty::ManyTexts } else { Ty::Unknown });
+        match has_text {
+            true => value = value.without_end(),
+            false => value.add(Ty::Unknown),
+        }
         self.bind(name, value);
     }
 
@@ -491,11 +524,17 @@ impl<'p, 'a> Walker<'p, 'a> {
                 let ast::ExceptHandler::ExceptHandler(handler) = handler;
                 ways.push(walker.way(|walker| {
                     walker.apply(&seen);
-                    if let Some(class) = &handler.type_ {
-                        walker.eval(class);
-                    }
+                    let class = handler.type_.as_ref().map(|class| walker.eval(class));
                     if let Some(name) = &handler.name {
-                        walker.bind(name, Value::other());
+                        // Any other error can be derived from the one that is named.
+                        let value = walker.objects(&class.unwrap_or(Value::unknown()));
+                        walker.bind(
+                            name,
+                            value.each(|ty| match ty {
+                                Ty::Other => Value::unknown(),
+                                known => known.clone().into(),
+                            }),
+                        );
                     }
                     walker.block(&handler.body);
                 }));
@@ -580,18 +619,19 @@ impl<'p, 'a> Walker<'p, 'a> {
                 }
             }
             Stmt::AnnAssign(node) => {
+                self.declare(&node.target, &node.annotation);
                 let value = match &node.value {
                     // It can have a dependency too.
-                    Some(value) if self.in_class && value.is_call_expr() => {
+                    Some(value) if self.in_class.is_some() && value.is_call_expr() => {
                         self.typed(Some(&node.annotation), Some(value))
                     }
                     Some(value) => {
                         let annotation = self.annotation(&node.annotation);
                         let value = self.eval(value);
-                        refine(annotation, value)
+                        self.refine(annotation, value)
                     }
                     // Fields of a class are given to its constructor.
-                    None if self.in_class => self.typed(Some(&node.annotation), None),
+                    None if self.in_class.is_some() => self.typed(Some(&node.annotation), None),
                     None => self.annotation(&node.annotation),
                 };
                 self.give_names(&node.target, value);
@@ -669,6 +709,38 @@ impl<'p, 'a> Walker<'p, 'a> {
         }
     }
 
+    /// The name or attribute has a type, whatever code gives to it.
+    fn declare(&mut self, target: &'a Expr, annotation: &'a Expr) {
+        let called = self.called.clone();
+        let value = self.annotation(annotation);
+        self.called = called;
+        match target {
+            Expr::Name(name) => {
+                if let Some(class) = self.in_class {
+                    self.give(Key::Type(class, &name.id), value.clone());
+                } else if self.func.is_none() {
+                    self.give(Key::GlobalType(self.file, &name.id), value.clone());
+                }
+                self.keep_type(&name.id, value);
+            }
+            Expr::Attribute(node) => {
+                for ty in self.eval(&node.value).iter() {
+                    if let Ty::Instance(class, _) = ty {
+                        self.give(Key::Type(*class, &node.attr), value.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn keep_type(&mut self, name: &'a str, annotation: Value) {
+        match annotation.has_object() {
+            true => drop(self.types.insert(name, annotation)),
+            false => drop(self.types.remove(name)),
+        }
+    }
+
     fn if_block(&mut self, node: &'a ast::StmtIf) {
         self.eval(&node.test);
         let mut ways = vec![self.way(|walker| {
@@ -693,8 +765,16 @@ impl<'p, 'a> Walker<'p, 'a> {
             failed.extend(clause.test.iter().filter(|_| ways.len() < MAX_TESTS));
         }
         if !is_complete {
+            // `if x is None: x = X()`
+            let given = missing(&node.test).filter(|_| failed.len() == 1);
+            let given = given.and_then(|name| Some((name, ways[0].names.get(name)?.clone()?)));
             ways.push(self.way(|walker| {
                 failed.iter().for_each(|test| walker.narrow(test, false));
+                if let Some((name, given)) = given {
+                    if let Some(value) = walker.names.get(name).cloned() {
+                        walker.set(name, Some(or_else(value, &given)));
+                    }
+                }
             }));
         }
         self.meet(ways, true);
@@ -727,19 +807,31 @@ impl<'p, 'a> Walker<'p, 'a> {
                 let [Expr::Name(name), class] = &*call.arguments.args else {
                     return;
                 };
-                let known = self.name(&name.id).is_some_and(Value::is_known);
-                if is_test && !known {
-                    let class = self.eval(class);
-                    let classes = class.each(|ty| match ty {
-                        Ty::Tuple(all) => all.iter().cloned().fold(Value::default(), Value::or),
-                        other => other.clone().into(),
-                    });
-                    let value = self.meaning(&classes);
-                    self.bind(&name.id, value);
+                if !is_test {
+                    return;
+                }
+                let is_open = |ty: &Ty| *ty == Ty::None || ty.is_foreign();
+                let value = self.name(&name.id).cloned().unwrap_or_default();
+                let class = self.eval(class);
+                let objects = self.objects(&class);
+                let is_object = |ty: &Ty| matches!(ty, Ty::Instance(..));
+                if value.iter().any(Ty::is_foreign) || value.iter().all(is_open) {
+                    self.bind(&name.id, objects);
+                } else if objects.iter().all(is_object) && value.iter().any(is_object) {
+                    self.bind(&name.id, value.only(is_object));
                 }
             }
             _ => {}
         }
+    }
+
+    /// Objects of a class, or of one in a tuple.
+    fn objects(&mut self, class: &Value) -> Value {
+        let classes = class.each(|ty| match ty {
+            Ty::Tuple(all) => all.iter().cloned().fold(Value::default(), Value::or),
+            other => other.clone().into(),
+        });
+        self.meaning(&classes)
     }
 
     fn match_block(&mut self, node: &'a ast::StmtMatch) {
@@ -924,12 +1016,14 @@ impl<'p, 'a> Walker<'p, 'a> {
         let names = std::mem::take(&mut self.names);
         let changes = std::mem::take(&mut self.changes);
         let kept = std::mem::take(&mut self.kept);
+        let types = std::mem::take(&mut self.types);
         let flow = self.flow;
-        let in_class = std::mem::replace(&mut self.in_class, true);
+        let in_class = self.in_class.replace(id);
         self.block(&node.body);
         self.in_class = in_class;
         self.changes = changes;
         self.kept = kept;
+        self.types = types;
         self.flow = flow;
         let own = std::mem::replace(&mut self.names, names);
         self.outer.truncate(outer);
@@ -948,6 +1042,7 @@ impl<'p, 'a> Walker<'p, 'a> {
         self.ever = Names::new();
         self.changes.clear();
         self.globals.clear();
+        self.types.clear();
         self.outer = outer;
         self.func = Some(id);
         self.flow = Flow::Always;
@@ -992,9 +1087,14 @@ impl<'p, 'a> Walker<'p, 'a> {
             true => std::mem::take(&mut self.yields),
             false => std::mem::take(&mut self.returns),
         };
-        if value.is_empty() && self.state.is_complete {
-            // It never returns, or yields nothing.
-            value = Ty::None.into();
+        self.found.is_open |= value.is_empty();
+        if value.is_empty() && self.state.is_complete() {
+            // It never returns, or yields nothing. A method can have a body
+            // in a class that is not here.
+            value = match func.class.is_some() && func.is_stub() {
+                true => Value::unknown(),
+                false => Ty::None.into(),
+            };
         }
         if !func.decorators().all(is_known) {
             value = Value::unknown();
@@ -1004,7 +1104,7 @@ impl<'p, 'a> Walker<'p, 'a> {
         }
         if let Some(annotation) = &func.node.returns {
             let annotation = self.annotation(annotation);
-            value = refine(annotation, value);
+            value = self.refine(annotation, value);
         }
         if is_context {
             let line = self.line(&func.node.name);
@@ -1032,14 +1132,9 @@ impl<'p, 'a> Walker<'p, 'a> {
             }
             // It belongs to the function, since frameworks give it a meaning there.
             let mut value = self.typed(parameter.annotation(), parameter.default());
-            if value.is_vague() {
-                let given = self.read(Key::Parameter(id, parameter.name().as_str()));
-                // Callers that nobody sees can give anything else.
-                value = if given.is_empty() {
-                    given
-                } else {
-                    value.or(given)
-                };
+            match value.is_vague() {
+                true => value = self.given(id, parameter.name(), value),
+                false => self.keep_type(parameter.name(), value.clone()),
             }
             self.bind(parameter.name(), value);
         }
@@ -1052,6 +1147,31 @@ impl<'p, 'a> Walker<'p, 'a> {
                 let value = if is_map { value.map() } else { value.many() };
                 self.bind(&parameter.name, value);
             }
+        }
+    }
+
+    /// A parameter without a known type. `own` has its default.
+    fn given(&mut self, id: Id, name: &'a str, own: Value) -> Value {
+        let given = self.known(Key::Parameter(id, name));
+        let is_called = !self.known(Key::Called(id)).is_empty();
+        let all = own.clone().or(given.clone());
+        // Nobody can tell which caller a text comes from.
+        if given.is_vague() || own.iter().any(|ty| matches!(ty, Ty::Text(_))) {
+            return all;
+        }
+        let known = all.only(|ty| !ty.is_vague());
+        // An object shows the type to all callers that nobody sees.
+        if known.has_object() {
+            return known;
+        }
+        if !self.state.is_complete() {
+            self.found.is_open = true;
+            return known;
+        }
+        let is_none = is_called && !known.is_empty() && known.iter().all(|ty| *ty == Ty::None);
+        match is_none {
+            true => known,
+            false => all.or(Value::unknown()),
         }
     }
 
@@ -1111,10 +1231,18 @@ impl<'p, 'a> Walker<'p, 'a> {
                     |ty: &Ty| matches!(ty, Ty::Class(..) | Ty::External(_) | Ty::Alias(..));
                 match left.iter().any(is_type) || right.iter().any(is_type) {
                     true => self.alias(|w| w.meaning(left).or(w.meaning(right))),
-                    false => super::strings::other(left, right),
+                    false => self.operate(left, Operator::BitAnd, right),
                 }
             }
-            _ => super::strings::other(left, right),
+            // `a | b` of dictionaries, `[a] * 3`
+            _ => {
+                let is_container = |ty: &Ty| matches!(ty, Ty::Tuple(_) | Ty::Many(_) | Ty::Map(_));
+                let all = left.only(is_container).or(right.only(is_container));
+                match all.is_empty() {
+                    true => super::strings::other(left, right),
+                    false => all,
+                }
+            }
         }
     }
 }
@@ -1129,13 +1257,81 @@ fn can_hide_exceptions(context: &Ty) -> bool {
     }
 }
 
-/// The value is more exact than its annotation, unless it is not known.
-pub fn refine(annotation: Value, value: Value) -> Value {
-    match value.is_empty() || value.is_known() {
-        true => value,
-        false if annotation.is_vague() => annotation.or(value),
-        false => annotation,
+/// The value is more exact than its annotation, but only where it is known. An object of a
+/// library can be of any class.
+fn refine(annotation: Value, value: Value) -> Value {
+    if value.is_empty() {
+        return value;
     }
+    if annotation.is_vague() {
+        return match value.iter().any(Ty::is_vague) {
+            true => annotation.or(value),
+            false => value,
+        };
+    }
+    let has_object = annotation.has_object();
+    let is_open = |ty: &Ty| ty.is_vague() || (has_object && ty.is_foreign());
+    let is_known = value.iter().any(|ty| !is_open(ty) && *ty != Ty::None);
+    if value.iter().any(is_open) || !is_known {
+        let keeps = |ty: &Ty| !is_open(ty) && !ty.is_object() && *ty != Ty::None;
+        return annotation.or(value.only(keeps));
+    }
+    if !has_object {
+        return value;
+    }
+    value.each(|ty| refine_container(&annotation, ty))
+}
+
+/// The annotation says what an empty container gets, and what unknown elements are.
+fn refine_container(annotation: &Value, ty: &Ty) -> Value {
+    let element = annotation.iter().find_map(|a| match (a, ty) {
+        (Ty::Many(inner), Ty::Many(_) | Ty::Tuple(_)) => Some((**inner).clone()),
+        (Ty::Map(entries), Ty::Map(_)) => Some(entries.all()),
+        _ => None,
+    });
+    let with = |value: &Value| match &element {
+        Some(element) => refine(element.clone(), value.clone()),
+        None => value.clone(),
+    };
+    match ty {
+        Ty::Many(inner) => with(inner).many(),
+        Ty::Tuple(all) if all.is_empty() => {
+            let ty = Value::from(ty.clone());
+            element.map_or(ty.clone(), |element| ty.or(element.many()))
+        }
+        Ty::Tuple(all) => Value::tuple(all.iter().map(with).collect()),
+        Ty::Map(entries) => {
+            let named = entries.named.iter();
+            let is_empty = entries.named.is_empty() && entries.rest.is_empty();
+            Value::entries(Entries {
+                named: named.map(|(key, v)| (key.clone(), with(v))).collect(),
+                rest: match &element {
+                    Some(element) if is_empty => element.clone(),
+                    _ => with(&entries.rest),
+                },
+            })
+        }
+        other => other.clone().into(),
+    }
+}
+
+/// The name that is `None` or empty when the test is true.
+fn missing(test: &Expr) -> Option<&str> {
+    let is_none = |ops: &[ast::CmpOp]| matches!(ops, [ast::CmpOp::Is | ast::CmpOp::Eq]);
+    let part = match test {
+        Expr::UnaryOp(node) if node.op == ast::UnaryOp::Not => &node.operand,
+        Expr::Compare(node) if is_none(&node.ops) && node.operands[1].is_none_literal_expr() => {
+            &node.operands[0]
+        }
+        _ => return None,
+    };
+    part.as_name_expr().map(|name| name.id.as_str())
+}
+
+/// `value or other`. An object that stands in for a missing one shows the type of both.
+pub fn or_else(value: Value, other: &Value) -> Value {
+    let is_shown = other.iter().any(Ty::is_object) && !other.iter().any(Ty::is_vague);
+    value.only(|ty| *ty != Ty::None && !(is_shown && ty.is_foreign()))
 }
 
 /// Names that code assigns.

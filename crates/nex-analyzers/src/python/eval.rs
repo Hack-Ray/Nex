@@ -3,12 +3,13 @@
 use super::annotations::generic;
 use super::libraries::{self, Db, Does};
 use super::modules::Module;
-use super::solve::Key;
+use super::solve::{Key, Stage};
 use super::strings;
 use super::text::Text;
-use super::value::{Entries, Id, Ty, Value};
-use super::walk::{Use, Walker};
+use super::value::{Entries, Id, Own, Ty, Value};
+use super::walk::{or_else, Use, Walker};
 use ruff_python_ast::{self as ast, Expr, Number, Operator, StringLiteral};
+use ruff_text_size::Ranged;
 use std::rc::Rc;
 
 /// Parts of the way to something in a library.
@@ -21,6 +22,7 @@ const BUILTINS: &str = "abs aiter all anext any ascii bin bool breakpoint bytear
 impl<'a> Walker<'_, 'a> {
     pub fn eval(&mut self, expr: &'a Expr) -> Value {
         let value = self.callee(expr);
+        let value = self.settle(value);
         if matches!(expr, Expr::Name(_) | Expr::Attribute(_)) {
             let line = match expr {
                 Expr::Attribute(attribute) => self.line(&attribute.attr),
@@ -29,6 +31,7 @@ impl<'a> Walker<'_, 'a> {
             for ty in value.iter() {
                 if let Ty::Function(id) | Ty::Method(id, _) = ty {
                     self.refer(*id, "USES", line);
+                    self.expose(*id);
                 }
             }
         }
@@ -41,6 +44,9 @@ impl<'a> Walker<'_, 'a> {
             Expr::Name(name) => self.load(&name.id),
             Expr::Attribute(node) => {
                 let object = self.eval(&node.value);
+                let object = self
+                    .member_of_enum(&node.value, &node.attr)
+                    .unwrap_or(object);
                 let line = self.line(&node.attr);
                 self.attribute(&object, &node.attr, line)
             }
@@ -89,8 +95,15 @@ impl<'a> Walker<'_, 'a> {
                 }
             }
             Expr::BoolOp(node) => {
-                let values = node.values.iter().map(|value| self.eval(value));
-                values.fold(Value::default(), Value::or)
+                let mut all = Value::default();
+                for value in &node.values {
+                    let value = self.eval(value);
+                    if node.op == ast::BoolOp::Or {
+                        all = or_else(all, &value);
+                    }
+                    all = all.or(value);
+                }
+                all
             }
             Expr::Compare(node) => {
                 node.operands.iter().for_each(|part| drop(self.eval(part)));
@@ -98,16 +111,21 @@ impl<'a> Walker<'_, 'a> {
             }
             Expr::If(node) => {
                 self.eval(&node.test);
-                let mut value = Value::default();
+                let mut values = Vec::new();
                 let mut ways = Vec::new();
                 for (is_true, part) in [(true, &node.body), (false, &node.orelse)] {
                     ways.push(self.way(|walker| {
                         walker.narrow(&node.test, is_true);
-                        value = std::mem::take(&mut value).or(walker.eval(part));
+                        values.push(walker.eval(part));
                     }));
                 }
                 self.meet(ways, true);
-                value
+                let (no, yes) = (values.remove(1), values.remove(0));
+                match self.tested(node) {
+                    Some(true) => or_else(yes, &no).or(no),
+                    Some(false) => or_else(no, &yes).or(yes),
+                    None => yes.or(no),
+                }
             }
             Expr::Named(node) => {
                 let value = self.eval(&node.value);
@@ -169,6 +187,43 @@ impl<'a> Walker<'_, 'a> {
             }
             Expr::IpyEscapeCommand(_) => Value::unknown(),
         }
+    }
+
+    /// For `x if x else y` and `y if x is None else x`, whether `x` comes first.
+    fn tested(&self, node: &ast::ExprIf) -> Option<bool> {
+        let shown = |expr: &Expr| self.source.slice(expr.range());
+        let (yes, no) = (shown(&node.body), shown(&node.orelse));
+        let is_none = |c: &ast::ExprCompare| c.operands[1].is_none_literal_expr();
+        match &*node.test {
+            Expr::UnaryOp(test) if test.op == ast::UnaryOp::Not => {
+                (shown(&test.operand) == no).then_some(false)
+            }
+            Expr::Compare(test) if is_none(test) => match test.ops[0] {
+                ast::CmpOp::Is | ast::CmpOp::Eq => {
+                    (shown(&test.operands[0]) == no).then_some(false)
+                }
+                _ => (shown(&test.operands[0]) == yes).then_some(true),
+            },
+            test => (shown(test) == yes).then_some(true),
+        }
+    }
+
+    /// In `Class.NAME.method`, the object behind the value of the name.
+    fn member_of_enum(&mut self, expr: &'a Expr, method: &str) -> Option<Value> {
+        let class = expr.as_attribute_expr()?.value.as_name_expr()?;
+        let class = self
+            .name(&class.id)
+            .cloned()
+            .or_else(|| self.global(self.file, &class.id, 0))?;
+        let found = class.iter().find_map(|ty| match ty {
+            Ty::Class(id, _) => Some(*id),
+            _ => None,
+        })?;
+        let order = self.state.order(found);
+        let is_enum = |ty: &Ty| matches!(ty, Ty::External(path) if path.starts_with("enum."));
+        let is_member =
+            order.foreign.iter().any(is_enum) && self.find(found, Own::Exact, method).is_some();
+        is_member.then(|| Ty::Instance(found, Own::Exact).into())
     }
 
     // ---- Texts and containers ------------------------------------------------------------
@@ -316,6 +371,7 @@ impl<'a> Walker<'_, 'a> {
         let key = self.eval(&node.slice);
         let line = self.line(node);
         let name = self.constant(&key);
+        let object = self.present(&object);
         object.each(|ty| match ty {
             Ty::Tuple(_) | Ty::Many(_) if node.slice.is_slice_expr() => {
                 self.items(&ty.clone().into()).many()
@@ -335,6 +391,13 @@ impl<'a> Walker<'_, 'a> {
             Ty::External(path) if libraries::item(path).is_some() => ty.clone().into(),
             Ty::External(path) => external(path, "[]"),
             Ty::Class(..) | Ty::Alias(..) => ty.clone().into(),
+            Ty::Instance(class, _) if self.is_typed_dict(*class) => {
+                let text = node.slice.as_string_literal_expr();
+                let key = text.map(|text| text.value.to_str());
+                key.map_or(Value::unknown(), |key| {
+                    self.attribute(&ty.clone().into(), key, line)
+                })
+            }
             Ty::Instance(..) => {
                 let method = self.attribute(&ty.clone().into(), "__getitem__", line);
                 self.call_plain(&method, line)
@@ -342,6 +405,12 @@ impl<'a> Walker<'_, 'a> {
             Ty::Other | Ty::Int(_) => Value::other(),
             _ => Value::unknown(),
         })
+    }
+
+    fn is_typed_dict(&self, class: Id) -> bool {
+        let order = self.state.order(class);
+        let mut foreign = order.foreign.iter();
+        foreign.any(|ty| matches!(ty, Ty::External(path) if path.ends_with(".TypedDict")))
     }
 
     /// The elements of a container, without the code that an iterator runs.
@@ -353,7 +422,7 @@ impl<'a> Walker<'_, 'a> {
             Ty::Tuple(all) => all.iter().cloned().fold(Value::default(), Value::or),
             Ty::Many(all) => (**all).clone(),
             Ty::Db(Db::Result) => Value::unknown(),
-            Ty::Map(_) | Ty::Text(_) | Ty::Other | Ty::Db(_) | Ty::Int(_) => Value::other(),
+            Ty::Text(_) | Ty::Other | Ty::Db(_) | Ty::Int(_) => Value::other(),
             Ty::External(path) => external(path, "[]"),
             Ty::None => Value::default(),
             _ => Value::unknown(),
@@ -370,6 +439,7 @@ impl<'a> Walker<'_, 'a> {
                     Some(self.call_plain(&method, line))
                 });
                 match found {
+                    None if self.is_early(*class) => self.settle(Value::default()),
                     // An iterator that is an object itself.
                     Some(all) if all.iter().any(|ty| matches!(ty, Ty::Instance(..))) => {
                         Value::unknown()
@@ -384,7 +454,7 @@ impl<'a> Walker<'_, 'a> {
 
     /// `with value as name`
     pub fn enter_context(&mut self, value: &Value, line: u32) -> Value {
-        value.some().each(|ty| match ty {
+        self.present(value).each(|ty| match ty {
             Ty::Context(inner) => (**inner).clone(),
             Ty::Instance(class, own) => {
                 let mut result = None;
@@ -402,6 +472,7 @@ impl<'a> Walker<'_, 'a> {
                 match result {
                     Some(value) => value,
                     None if order.foreign.iter().any(is_db) => ty.clone().into(),
+                    None if self.is_early(*class) => self.settle(Value::default()),
                     None => Value::unknown(),
                 }
             }
@@ -432,7 +503,16 @@ impl<'a> Walker<'_, 'a> {
     fn global(&mut self, file: usize, name: &'a str, depth: usize) -> Option<Value> {
         let project = self.project;
         if project.index.names[file].contains(name) {
-            return Some(self.read(Key::Global(file, name)));
+            let value = self.read(Key::Global(file, name));
+            if !project.index.typed[file].contains(name) {
+                return Some(value);
+            }
+            let annotation = self.known(Key::GlobalType(file, name));
+            return Some(match (annotation.is_empty(), annotation.has_object()) {
+                (true, _) if self.state.stage < Stage::Classes => self.settle(annotation),
+                (_, true) => self.refine(annotation, value),
+                _ => value,
+            });
         }
         if depth > MAX_STARS {
             return None;
@@ -486,7 +566,7 @@ impl<'a> Walker<'_, 'a> {
     }
 
     pub fn attribute(&mut self, object: &Value, name: &'a str, line: u32) -> Value {
-        object.some().each(|ty| match ty {
+        self.present(object).each(|ty| match ty {
             Ty::Anything | Ty::Unknown | Ty::Unsure(_) | Ty::Super(_) | Ty::None => match ty {
                 Ty::Super(class) => self.of_base(*class, name, line),
                 Ty::Unsure(_) => ty.clone().into(),
@@ -502,6 +582,11 @@ impl<'a> Walker<'_, 'a> {
             Ty::External(path) => match (&**path, name) {
                 ("flask_sqlalchemy.SQLAlchemy()", "session") => Db::Session(None).into(),
                 ("flask_sqlalchemy.SQLAlchemy()", "engine") => Db::Engine(None).into(),
+                // It has the functions of the library too.
+                (
+                    "flask_sqlalchemy.SQLAlchemy()",
+                    "text" | "select" | "insert" | "update" | "delete",
+                ) => external("sqlalchemy", &format!(".{name}")),
                 _ => external(path, &format!(".{name}")),
             },
             Ty::Db(db) => match (db.attribute(name), db.method(name)) {
@@ -542,7 +627,8 @@ impl<'a> Walker<'_, 'a> {
             Ty::Function(_) | Ty::Method(..) | Ty::Lambda(_) => {
                 Ty::Bound(Rc::new(Ty::Unknown), name.into()).into()
             }
-            Ty::Other | Ty::Int(_) => Value::other(),
+            Ty::Int(_) => Ty::Bound(Rc::new(ty.clone()), name.into()).into(),
+            Ty::Other => Value::other(),
             Ty::Alias(value, _) => self.attribute(value, name, line),
             Ty::Context(_) => Value::unknown(),
         })
@@ -576,9 +662,29 @@ impl<'a> Walker<'_, 'a> {
 }
 
 fn joined(parts: Vec<Value>) -> Value {
-    let mut parts = parts.into_iter();
-    let first = parts.next().unwrap_or_else(|| Text::at("", (0, 1)).into());
-    parts.fold(first, |all, part| strings::add(&all, &part))
+    let mut done: Option<Value> = None;
+    // Parts in a row with only one text. Adding each one to a value would copy all before it.
+    let mut open: Option<Text> = None;
+    for part in parts {
+        let mut all = part.iter();
+        let one = match (all.next(), all.next()) {
+            (Some(Ty::Text(text)), None) => Some(text),
+            _ => None,
+        };
+        open = match (open, one) {
+            (None, Some(text)) => Some((**text).clone()),
+            (Some(before), Some(text)) => Some(before.join(text)),
+            (before, None) => {
+                let all = done.into_iter().chain(before.map(Value::from));
+                let all = all.chain([part]);
+                done = all.reduce(|all, part| strings::add(&all, &part));
+                None
+            }
+        };
+    }
+    let all = done.into_iter().chain(open.map(Value::from));
+    let all = all.reduce(|all, part| strings::add(&all, &part));
+    all.unwrap_or_else(|| Text::at("", (0, 1)).into())
 }
 
 /// What a dictionary has for a key. Without a constant key every text of it is possible.
@@ -593,11 +699,14 @@ pub fn entry(entries: &Entries, key: Option<&str>) -> Value {
     }
 }
 
-/// Something that belongs to something else in a library.
+/// Something that belongs to something else in a library. Of a long way only the start and the
+/// last part count, and the same element or attribute of itself is nothing new.
 pub fn external(path: &str, more: &str) -> Value {
-    let parts = path.matches(['.', '(', '[']).count();
-    match parts >= MAX_PATH {
-        true => Value::external(path),
-        false => Value::external(format!("{path}{more}")),
+    if more != "()" && path.ends_with(more) {
+        return Value::external(path);
     }
+    let parts = path.matches(['.', '(', '[']).count();
+    let last = path.rfind(['.', '(', '[']).filter(|_| parts >= MAX_PATH);
+    let start = last.map_or(path, |at| &path[..at]);
+    Value::external(format!("{start}{more}"))
 }

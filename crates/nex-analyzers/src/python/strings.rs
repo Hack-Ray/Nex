@@ -11,6 +11,8 @@ const MAX_PAIRS: usize = 32;
 pub fn other(left: &Value, right: &Value) -> Value {
     match left.is_empty() || right.is_empty() {
         true => Value::default(),
+        // Of the project, it decides what the operator does.
+        false if left.has_ours() || right.has_ours() => Value::unknown(),
         false if left.is_known() && right.is_known() => Value::other(),
         false => Value::unknown(),
     }
@@ -28,13 +30,15 @@ pub fn add(left: &Value, right: &Value) -> Value {
     if left.is_empty() || right.is_empty() {
         return Value::default();
     }
-    let count = |value: &Value| value.iter().filter(|ty| is_text(ty)).count();
-    if count(left) * count(right) > MAX_PAIRS {
-        return Ty::ManyTexts.into();
-    }
     let any_text = has_text(left) || has_text(right);
-    left.each(|a| {
-        right.each(|b| match (a, b) {
+    let mut pairs = 0;
+    let mut done = Value::default();
+    for (a, b) in left.iter().flat_map(|a| right.iter().map(move |b| (a, b))) {
+        pairs += usize::from(is_text(a) && is_text(b));
+        if pairs > MAX_PAIRS {
+            return done.or(Ty::ManyTexts.into());
+        }
+        done = done.or(match (a, b) {
             (Ty::Text(a), Ty::Text(b)) => (**a).clone().join(b).into(),
             (Ty::ManyTexts, _) | (_, Ty::ManyTexts) => Ty::ManyTexts.into(),
             (Ty::Text(a), _) => (**a).clone().join(&Text::unknown()).into(),
@@ -46,8 +50,9 @@ pub fn add(left: &Value, right: &Value) -> Value {
                 Value::from(a.clone()).or(b.clone().into())
             }
             _ => other(&a.clone().into(), &b.clone().into()),
-        })
-    })
+        });
+    }
+    done
 }
 
 /// What `str()` and formats without options make of it. It keeps every alternative.
@@ -102,7 +107,7 @@ fn each_way(make: impl Fn(&mut dyn FnMut(&Value) -> Option<Text>) -> Text) -> Va
             return done;
         }
     }
-    Ty::ManyTexts.into()
+    done.or(Ty::ManyTexts.into())
 }
 
 pub fn percent(left: &Value, right: &Value) -> Value {

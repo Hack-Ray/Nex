@@ -19,6 +19,8 @@ pub struct Arguments<'a> {
     all: Vec<(Option<&'a str>, Value, u32)>,
     /// `*rest` or `**rest` can have any others.
     pub is_open: bool,
+    /// What is in those.
+    rest: Value,
 }
 
 impl<'a> Arguments<'a> {
@@ -52,16 +54,21 @@ impl<'a> Arguments<'a> {
         let named = all.filter_map(|(name, value, _)| Some(((*name)?.into(), value.clone())));
         Entries {
             named: named.collect(),
-            rest: if self.is_open {
-                Value::unknown()
-            } else {
-                Value::default()
-            },
+            rest: self.rest.clone(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.all.is_empty() && !self.is_open
+    }
+
+    /// The first one is the object of a method.
+    fn without_first(&self) -> Self {
+        Self {
+            all: self.all.iter().skip(1).cloned().collect(),
+            is_open: self.is_open,
+            rest: self.rest.clone(),
+        }
     }
 
     pub fn values(&self) -> impl Iterator<Item = &(Option<&'a str>, Value, u32)> {
@@ -83,6 +90,21 @@ fn constant_name(expr: &Expr) -> Option<&str> {
     let is_name = |c: char| c.is_alphanumeric() || c == '_';
     let is_start = |c: char| is_name(c) && !c.is_numeric();
     (name.starts_with(is_start) && name.chars().all(is_name)).then_some(name)
+}
+
+/// What a function gets to know about an argument. Of texts nobody could tell later which of the
+/// callers they belong to.
+fn passed(value: &Value) -> Value {
+    let one = |ty: &Ty| match ty {
+        Ty::Text(_) | Ty::Statement(_) | Ty::ManyTexts => Ty::ManyTexts,
+        Ty::Int(_) | Ty::Other => Ty::Other,
+        Ty::None => Ty::None,
+        // An object that the library makes, such as `httpx.Client()`.
+        Ty::External(path) if path.find(['(', '[']) == path.len().checked_sub(2) => ty.clone(),
+        other if other.is_object() => other.clone(),
+        _ => Ty::Unknown,
+    };
+    value.iter().map(one).collect::<Value>().seen_from(None)
 }
 
 fn is_dependency(path: &str) -> bool {
@@ -148,6 +170,16 @@ impl<'a> Walker<'_, 'a> {
             receiver,
             line,
         };
+        // More than a value can hold.
+        if callee.has(&Ty::Anything) {
+            match &*node.func {
+                Expr::Attribute(method) => self.call_unknown(&method.attr, &call),
+                Expr::Subscript(all) => {
+                    self.unresolved(last_name(&all.value).unwrap_or("it"), line)
+                }
+                other => self.unresolved(last_name(other).unwrap_or("it"), line),
+            }
+        }
         self.call(&callee, &call)
     }
 
@@ -157,6 +189,7 @@ impl<'a> Walker<'_, 'a> {
             let value = self.eval(expr);
             if expr.is_starred_expr() {
                 found.is_open = true;
+                found.rest = std::mem::take(&mut found.rest).or(value.clone());
             }
             // Positions after a `*rest` are not known.
             if !found.is_open {
@@ -171,7 +204,14 @@ impl<'a> Walker<'_, 'a> {
                     let line = self.line(&keyword.value);
                     found.all.push((Some(name.as_str()), value, line));
                 }
-                None => found.is_open = true,
+                None => {
+                    found.is_open = true;
+                    let all = value.each(|ty| match ty {
+                        Ty::Map(entries) => entries.all(),
+                        _ => Value::unknown(),
+                    });
+                    found.rest = std::mem::take(&mut found.rest).or(all);
+                }
             }
         }
         found
@@ -180,6 +220,7 @@ impl<'a> Walker<'_, 'a> {
     /// Whoever gets a class can make objects of it.
     fn pass_classes(&mut self, callee: &Value, arguments: &Arguments) {
         let is_harmless = |ty: &Ty| match ty {
+            Ty::External(path) if &**path == "builtins.map" => false,
             Ty::External(path) => path.starts_with("builtins.") || path.starts_with("typing."),
             _ => false,
         };
@@ -230,7 +271,7 @@ impl<'a> Walker<'_, 'a> {
                 if let ("update", Some(more)) = (method.attr.as_str(), more) {
                     entries.named.extend(more.named);
                     entries.rest = entries.rest.or(more.rest);
-                } else {
+                } else if !arguments.positions().is_empty() {
                     entries.rest = arguments.value("", 1).unwrap_or_else(Value::unknown);
                 }
                 (entries.all(), Some(entries))
@@ -286,31 +327,51 @@ impl<'a> Walker<'_, 'a> {
 
     pub fn call(&mut self, callee: &Value, call: &Call<'a>) -> Value {
         let index = &self.project.index;
+        let callee = &self.present(callee);
         let target = |ty: &Ty| match ty {
             Ty::Function(id) | Ty::Method(id, _) => {
                 let func = &index.funcs[*id];
                 Some((func.file, func.definition, false))
             }
             Ty::Class(id, _) => Some((*id, 0, true)),
+            Ty::Instance(id, _) => Some((*id, 1, true)),
             _ => None,
         };
         let targets: BTreeSet<_> = callee.iter().filter_map(target).collect();
-        let kind = if targets.len() > 1 {
-            "MAY_CALL"
-        } else {
-            "CALLS"
+        let is_other = |ty: &Ty| target(ty).is_none() && !matches!(ty, Ty::None | Ty::Other);
+        // Nothing but objects that stand for others in tests.
+        let double = |ty: &Ty| match ty {
+            Ty::Method(id, _) => {
+                let func = &index.funcs[*id];
+                let is_double = func.class.is_some_and(|class| self.is_double(class));
+                is_double.then_some(func.node.name.as_str())
+            }
+            Ty::Instance(class, _) => self.is_double(*class).then_some("__call__"),
+            _ => None,
         };
-        let is_known = |ty: &Ty| match ty {
-            Ty::Bound(object, _) => **object != Ty::Unknown,
-            Ty::Anything | Ty::Unknown | Ty::None | Ty::Other => false,
-            _ => true,
+        let mut all = callee
+            .iter()
+            .filter(|ty| !matches!(ty, Ty::None | Ty::Other));
+        let doubles: Option<Vec<_>> = all.by_ref().map(double).collect();
+        let double = doubles.and_then(|names| names.first().copied());
+        let is_sure = targets.len() == 1 && double.is_none() && !callee.iter().any(is_other);
+        let kind = if is_sure { "CALLS" } else { "MAY_CALL" };
+        // It is most likely one of the texts and containers that are there too.
+        let is_data = |ty: &Ty| match ty {
+            Ty::Bound(object, name) => object.is_data() && libraries::is_of_data(name),
+            _ => false,
         };
-        let any_known = callee.iter().any(is_known);
+        let any_data = callee.iter().any(is_data);
         // What a method gives that only another class can fill.
         let mut empty = Value::default();
         let value = callee.some().each(|ty| match ty {
-            // One way explains the call.
-            Ty::Bound(object, _) if any_known && **object == Ty::Unknown => Value::unknown(),
+            Ty::Bound(object, _) if any_data && **object == Ty::Unknown => Value::unknown(),
+            // One of the objects explains it.
+            Ty::Bound(object, name)
+                if object.is_data() && !libraries::is_of_data(name) && !targets.is_empty() =>
+            {
+                Value::unknown()
+            }
             Ty::Method(id, _) if index.funcs[*id].is_stub() => {
                 let value = self.call_one(ty, kind, call);
                 if !value.is_blank() {
@@ -321,10 +382,13 @@ impl<'a> Walker<'_, 'a> {
             }
             _ => self.call_one(ty, kind, call),
         });
-        if value.is_empty() {
-            empty
-        } else {
-            value
+        let value = if value.is_empty() { empty } else { value };
+        match double {
+            Some(name) => {
+                self.call_unknown(name, call);
+                value.or(Value::unknown())
+            }
+            None => value,
         }
     }
 
@@ -380,7 +444,8 @@ impl<'a> Walker<'_, 'a> {
                 Ty::Instance(*class, *own).into()
             }
             Ty::Instance(class, own) => match self.find(*class, *own, "__call__") {
-                Some(method) => self.call(&method, call),
+                Some(method) => method.each(|ty| self.call_one(ty, kind, call)),
+                None if self.is_early(*class) => self.settle(Value::default()),
                 None => Value::unknown(),
             },
             Ty::Bound(object, name) => self.call_bound(object, name, call),
@@ -388,7 +453,9 @@ impl<'a> Walker<'_, 'a> {
             Ty::External(path) => self.call_external(path, call),
             Ty::Db(db) => match db {
                 libraries::Db::Maker(dialect) => {
-                    let bound = self.dialects(&call.arguments, usize::MAX);
+                    let Some(bound) = self.dialects(&call.arguments, usize::MAX) else {
+                        return self.settle(Value::default());
+                    };
                     let own = vec![dialect.clone()];
                     let all = if bound.is_empty() { own } else { bound };
                     all.into_iter()
@@ -416,12 +483,12 @@ impl<'a> Walker<'_, 'a> {
             .insert((self.owner, line, name.to_owned()));
     }
 
-    /// The function gets objects of a known type. Of texts nobody could tell later which of
-    /// the callers they belong to, so those stay unknown.
     fn pass(&mut self, id: Id, is_bound: bool, arguments: &Arguments) {
+        self.give(Key::Called(id), Value::other());
         let parameters = &self.project.index.funcs[id].node.parameters;
         let positions = parameters.posonlyargs.iter().chain(&parameters.args);
         let mut positions = positions.skip(usize::from(is_bound));
+        let mut seen = BTreeSet::new();
         for (name, value, _) in arguments.values() {
             let name = match name {
                 None => positions.next().map(|p| p.name().as_str()),
@@ -431,11 +498,30 @@ impl<'a> Walker<'_, 'a> {
                         .map(|p| p.as_str())
                 }
             };
-            let is_object = |ty: &&Ty| matches!(ty, Ty::Db(_) | Ty::Instance(..) | Ty::Class(..));
-            let objects: Value = value.iter().filter(is_object).cloned().collect();
-            if let Some(name) = name.filter(|_| !objects.is_empty()) {
-                self.give(Key::Parameter(id, name), objects.seen_from(None));
+            if let Some(name) = name {
+                seen.insert(name);
+                self.give(Key::Parameter(id, name), passed(value));
             }
+        }
+        if arguments.is_open {
+            let named = positions.chain(&parameters.kwonlyargs);
+            let names = named.map(|p| p.name().as_str());
+            for name in names.filter(|name| !seen.contains(name)) {
+                self.give(Key::Parameter(id, name), passed(&arguments.rest));
+            }
+        }
+    }
+
+    /// Code that nobody sees can call the function too, since it is a value somewhere.
+    pub fn expose(&mut self, id: Id) {
+        let func = &self.project.index.funcs[id];
+        let own = usize::from(func.class.is_some() && !func.is_decorated(&["staticmethod"]));
+        let parameters = &func.node.parameters;
+        let positions = parameters.posonlyargs.iter().chain(&parameters.args);
+        let all = positions.skip(own).chain(&parameters.kwonlyargs);
+        for parameter in all.filter(|p| p.annotation().is_none() && p.default().is_none()) {
+            let key = Key::Parameter(id, parameter.name().as_str());
+            self.give(key, Value::unknown());
         }
     }
 
@@ -445,6 +531,11 @@ impl<'a> Walker<'_, 'a> {
 
     fn call_bound(&mut self, object: &Ty, name: &str, call: &Call<'a>) -> Value {
         let arguments = &call.arguments;
+        // An `Enum` for example gives a name to a text and has methods for it.
+        if object.is_data() && !libraries::is_of_data(name) && self.is_method(name) {
+            self.call_unknown(name, call);
+            return Value::unknown();
+        }
         match object {
             Ty::Db(db) => self.run_method(db, name, db.method(name), call),
             Ty::Text(text) => match name {
@@ -469,11 +560,10 @@ impl<'a> Walker<'_, 'a> {
                 "join" => arguments.first().each(|parts| strings::join(text, parts)),
                 _ => strings::method(text, name, &arguments.positions()),
             },
+            Ty::Statement(_) if matches!(name, "bindparams" | "columns" | "execution_options") => {
+                object.clone().into()
+            }
             Ty::ManyTexts => Text::unknown().into(),
-            Ty::Statement(_) => match name {
-                "bindparams" | "columns" | "execution_options" => object.clone().into(),
-                _ => Value::unknown(),
-            },
             Ty::Tuple(_) | Ty::Many(_) => match name {
                 "copy" => object.clone().into(),
                 "pop" | "popleft" => self.items(&object.clone().into()),
@@ -485,18 +575,21 @@ impl<'a> Walker<'_, 'a> {
                     let key = self.constant(&arguments.first());
                     let default = arguments.value("", 1).unwrap_or_default();
                     let found = eval::entry(entries, key.as_deref()).or(default);
-                    if found.is_empty() {
-                        Ty::None.into()
-                    } else {
-                        found
+                    match found.is_empty() {
+                        true => self.settle(found).or(Ty::None.into()),
+                        false => found,
                     }
                 }
                 "values" => entries.all().many(),
                 "items" => {
                     let all = self.settle(entries.all());
-                    Value::tuple(vec![Value::other(), all]).many()
+                    Value::tuple(vec![Value::unknown(), all]).many()
                 }
-                "keys" => Value::other().many(),
+                "popitem" => {
+                    let all = self.settle(entries.all());
+                    Value::tuple(vec![Value::unknown(), all])
+                }
+                "keys" => Value::unknown().many(),
                 _ => Value::other(),
             },
             Ty::Instance(..) => {
@@ -510,14 +603,24 @@ impl<'a> Walker<'_, 'a> {
         }
     }
 
+    fn is_method(&self, name: &str) -> bool {
+        self.project.index.methods.contains(name)
+    }
+
     /// Nothing shows what the object is.
     pub fn call_unknown(&mut self, name: &str, call: &Call<'a>) {
         if self.looks_like_sql(name, call) {
+            let is_query = |ty: &Ty| matches!(ty, Ty::External(path) if libraries::is_query(path));
+            let mut values = call.arguments.values();
+            let what = match values.any(|(_, value, _)| value.iter().any(is_query)) {
+                true => "query",
+                false => "text",
+            };
             let detail = match call.receiver {
                 Some(receiver) => {
-                    format!("{name} gets a text, but the type of {receiver} is unknown")
+                    format!("{name} gets a {what}, but the type of {receiver} is unknown")
                 }
-                None => format!("{name} gets a text, but it is not known what that is"),
+                None => format!("{name} gets a {what}, but it is not known what that is"),
             };
             self.report("unknown_command", detail, call.line);
         } else if self.project.index.known.contains(name) && !name.starts_with("__") {
@@ -615,6 +718,15 @@ impl<'a> Walker<'_, 'a> {
                     _ => Text::unknown().into(),
                 });
             }
+            "textwrap.indent" => {
+                let prefix = arguments.value("prefix", 1).and_then(|p| self.constant(&p));
+                return first().each(|ty| match (ty, &prefix) {
+                    (Ty::Text(text), Some(prefix)) if arguments.value("predicate", 2).is_none() => {
+                        text.indent(prefix).into()
+                    }
+                    _ => Text::unknown().into(),
+                });
+            }
             "dataclasses.field"
             | "pydantic.Field"
             | "pydantic.fields.Field"
@@ -646,21 +758,41 @@ impl<'a> Walker<'_, 'a> {
                 };
             }
             _ if path.ends_with(".run_until_complete") => return first(),
+            _ if path.ends_with(".enter_context") || path.ends_with(".enter_async_context") => {
+                return self.enter_context(&first(), call.line);
+            }
             _ => {}
         }
-        let name = path.rsplit('.').next().unwrap_or_default();
+        let (outer, name) = path.rsplit_once('.').unwrap_or(("", path));
+        // `Cursor.execute(self, query)` in a derived class.
+        if let Some(db) = libraries::instance(outer) {
+            let call = Call {
+                arguments: arguments.without_first(),
+                ..*call
+            };
+            return self.run_method(&db, name, db.method(name), &call);
+        }
         if libraries::is_mapper(path) {
             self.mapped(name, call.line);
-        } else if libraries::is_database(path) {
-            if libraries::runs_sql(name) && self.gets_text(call) {
-                let library = path.split(['.', '(']).next().unwrap_or_default();
-                let detail = format!("nex does not analyze {name} of {library}");
-                self.report("unsupported_database_call", detail, call.line);
-            }
-        } else if self.looks_like_sql(name, call) {
+        } else if libraries::is_database(path) && libraries::runs_sql(name) && self.gets_text(call)
+        {
+            let library = path.split(['.', '(']).next().unwrap_or_default();
+            let detail = format!("nex does not analyze {name} of {library}");
+            self.report("unsupported_database_call", detail, call.line);
+        } else if !libraries::is_database(path)
+            && self.looks_like_sql(name, call)
+            && !libraries::is_for_text(path)
+        {
             self.call_unknown(name, call);
+        } else if libraries::gives_objects(path) && self.is_method(name) {
+            self.unresolved(name, call.line);
         }
-        eval::external(path, "()")
+        // `container.resolve(Class)`
+        let gets_object = |(_, value, _): &(_, Value, _)| value.has_ours();
+        match arguments.values().any(gets_object) && libraries::may_return(path) {
+            true => Value::unknown(),
+            false => eval::external(path, "()"),
+        }
     }
 
     fn call_builtin(&mut self, path: &str, name: &str, call: &Call<'a>) -> Value {
@@ -694,7 +826,9 @@ impl<'a> Walker<'_, 'a> {
                     false => items.many(),
                 }
             }
-            "next" | "anext" | "min" | "max" => items(self),
+            "next" | "anext" | "min" | "max" => {
+                items(self).or(arguments.value("default", 1).unwrap_or_default())
+            }
             "enumerate" => {
                 let items = items(self);
                 Value::tuple(vec![Value::other(), items]).many()
@@ -713,6 +847,7 @@ impl<'a> Walker<'_, 'a> {
                 let one = first.each(|ty| match ty {
                     Ty::Function(id) => self.returned(*id, None),
                     Ty::Lambda(value) => (**value).clone(),
+                    Ty::Class(id, own) => Ty::Instance(*id, *own).into(),
                     _ => Value::unknown(),
                 });
                 one.many()
@@ -737,6 +872,9 @@ impl<'a> Walker<'_, 'a> {
                 Value::unknown()
             }
             "vars" | "globals" | "locals" | "object" => Value::unknown(),
+            "object.__new__" => self.made_by(&first),
+            "dict.fromkeys" => arguments.first_of("value", 1).map(),
+            _ if name.contains('.') => Value::unknown(),
             "open" => eval::external(path, "()"),
             _ => Value::other(),
         }

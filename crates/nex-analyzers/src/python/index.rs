@@ -56,11 +56,14 @@ impl<'a> Func<'a> {
 
 pub struct Class<'a> {
     pub name: String,
+    pub file: usize,
     pub methods: HashMap<&'a str, Vec<Id>>,
     /// Attributes with a value that the body always sets.
     pub own: HashSet<&'a str>,
     /// Attributes with only a type.
     pub declared: HashSet<&'a str>,
+    /// Attributes with an annotation, also in methods.
+    pub typed: HashSet<&'a str>,
     /// Attributes that `@dataclass` and the like let the constructor set, in their order.
     pub fields: Vec<&'a str>,
     /// Something around the class can make a constructor for the fields.
@@ -68,15 +71,17 @@ pub struct Class<'a> {
 }
 
 impl<'a> Class<'a> {
-    fn new(name: String, node: &'a StmtClassDef) -> Self {
+    fn new(name: String, file: usize, node: &'a StmtClassDef) -> Self {
         // Decorators that leave the class as it is.
         const PLAIN: [&str; 4] = ["final", "runtime_checkable", "total_ordering", "unique"];
         let mut decorators = decorator_names(&node.decorator_list);
         let mut class = Self {
             name,
+            file,
             methods: HashMap::new(),
             own: HashSet::new(),
             declared: HashSet::new(),
+            typed: HashSet::new(),
             fields: Vec::new(),
             is_decorated: decorators.any(|name| !PLAIN.contains(&name)),
         };
@@ -95,6 +100,7 @@ impl<'a> Class<'a> {
                     let Some(name) = node.target.as_name_expr() else {
                         continue;
                     };
+                    class.typed.insert(&name.id);
                     match &node.value {
                         Some(_) => class.own.insert(&name.id),
                         None => class.declared.insert(&name.id),
@@ -175,8 +181,12 @@ pub struct Index<'a> {
     pub definitions: Vec<Vec<Definition>>,
     /// Names that each file binds.
     pub names: Vec<HashSet<&'a str>>,
+    /// Those with an annotation.
+    pub typed: Vec<HashSet<&'a str>>,
     /// Names of all definitions, without what is in front of them.
     pub known: HashSet<&'a str>,
+    /// Only those of methods.
+    pub methods: HashSet<&'a str>,
 }
 
 impl<'a> Index<'a> {
@@ -185,6 +195,7 @@ impl<'a> Index<'a> {
         for (id, file) in files.iter().enumerate() {
             index.definitions.push(Vec::new());
             index.names.push(HashSet::new());
+            index.typed.push(HashSet::new());
             let mut collector = Collector {
                 index: &mut index,
                 source: file,
@@ -217,6 +228,25 @@ impl<'a> Collector<'_, 'a> {
     fn bind(&mut self, name: &'a str) {
         if self.scopes.is_empty() {
             self.index.names[self.file].insert(name);
+        }
+    }
+
+    /// `name: Type` of a file, or `self.name: Type` in a method.
+    fn annotated(&mut self, target: &'a Expr) {
+        match target {
+            Expr::Name(name) if self.scopes.is_empty() => {
+                self.index.typed[self.file].insert(&name.id);
+            }
+            Expr::Attribute(node) if node.value.as_name_expr().is_some_and(|n| n.id == "self") => {
+                let class = self.scopes.iter().rev().find_map(|scope| match scope {
+                    Scope::Class(id) => Some(*id),
+                    Scope::Func(_) => None,
+                });
+                if let Some(class) = class {
+                    self.index.classes[class].typed.insert(&node.attr);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -279,6 +309,9 @@ impl<'a> Collector<'_, 'a> {
     fn define(&mut self, node: &'a StmtFunctionDef, is_method: bool) -> usize {
         let name = self.full_name(&node.name);
         self.index.known.insert(node.name.as_str());
+        if is_method {
+            self.index.methods.insert(node.name.as_str());
+        }
         let content = self.source.contents.get(&node.range.start());
         let content = content.cloned().unwrap_or_default();
         let all = &mut self.index.definitions[self.file];
@@ -298,7 +331,7 @@ impl<'a> Collector<'_, 'a> {
 
     fn class(&mut self, node: &'a StmtClassDef) {
         let id = self.index.classes.len();
-        let class = Class::new(self.full_name(&node.name), node);
+        let class = Class::new(self.full_name(&node.name), self.file, node);
         self.index.classes.push(class);
         self.index
             .class_at
@@ -340,6 +373,10 @@ impl<'a> Visitor<'a> for Collector<'_, 'a> {
                 for alias in &node.names {
                     self.bind(alias.asname.as_ref().unwrap_or(&alias.name));
                 }
+            }
+            Stmt::AnnAssign(node) => {
+                self.annotated(&node.target);
+                visitor::walk_stmt(self, stmt);
             }
             _ => visitor::walk_stmt(self, stmt),
         }

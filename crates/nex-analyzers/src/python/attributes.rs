@@ -4,7 +4,7 @@
 use super::calls::Arguments;
 use super::eval::external;
 use super::libraries::{self, Db};
-use super::solve::{Key, ANY};
+use super::solve::{Key, Stage, ANY};
 use super::value::{Id, Own, Receiver, Ty, Value};
 use super::walk::Walker;
 use std::collections::HashSet;
@@ -181,6 +181,26 @@ impl<'a> Walker<'_, 'a> {
         }
     }
 
+    /// Whether a base of the class is not known yet, so that it may have what is missing.
+    pub fn is_early(&self, class: Id) -> bool {
+        let order = self.state.order(class);
+        let is_open = |class: &Id| {
+            let bases = self.state.get(Key::Bases(*class));
+            bases.is_none_or(Value::is_empty)
+        };
+        self.state.stage < Stage::Classes && order.classes.iter().any(is_open)
+    }
+
+    /// The annotation that the first of the classes has for the attribute.
+    fn type_of(&mut self, classes: &[Id], name: &'a str) -> Option<Value> {
+        let index = &self.project.index;
+        let mut classes = classes.iter();
+        let class = classes.find(|class| index.classes[**class].typed.contains(name))?;
+        let key = Key::Type(*class, name);
+        self.found.read.insert(key);
+        Some(self.state.get(key).cloned().unwrap_or_default())
+    }
+
     /// Whether an object of another class can stand for one of this class.
     fn has_family(&self, class: Id, own: Own) -> bool {
         own != Own::Exact && !self.state.derived(class).is_empty()
@@ -239,14 +259,36 @@ impl<'a> Walker<'_, 'a> {
                 value = value.or(more);
             }
         }
+        let annotation = match self.type_of(&order.classes, name) {
+            // It decides what an object of a library is.
+            Some(annotation) if annotation.is_empty() && self.state.stage < Stage::Classes => {
+                self.found.is_open = true;
+                return Value::default();
+            }
+            annotation => annotation.unwrap_or_default(),
+        };
         // A derived class can give more than `None`.
         let is_none = has_family && value.iter().all(|ty| *ty == Ty::None);
         if value.is_empty() || is_none {
             self.found.is_open = true;
-            if !self.state.is_complete {
+            // Something sets it, but nobody knows yet to what.
+            let is_set = || {
+                let all = order.classes.iter().chain(&others);
+                all.map(|class| Key::Field(*class, name))
+                    .any(|key| self.state.get(key).is_some())
+            };
+            let stage = match value.is_empty() && is_set() {
+                true if annotation.has_object() => Stage::Annotations,
+                true => Stage::Complete,
+                false => Stage::Classes,
+            };
+            if self.state.stage < stage {
                 return Value::default();
             }
             value = value.or(held.declared);
+        }
+        if annotation.has_object() {
+            value = self.refine(annotation, value);
         }
         if value.is_empty() {
             return self.of_foreign((class, own), name, is_object, line);
@@ -255,10 +297,17 @@ impl<'a> Walker<'_, 'a> {
         let is_open = own != Own::Exact && self.state.is_protocol(class)
             || !self.others((class, own), ALL, None).is_empty()
             || self.is_open(order.classes.iter().chain(&others), name);
-        match is_open {
+        match is_open || self.is_double(class) {
             true => value.incomplete(),
             false => value,
         }
+    }
+
+    /// Whether the class only stands for another one in a test. It does not show what the
+    /// program itself has.
+    pub fn is_double(&self, class: Id) -> bool {
+        let file = self.project.index.classes[class].file;
+        self.project.files[file].is_test && !self.source.is_test
     }
 
     /// Whether something that the program does not show can set the attribute.
@@ -306,8 +355,8 @@ impl<'a> Walker<'_, 'a> {
                 None => positions.next(),
                 Some(name) => seen.contains(name).then_some(*name),
             };
-            let is_known = |ty: &&Ty| !Value::from((*ty).clone()).is_blank();
-            let known: Value = value.iter().filter(is_known).cloned().collect();
+            let is_known = |ty: &Ty| ty.is_vague() || !Value::from(ty.clone()).is_blank();
+            let known = value.only(is_known);
             if let Some(name) = name.filter(|_| !known.is_empty()) {
                 self.give(Key::Field(class, name), known.seen_from(None));
             }
@@ -351,6 +400,7 @@ impl<'a> Walker<'_, 'a> {
                         "_replace" | "model_copy" if is_object => {
                             Ty::Bound(Rc::new(object), name.into()).into()
                         }
+                        _ if is_object => self.of_library(&format!("{path}()"), name, line),
                         _ => self.of_library(path, name, line),
                     };
                     value = value.or(more);
@@ -367,7 +417,7 @@ impl<'a> Walker<'_, 'a> {
 
     /// An attribute that a class of a library gives to a class of the project.
     fn of_library(&mut self, path: &str, name: &'a str, line: u32) -> Value {
-        if let Some(db) = libraries::instance(path) {
+        if let Some(db) = libraries::instance(path.trim_end_matches("()")) {
             return self.attribute(&db.into(), name, line);
         }
         let is_model = path.starts_with("django.") && path.contains(".models.");
@@ -399,7 +449,7 @@ impl<'a> Walker<'_, 'a> {
             };
         }
         self.found.is_open = true;
-        if !self.state.is_complete {
+        if self.state.stage < Stage::Classes {
             return value;
         }
         if name == "__new__" {

@@ -31,15 +31,29 @@ pub enum Import {
 }
 
 /// Names of the standard library, and those that [`super::libraries`] knows. They come first
-/// unless the program starts in a folder with such a file.
-fn is_library(name: &str) -> bool {
-    static NAMES: OnceLock<HashSet<&str>> = OnceLock::new();
+/// unless the program starts in a folder with such a file. The value says whether it is one of
+/// Python itself.
+fn libraries() -> &'static HashMap<&'static str, bool> {
+    static NAMES: OnceLock<HashMap<&str, bool>> = OnceLock::new();
     let load = || {
-        let lines = include_str!("known.txt").lines();
-        let lines = lines.filter(|line| !line.starts_with('#'));
-        lines.flat_map(str::split_whitespace).collect()
+        let all = include_str!("known.txt");
+        let (standard, others) = all.split_once("# Libraries").unwrap_or((all, ""));
+        let names = |part: &'static str, is_standard| {
+            let lines = part.lines().filter(|line| !line.starts_with(['#', ' ']));
+            let names = lines.flat_map(str::split_whitespace);
+            names.map(move |name| (name, is_standard))
+        };
+        names(standard, true).chain(names(others, false)).collect()
     };
-    NAMES.get_or_init(load).contains(name)
+    NAMES.get_or_init(load)
+}
+
+fn is_library(name: &str) -> bool {
+    libraries().contains_key(name)
+}
+
+pub fn is_standard(name: &str) -> bool {
+    libraries().get(name) == Some(&true)
 }
 
 /// The source by its index, and a path in it.

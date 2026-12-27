@@ -81,8 +81,14 @@ pub enum Key<'a> {
     /// The bases of a class, as a tuple.
     Bases(Id),
     Return(Id),
-    /// Objects that callers give for a parameter without a known type.
+    /// What callers give for a parameter without a known type.
     Parameter(Id, &'a str),
+    /// Something calls the function.
+    Called(Id),
+    /// The annotation of a name in a file.
+    GlobalType(usize, &'a str),
+    /// The annotation of an attribute, in the body of the class or in a method.
+    Type(Id, &'a str),
 }
 
 impl Key<'_> {
@@ -91,6 +97,7 @@ impl Key<'_> {
         match self {
             Self::Attribute(_, name) => Some(Self::Attribute(ANY, name)),
             Self::Field(_, name) => Some(Self::Field(ANY, name)),
+            Self::Type(_, name) => Some(Self::Type(ANY, name)),
             Self::Bases(_) => Some(Self::Bases(ANY)),
             _ => None,
         }
@@ -126,11 +133,25 @@ struct Hierarchy {
     families: RefCell<HashMap<Id, Rc<Family>>>,
 }
 
+/// What a missing value means. Each stage starts when no value grows any more, so that nothing
+/// counts as unknown that something else still shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    /// It can still come.
+    #[default]
+    Values,
+    /// All bases are known, and what a class does not have only they or its types can say.
+    Classes,
+    /// An annotation is all that there is to know.
+    Annotations,
+    /// It never comes.
+    Complete,
+}
+
 #[derive(Default)]
 pub struct State<'a> {
     values: HashMap<Key<'a>, Value>,
-    /// What has no value now never gets one.
-    pub is_complete: bool,
+    pub stage: Stage,
     /// The classes that have an attribute or method, by its name.
     having: HashMap<&'a str, BTreeSet<Id>>,
     /// The number of classes.
@@ -139,6 +160,10 @@ pub struct State<'a> {
 }
 
 impl<'a> State<'a> {
+    pub fn is_complete(&self) -> bool {
+        self.stage == Stage::Complete
+    }
+
     pub fn get(&self, key: Key<'a>) -> Option<&Value> {
         self.values.get(&key)
     }
@@ -374,11 +399,12 @@ pub fn solve<'a>(project: &Project<'a>) -> (Vec<(Unit, Found<'a>)>, State<'a>) {
         if grown.iter().any(|key| matches!(key, Key::Bases(_))) {
             state.hierarchy.take();
         }
+
         let any: HashSet<_> = grown.iter().filter_map(|key| key.of_any()).collect();
         let next = grown.iter().chain(&any).filter_map(|key| readers.get(key));
         let mut next: BTreeSet<_> = next.flatten().copied().collect();
         // Whatever has no value by then is not worth to wait for.
-        if state.is_complete || (!next.is_empty() && rounds < MAX_ROUNDS) {
+        if state.stage == Stage::Complete || (!next.is_empty() && rounds < MAX_ROUNDS) {
             if next.is_empty() {
                 return (units.into_iter().zip(found).collect(), state);
             }
@@ -390,6 +416,11 @@ pub fn solve<'a>(project: &Project<'a>) -> (Vec<(Unit, Found<'a>)>, State<'a>) {
         let waits = |found: &Found| found.is_open || found.read.iter().any(is_empty);
         next.extend((0..units.len()).filter(|&unit| waits(&found[unit])));
         open = next.into_iter().collect();
-        state.is_complete = true;
+        state.stage = match state.stage {
+            _ if rounds >= MAX_ROUNDS => Stage::Complete,
+            Stage::Values => Stage::Classes,
+            Stage::Classes => Stage::Annotations,
+            _ => Stage::Complete,
+        };
     }
 }

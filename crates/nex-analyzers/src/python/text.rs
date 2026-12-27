@@ -70,9 +70,10 @@ impl Text {
         if self.value.len() + other.value.len() > MAX_JOINED {
             return self.cut();
         }
-        let start = self.value.rfind('\n').map_or(0, |at| at + 1);
         // The line where both meet belongs to the first one that says something in it.
-        if self.value[start..].trim().is_empty() && !other.value.is_empty() {
+        let blank = |c: char| c != '\n' && c.is_whitespace();
+        let before = self.value.trim_end_matches(blank);
+        if (before.is_empty() || before.ends_with('\n')) && !other.value.is_empty() {
             self.places.pop();
             self.places.push(other.places[0]);
         }
@@ -127,9 +128,23 @@ impl Text {
         })
     }
 
+    /// With something in front of each line that is not blank.
+    pub fn indent(&self, prefix: &str) -> Self {
+        if prefix.contains('\n') || self.value.len() * (prefix.len() + 1) > MAX_JOINED {
+            return Self::unknown();
+        }
+        let line = |line: &str| match line.trim().is_empty() {
+            true => line.to_owned(),
+            false => format!("{prefix}{line}"),
+        };
+        self.map(|value| value.split('\n').map(line).collect::<Vec<_>>().join("\n"))
+    }
+
     /// `None` when lines would change or not everything is known.
     pub fn replace(&self, from: &str, to: &str) -> Option<Self> {
         let same = self.whole && !from.is_empty() && !from.contains('\n') && !to.contains('\n');
+        let length = || self.value.len() + self.value.matches(from).count() * to.len();
+        let same = same && length() <= MAX_JOINED;
         same.then(|| Self {
             value: self.value.replace(from, to),
             ..self.clone()
@@ -317,12 +332,15 @@ impl From<String> for Part {
 fn fill(text: &Text, mut part: impl FnMut(&str) -> Option<(usize, Option<Part>)>) -> Text {
     let mut done = Text::at("", text.places[0]);
     let (mut start, mut at) = (0, 0);
-    let piece = |from: usize, to: usize| {
-        let before = text.value[..from].matches('\n').count();
+    // The place of the next piece.
+    let mut line = 0;
+    let mut piece = |from: usize, to: usize| {
         let value = text.value[from..to].to_owned();
-        let count = value.matches('\n').count() + 1;
+        let count = value.matches('\n').count();
+        let places = text.places[line..=line + count].to_vec();
+        line += count;
         Text {
-            places: text.places[before..before + count].to_vec(),
+            places,
             value,
             whole: true,
         }
@@ -345,9 +363,11 @@ fn fill(text: &Text, mut part: impl FnMut(&str) -> Option<(usize, Option<Part>)>
             Some(Part::Plain(value)) => Text::at(value, place),
             None => Text::unknown(),
         });
-        if !is_known {
+        if !is_known || !done.whole {
             return done;
         }
+        // A name can have line ends too.
+        piece(at, at + length);
         at += length;
         start = at;
     }

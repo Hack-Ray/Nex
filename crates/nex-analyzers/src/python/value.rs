@@ -12,7 +12,8 @@ use std::rc::Rc;
 /// Index of a class or function in [`super::index::Index`].
 pub type Id = usize;
 
-/// With more texts than that, a value counts as unknown.
+/// Of more texts than that, a value has only the first ones in their order, so that it does not
+/// matter which of them came first.
 const MAX_TEXTS: usize = 16;
 const MAX_TYPES: usize = 64;
 const MAX_TUPLES: usize = 8;
@@ -24,7 +25,7 @@ pub enum Ty {
     /// More than a value can hold. It stands alone.
     Anything,
     Unknown,
-    /// Too many texts to follow.
+    /// More texts than the value has.
     ManyTexts,
     None,
     /// Something that has neither to do with a database nor with the code of the project, for
@@ -128,6 +129,31 @@ impl Ty {
             Self::Tuple(all) => Some(!all.is_empty()),
             _ => None,
         }
+    }
+
+    /// Whether nothing shows what it is.
+    pub fn is_vague(&self) -> bool {
+        use Ty::{Anything, Bound, Lost, Unknown, Unsure};
+        matches!(self, Anything | Unknown | Lost(_) | Unsure(_) | Bound(..))
+    }
+
+    /// The same, or it is something of a library, which can give any object.
+    pub fn is_foreign(&self) -> bool {
+        self.is_vague() || matches!(self, Self::External(_))
+    }
+
+    /// A number, a text or a container.
+    pub fn is_data(&self) -> bool {
+        use Ty::{Int, Many, ManyTexts, Map, Statement, Text, Tuple};
+        matches!(
+            self,
+            Int(_) | Text(_) | Statement(_) | ManyTexts | Tuple(_) | Many(_) | Map(_)
+        )
+    }
+
+    /// Of the project or a database.
+    pub fn is_object(&self) -> bool {
+        matches!(self, Self::Db(_) | Self::Instance(..) | Self::Class(..))
     }
 }
 
@@ -248,7 +274,7 @@ impl Value {
     /// Whatever is added again changes nothing, or [`super::solve`] would never end.
     pub fn add(&mut self, ty: Ty) {
         let is_text = |ty: &Ty| matches!(ty, Ty::Text(_) | Ty::Statement(_));
-        if self.is_anything() || (is_text(&ty) && self.0.contains(&Ty::ManyTexts)) {
+        if self.is_anything() {
             return;
         }
         let Err(at) = self.0.binary_search(&ty) else {
@@ -256,17 +282,15 @@ impl Value {
         };
         match &ty {
             Ty::Anything => return self.0 = vec![ty],
-            Ty::ManyTexts => {
-                self.0.retain(|ty| !is_text(ty));
-                return self.insert(ty);
-            }
             Ty::Tuple(_) | Ty::Many(_) | Ty::Map(_) | Ty::Context(_) | Ty::Lambda(_) => {
                 return self.add_container(ty);
             }
             _ => self.0.insert(at, ty),
         }
         if self.0.iter().filter(|ty| is_text(ty)).count() > MAX_TEXTS {
-            self.add(Ty::ManyTexts);
+            let last = self.0.iter().rposition(is_text);
+            last.map(|at| self.0.remove(at));
+            self.insert(Ty::ManyTexts);
         }
         self.limit();
     }
@@ -371,6 +395,12 @@ impl Value {
         self.0.is_empty()
     }
 
+    /// Only what fits.
+    #[must_use]
+    pub fn only(&self, fits: impl Fn(&Ty) -> bool) -> Self {
+        Self(self.0.iter().filter(|ty| fits(ty)).cloned().collect())
+    }
+
     pub fn has(&self, ty: &Ty) -> bool {
         self.0.contains(ty)
     }
@@ -387,32 +417,17 @@ impl Value {
 
     /// Without `None`, unless there is nothing else.
     pub fn some(&self) -> Self {
-        let all: Vec<_> = self
-            .0
-            .iter()
-            .filter(|ty| **ty != Ty::None)
-            .cloned()
-            .collect();
+        let all = self.only(|ty| *ty != Ty::None);
         if all.is_empty() {
             self.clone()
         } else {
-            Self(all)
+            all
         }
     }
 
     /// Whether it says more than that something is there.
     pub fn is_known(&self) -> bool {
-        let vague = |ty: &Ty| {
-            matches!(
-                ty,
-                Ty::Anything
-                    | Ty::Unknown
-                    | Ty::ManyTexts
-                    | Ty::Lost(_)
-                    | Ty::Unsure(_)
-                    | Ty::Bound(..)
-            )
-        };
+        let vague = |ty: &Ty| ty.is_vague() || *ty == Ty::ManyTexts;
         !self.0.iter().any(vague) && self.0.iter().any(|ty| *ty != Ty::None)
     }
 
@@ -458,6 +473,34 @@ impl Value {
             Ty::Map(entries) => entries.all().has_text(),
             _ => false,
         })
+    }
+
+    /// Whether something in it is an object of the project or a database.
+    pub fn has_object(&self) -> bool {
+        self.0.iter().any(|ty| match ty {
+            Ty::Tuple(all) => all.iter().any(Self::has_object),
+            Ty::Many(v) | Ty::Lambda(v) | Ty::Context(v) | Ty::Alias(v, _) => v.has_object(),
+            Ty::Map(entries) => entries.all().has_object(),
+            other => other.is_object(),
+        })
+    }
+
+    /// Whether something in it belongs to the project.
+    pub fn has_ours(&self) -> bool {
+        self.0.iter().any(|ty| match ty {
+            Ty::Tuple(all) => all.iter().any(Self::has_ours),
+            Ty::Many(v) | Ty::Lambda(v) | Ty::Context(v) | Ty::Alias(v, _) => v.has_ours(),
+            Ty::Map(entries) => entries.all().has_ours(),
+            Ty::Function(_) | Ty::Method(..) | Ty::Class(..) | Ty::Instance(..) => true,
+            _ => false,
+        })
+    }
+
+    /// It has texts that nobody can list, for example because each round of a loop adds one.
+    pub fn without_end(&self) -> Self {
+        let mut value = self.only(|ty| !matches!(ty, Ty::Text(_) | Ty::Statement(_)));
+        value.add(Ty::ManyTexts);
+        value
     }
 
     pub fn text_length(&self) -> usize {

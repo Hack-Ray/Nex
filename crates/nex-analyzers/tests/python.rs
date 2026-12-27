@@ -528,6 +528,77 @@ fn a_function_uses_the_dependencies_in_its_annotations() {
 }
 
 #[test]
+fn an_unknown_value_next_to_known_ones_stays_a_gap() {
+    // A fake in a test shows only what the test itself has.
+    expect(&[("repo.py", "def close(conn, i): conn.execute('DELETE FROM orders', (i,))\n"),("app.py", "from repo import close\ndef handler(request): close(request.state.conn, 1)\n"),("tests/test_repo.py", "from repo import close\nclass FakeConn:\n    def execute(self, sql, params=None): ...\ndef test_close(): close(FakeConn(), 1)\n"),], &["repo.py:1 repo.close ? unknown_command","repo.py:1 repo.close MAY_CALL tests.test_repo.FakeConn.execute","app.py:2 app.handler CALLS repo.close","tests/test_repo.py:4 tests.test_repo.test_close CALLS repo.close",]);
+    // Nobody but the test calls it.
+    expect(&[("repo.py", "class Repo:\n    def __init__(self, conn): self.conn = conn\n    def save(self): self.conn.execute('DELETE FROM orders')\n"),("conftest.py", "from repo import Repo\nclass FakeConn:\n    def execute(self, sql): ...\ndef repo(): Repo(FakeConn()).save()\n"),], &["repo.py:3 repo.Repo.save ? unknown_command","repo.py:3 repo.Repo.save MAY_CALL conftest.FakeConn.execute","conftest.py:4 conftest.repo CALLS repo.Repo.__init__","conftest.py:4 conftest.repo CALLS repo.Repo.save",]);
+    // A caller with a real connection is enough.
+    expect(&[("repo.py", "import psycopg\ndef close(conn): conn.execute('A 1')\ndef go(): close(psycopg.connect())\n"),("test_repo.py", "from repo import close\nclass FakeConn:\n    def execute(self, sql): ...\ndef test_close(): close(FakeConn())\n"),], &["repo.py:2 repo.close MAY_CALL test_repo.FakeConn.execute","repo.py:2 repo.close postgresql: A 1","repo.py:3 repo.go CALLS repo.close","test_repo.py:4 test_repo.test_close CALLS repo.close",]);
+    // The text of a fake is not the only one.
+    expect(&[("repo.py", "import psycopg\ndef close(repo): psycopg.connect().execute(repo.query)\n"),("test_repo.py", "from repo import close\nclass Fake:\n    query = 'A 1'\ndef test_close(): close(Fake())\n"),], &["repo.py:2 repo.close ? dynamic_sql","repo.py:2 repo.close postgresql: A 1","test_repo.py:4 test_repo.test_close CALLS repo.close",]);
+    cases(&[("class A:\n    def store(self): pass\ndef place(repo): repo.store()\ndef h(request): place(request.state.repo)\ndef t(): place(A())\n", &["3 place ? unresolved_call", "3 place MAY_CALL A.store", "4 h CALLS place", "5 t CALLS place"]),("class A:\n    def store(self): pass\nclass S:\n    def __init__(self, repo): self.repo = repo\n    def go(self): self.repo.store()\ndef h(request): S(request.state.repo).go()\ndef t(): S(A()).go()\n", &["5 S.go ? unresolved_call", "5 S.go MAY_CALL A.store", "6 h CALLS S.__init__", "6 h CALLS S.go", "7 t CALLS S.__init__", "7 t CALLS S.go"]),("class C:\n    async def execute(self, sql): pass\nclass Pool:\n    def acquire(self): return self\n    async def __aenter__(self): return C()\n    async def __aexit__(self, *a): pass\nasync def save(pool):\n    async with pool.acquire() as conn: await conn.execute('A 1')\nasync def go(request): await save(request.app.state.pool)\nasync def t(): await save(Pool())\n", &["8 save ? unresolved_call", "8 save CALLS Pool.__aenter__", "8 save CALLS Pool.__aexit__", "8 save MAY_CALL C.execute", "8 save MAY_CALL Pool.acquire", "9 go CALLS save", "10 t CALLS save"]),("class A:\n    def store(self): pass\ndef get(request):\n    if request.x: return request.state.repo\n    return A()\ndef h(request): get(request).store()\n", &["6 h ? unresolved_call", "6 h CALLS get", "6 h MAY_CALL A.store"]),("class A:\n    def store(self): pass\ndef h(request):\n    for r in [A(), request.state.repo]: r.store()\n    {'a': A(), 'b': request.x}[request.y].store()\n", &["4 h ? unresolved_call", "4 h MAY_CALL A.store", "5 h MAY_CALL A.store"]),("class A:\n    def store(self): pass\ndef h(request, x):\n    r = A()\n    if x: r = request.repo\n    r.store()\n", &["6 h ? unresolved_call", "6 h MAY_CALL A.store"]),
+        // Any code can call a function that is given away.
+("class A:\n    def store(self): pass\ndef place(repo): repo.store()\ndef t(app):\n    place(A())\n    app.add(place)\n", &["3 place ? unresolved_call", "3 place MAY_CALL A.store", "5 t CALLS place", "6 t USES place"]),
+        // What stands in for a missing object shows the type.
+        (
+            "class A:\n    def store(self): pass\ndef a(request):\n    repo = request.repo or A()\n    repo.store()\ndef b(request, repo):\n    repo = repo if repo else A()\n    repo.store()\n",
+            &["5 a CALLS A.store", "8 b CALLS A.store"],
+        ),
+        // A library can return what it gets.
+        (
+            "import lib, copy\nclass A:\n    def store(self): pass\ndef a(): lib.Proxy(A()).store()\ndef b():\n    x = copy.copy(A())\n    x.store()\n",
+            &["4 a ? unresolved_call", "7 b CALLS A.store"],
+        ),
+        // A class that is not here can fill the method.
+        (
+            "class A:\n    def store(self): pass\nclass H:\n    def get(self): raise NotImplementedError\ndef f(h: H, x):\n    a = A() if x else h.get()\n    a.store()\n",
+            &["6 f CALLS H.get", "7 f ? unresolved_call", "7 f MAY_CALL A.store"],
+        ),
+        // Two known objects need no gap.
+("class A:\n    def store(self): pass\nclass B:\n    def store(self): pass\ndef place(repo): repo.store()\ndef a(): place(A())\ndef b(): place(B())\n", &["5 place MAY_CALL A.store", "5 place MAY_CALL B.store", "6 a CALLS place", "7 b CALLS place"]),
+        // All callers are clear.
+("import psycopg\ndef close(conn, i): conn.execute('A %s', (i,))\ndef a(): close(psycopg.connect(), 1)\ndef b(x): close(psycopg.connect(), x)\n", &["2 close postgresql: A $1", "3 a CALLS close", "4 b CALLS close"]),
+        // What the function takes itself is clear, too.
+("class A:\n    def store(self): pass\ndef a(repo=None):\n    repo = repo or A()\n    repo.store()\ndef b(repo=None):\n    if repo is None: repo = A()\n    repo.store()\ndef c(): a(), b()\n", &["5 a CALLS A.store", "8 b CALLS A.store", "9 c CALLS a", "9 c CALLS b"]),]);
+}
+
+#[test]
+fn an_annotation_says_what_an_object_of_a_library_is() {
+    cases(&[("from fastapi import Depends, Request\nfrom typing import Annotated, cast\nclass S:\n    def go(self): pass\ndef get(request: Request) -> S: return request.app.state.s\ndef a(request: Request):\n    s = get(request)\n    s.go()\ndef b(s=Depends(get)): s.go()\ndef c(request: Request):\n    s: S = request.app.state.s\n    s.go()\ndef d(request: Request):\n    s = request.app.state.s\n    assert isinstance(s, S)\n    s.go()\ndef e(request: Request): cast(S, request.app.state.s).go()\ndef f(s: Annotated[S, Depends(get)]): s.go()\ndef g(s: S = None): s.go()\ndef h(): g(lib.make())\n", &["7 a CALLS get", "8 a CALLS S.go", "9 b CALLS S.go", "9 b USES get", "12 c CALLS S.go", "16 d CALLS S.go", "17 e CALLS S.go", "18 f CALLS S.go", "18 f USES get", "19 g CALLS S.go", "20 h CALLS g"]),("from flask import current_app, g\nimport lib\nclass S:\n    def go(self): pass\nclass V:\n    a: S\n    def __init__(self):\n        self.a = current_app.extensions['s']\n        self.b: S | None = None\n        self.c: S = lib.make()\n    def start(self): self.b = g.s\n    def go1(self): self.a.go()\n    def go2(self): self.b.go()\n    def go3(self): self.c.go()\n", &["12 V.go1 CALLS S.go", "13 V.go2 CALLS S.go", "14 V.go3 CALLS S.go"]),("import lib\nclass S:\n    def go(self): pass\n_one: S | None = None\ndef init():\n    global _one\n    _one = lib.make()\ndef a(): _one.go()\nall: list[S] = []\ndef b():\n    for s in all: s.go()\ndef c(request):\n    found: dict[str, S] = request.state.found\n    found['a'].go()\ndef d(x: dict[str, S]): x.get('a').go()\n", &["8 a CALLS S.go", "11 b CALLS S.go", "14 c CALLS S.go", "15 d CALLS S.go"]),("from fastapi import Request\nimport asyncpg, psycopg\nasync def get(request: Request) -> asyncpg.Pool: return request.app.state.pool\nasync def a(request: Request):\n    pool = await get(request)\n    async with pool.acquire() as c: await c.execute('A 1')\ndef b(request: Request):\n    c: psycopg.Connection = request.state.c\n    c.execute('A 2')\n", &["5 a CALLS get", "6 a postgresql: A 1", "9 b postgresql: A 2"]),
+        // A value of the project says more than the annotation.
+("class S:\n    def go(self): pass\nclass T(S):\n    def go(self): pass\ndef a():\n    s: S = T()\n    s.go()\n", &["4 S.go MAY_CALL T.go", "7 a CALLS T.go"]),
+        // An annotation of a stub, and one that names nothing of the project.
+("class S:\n    def go(self): pass\nclass P:\n    def get(self) -> S: raise NotImplementedError\ndef a(p: P): p.get().go()\ndef b(request):\n    s: 'Any' = request.state.s\n    s.go()\n", &["5 a CALLS P.get", "5 a CALLS S.go", "8 b ? unresolved_call"]),
+        // The other objects are not of the class.
+("class S:\n    def go(self): pass\ndef f(): pass\ndef a():\n    for x in [f, S()]:\n        if isinstance(x, S): x.go()\n", &["5 a USES f", "6 a CALLS S.go", "6 a USES f"]),]);
+}
+
+#[test]
+fn objects_that_a_library_gives_are_a_gap() {
+    // A library can keep objects of the project.
+    cases(&[("from flask import current_app, g\nimport lib\nclass S:\n    def place(self): pass\n    def get(self): pass\ndef a(request): request.app.state.s.place()\ndef b(): current_app.extensions['s'].place()\ndef c(): g.s.place()\ndef d(c: lib.Container): c.resolve(S).place()\ndef e(): lib.Container().s().place()\ndef f(): lib.make().place()\ndef h(): g.s.get()\n", &["6 a ? unresolved_call", "7 b ? unresolved_call", "8 c ? unresolved_call", "9 d ? unresolved_call", "10 e ? unresolved_call", "11 f ? unresolved_call", "12 h ? unresolved_call"]),
+        // This is a method of the library itself, or one of a text.
+("import lib, requests\nclass S:\n    def place(self): pass\n    def get(self): pass\n    def strip(self): pass\ndef a(): lib.Thing().place()\ndef b(): requests.Session().get('x')\ndef c(): lib.Thing().name.strip()\ndef d(x: lib.Thing): x.place()\n", &[]),
+        // No method of the project has this name.
+("import lib\ndef place(): pass\ndef a(): lib.make().place()\n", &[]),]);
+}
+
+#[test]
+fn a_query_shows_that_an_object_runs_sql() {
+    cases(&[("from alembic import op\nfrom sqlalchemy import column, select, table\ndef a(s): s.execute(select(x))\ndef b():\n    t = table('orders', column('a'))\n    op.execute(t.update().values(a=1))\ndef c(stmt, y): return stmt.where(y.in_(select(x)))\n", &["3 a ? unknown_command", "6 b ? unknown_command"]),]);
+}
+
+#[test]
+fn rare_ways_to_a_connection_or_a_text() {
+    // The kind of the database is in another file.
+    expect(&[("config.py", "URL = 'postgresql://h/d'\n"),("db.py", "from config import URL\nfrom sqlalchemy import create_engine, text\nengine = create_engine(URL)\ndef f():\n    with engine.connect() as c: c.execute(text('A 1'))\n"),], &["db.py:5 db.f postgresql: A 1",]);
+    cases(&[("import psycopg\ndef f():\n    d = {'a': psycopg.connect()}\n    k, c = d.popitem()\n    c.execute('A 1')\nD = {}\nD.update(a=psycopg.connect())\ndef g(x): D[x].execute('A 2')\n", &["5 f postgresql: A 1", "8 g postgresql: A 2"]),("from psycopg2.extensions import cursor as _cursor\nclass Cur(_cursor):\n    def execute(self, query, vars=None): return _cursor.execute(self, query, vars)\n    def go(self): _cursor.execute(self, 'A 1')\n", &["3 Cur.execute ? dynamic_sql", "4 Cur.go postgresql: A 1"]),("from flask_sqlalchemy import SQLAlchemy\ndb = SQLAlchemy()\ndef f(): db.session.execute(db.text('A :a'))\ndef g(): db.session.execute(db.select(x))\n", &["3 f bound: A $1", "4 g ? unsupported_database_call"]),("import psycopg, textwrap\ndef f(c: psycopg.Connection): c.execute(textwrap.indent('A 1', '  '))\n", &["2 f postgresql:   A 1"]),("import psycopg\nfrom enum import Enum\nfrom typing import TypedDict\nclass Q(Enum):\n    ONE = 'A 1'\n    def run(self, c: psycopg.Connection): c.execute(self.value)\nclass Deps(TypedDict):\n    conn: psycopg.Connection\ndef f(d: Deps): d['conn'].execute('A 2')\ndef g(c: psycopg.Connection): Q.ONE.run(c)\n", &["6 Q.run ? dynamic_sql", "9 f postgresql: A 2", "10 g CALLS Q.run"]),("import psycopg\nclass Failed(Exception):\n    def report(self): pass\ndef f():\n    try: g()\n    except Failed as e: e.report()\n", &["6 f CALLS Failed.report"]),
+        // A function without a return has the type of its annotation.
+("class R:\n    def go(self): pass\ndef f(x):\n    make = get if x else x\n    r = make()\n    r.go()\ndef get() -> R: raise NotImplementedError\n", &["4 f USES get", "5 f MAY_CALL get", "6 f ? unresolved_call", "6 f MAY_CALL R.go"]),]);
+}
+
+#[test]
 fn findings_do_not_show_texts_of_the_program() {
     let text = "import importlib\nfrom sqlalchemy import create_engine, text\ndef f(x):\n    getattr(x, 'S3CRET a')('SELECT * FROM t')\n    getattr(x, 'S3CRET-b')()\n    importlib.import_module('a.S3CRET')()\n    create_engine('S3CRET:x').connect().execute(text('SELECT 1'))\n";
     let result = &analyze(&[("a.py", text)])[0];
@@ -571,6 +642,10 @@ fn large_hierarchies_and_long_chains_take_no_time() {
             "import psycopg\npsycopg.connect().execute('{}', x)\n",
             "%(a".repeat(300_000)
         ),
+        format!(
+            "import psycopg\npsycopg.connect().execute('{}'.format(a='x'))\n",
+            "{a}".repeat(300_000)
+        ),
     ];
     for text in &texts {
         let start = std::time::Instant::now();
@@ -595,7 +670,8 @@ fn a_value_with_more_than_the_limits_is_a_gap() {
         (result.fragments.len(), result.findings.len())
     };
     assert_eq!(found(&several(16)), (16, 0));
-    assert_eq!(found(&several(17)), (0, 1));
+    // The first ones are still known.
+    assert_eq!(found(&several(17)), (16, 1));
     // The text comes through more and more functions.
     let chain = |count: usize| {
         let steps = (1..count).map(|i| format!("def g{i}(): return g{}()\n", i + 1));
@@ -604,6 +680,39 @@ fn a_value_with_more_than_the_limits_is_a_gap() {
     };
     assert_eq!(found(&chain(40)), (1, 0));
     assert_eq!(found(&chain(100)), (0, 1));
+    // The next derived class can have another text.
+    let derived = |count: usize| {
+        let all = (0..count).map(|i| format!("class C{i}(B): q = None\n"));
+        let base = "class B: q = 'A 1'\n";
+        let run = "def run(b: B): psycopg.connect().execute(b.q)\n";
+        format!("import psycopg\n{base}{}{run}", all.collect::<String>())
+    };
+    assert_eq!(found(&derived(200)), (1, 0));
+    assert_eq!(found(&derived(201)), (1, 1));
+    // A class with more and more bases.
+    let bases = |count: usize| {
+        let all = (1..count).map(|i| format!("class B{i}(B{}): pass\n", i - 1));
+        let all: String = all.collect();
+        let base = "import psycopg\nclass B0: q = 'A 1'\n";
+        format!("{base}{all}psycopg.connect().execute(B{}.q)\n", count - 1)
+    };
+    assert_eq!(found(&bases(100)), (1, 0));
+    assert_eq!(found(&bases(101)), (0, 1));
+    // Methods that only derived classes have, and functions of a list.
+    let calls = |count: usize| {
+        let all = (0..count)
+            .map(|i| format!("class C{i}(B):\n    def go(self): pass\ndef g{i}(): pass\n"));
+        let all: String = all.collect();
+        let list = |name: &str| {
+            (0..count)
+                .map(|i| format!("{name}{i},"))
+                .collect::<String>()
+        };
+        let functions = format!("def f():\n    for x in [{}]: x()\n", list("g"));
+        format!("class B: pass\n{all}def m(b: B): b.go()\n{functions}")
+    };
+    assert_eq!(found(&calls(64)), (0, 0));
+    assert_eq!(found(&calls(65)), (0, 2));
 }
 
 #[test]
@@ -1112,6 +1221,15 @@ fn text_that_grows_with_every_line_stays_small() {
     let lines: String = (0..40_000).map(grow).collect();
     let text = format!("import psycopg\nx0 = 'a'\n{lines}psycopg.connect().execute(x40000)\n");
     assert_eq!(describe(&[("a.py", &text)]), ["a.py:40003 - ? dynamic_sql"]);
+}
+
+#[test]
+fn a_replaced_text_stays_small() {
+    let (old, new) = ("x".repeat(400_000), "y".repeat(400_000));
+    let text = format!(
+        "import psycopg\nq = '{old}'\npsycopg.connect().execute(q.replace('x', '{new}'))\n"
+    );
+    assert_eq!(describe(&[("a.py", &text)]), ["a.py:3 - ? dynamic_sql"]);
 }
 
 #[test]

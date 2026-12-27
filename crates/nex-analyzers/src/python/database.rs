@@ -81,7 +81,11 @@ impl<'a> Walker<'_, 'a> {
             }
             Does::Maps => {
                 self.mapped(name, call.line);
-                Value::external("sqlalchemy.orm.Query")
+                match name {
+                    // An object of a mapped class.
+                    "get" | "get_one" | "merge" => Value::unknown(),
+                    _ => Value::external("sqlalchemy.orm.Query()"),
+                }
             }
             Does::Nothing => Value::other(),
             Does::Something | Does::Unlisted => Value::unknown(),
@@ -175,7 +179,7 @@ impl<'a> Walker<'_, 'a> {
             self.not_constant(name, call.line);
             return result;
         };
-        let is_built = |ty: &&Ty| matches!(ty, Ty::External(p) if p.starts_with("sqlalchemy") || p.starts_with("sqlmodel"));
+        let is_built = |ty: &&Ty| matches!(ty, Ty::External(p) if libraries::is_alchemy(p));
         let is_text = |ty: &Ty| matches!(ty, Ty::Text(_) | Ty::Statement(_) | Ty::ManyTexts);
         let result = match value.iter().all(is_text) {
             true => Value::other(),
@@ -195,7 +199,7 @@ impl<'a> Walker<'_, 'a> {
         };
         if value.is_empty() {
             // In the end, nothing may stay without a finding.
-            if !is_mapped && self.state.is_complete {
+            if !is_mapped && self.state.is_complete() {
                 self.not_constant(name, call.line);
             }
             return result;
@@ -226,7 +230,7 @@ impl<'a> Walker<'_, 'a> {
         };
         let (texts, mut is_open) = value.texts();
         // In the end, nothing may stay without a finding.
-        is_open |= value.is_empty() && self.state.is_complete;
+        is_open |= value.is_empty() && self.state.is_complete();
         for text in texts {
             self.run_text(dialect, &text, style, line);
         }
@@ -264,16 +268,19 @@ impl<'a> Walker<'_, 'a> {
 
     pub fn call_item(&mut self, path: &str, item: Item, call: &Call<'a>) -> Value {
         let arguments = &call.arguments;
-        let with = |make: fn(Dialect) -> Db, all: Vec<Dialect>| -> Value {
+        let with = |make: fn(Dialect) -> Db| -> Value {
+            let Some(all) = self.dialects(arguments, 0) else {
+                return Value::default();
+            };
             let all = if all.is_empty() { vec![None] } else { all };
             all.into_iter().map(|d| Ty::Db(make(d))).collect()
         };
         match item {
             Item::Object(db) => db.into(),
-            Item::Url => with(Db::Url, self.dialects(arguments, 0)),
-            Item::Engine => with(Db::Engine, self.dialects(arguments, 0)),
-            Item::Session => with(Db::Session, self.dialects(arguments, 0)),
-            Item::Maker => with(Db::Maker, self.dialects(arguments, 0)),
+            Item::Url => with(Db::Url),
+            Item::Engine => with(Db::Engine),
+            Item::Session => with(Db::Session),
+            Item::Maker => with(Db::Maker),
             Item::Text => arguments.first_of("text", 0).each(|ty| match ty {
                 Ty::Text(text) => Ty::Statement(text.clone()).into(),
                 _ => Ty::Statement(Rc::new(Text::unknown())).into(),
@@ -311,8 +318,9 @@ impl<'a> Walker<'_, 'a> {
         }
     }
 
-    /// The kinds of databases that a URL or another object of SQLAlchemy leads to.
-    pub fn dialects(&self, arguments: &Arguments, at: usize) -> Vec<Dialect> {
+    /// The kinds of databases that a URL or another object of SQLAlchemy leads to. `None` when
+    /// that is not known yet.
+    pub fn dialects(&self, arguments: &Arguments, at: usize) -> Option<Vec<Dialect>> {
         let names = [
             "bind",
             "url",
@@ -323,8 +331,11 @@ impl<'a> Walker<'_, 'a> {
             "sync_engine",
         ];
         let Some((value, _)) = names.iter().find_map(|name| arguments.get((name, at))) else {
-            return Vec::new();
+            return Some(Vec::new());
         };
+        if value.is_empty() && !self.state.is_complete() {
+            return None;
+        }
         let one = |ty: &Ty| match ty {
             Ty::Db(db) => db.dialect(),
             Ty::Text(text) if text.whole || text.value.contains([':', '+']) => {
@@ -339,7 +350,7 @@ impl<'a> Walker<'_, 'a> {
             .collect();
         all.sort();
         all.dedup();
-        all
+        Some(all)
     }
 
     // ---- Calls that only look like it -----------------------------------------------------
@@ -362,6 +373,7 @@ impl<'a> Walker<'_, 'a> {
     pub fn looks_like_sql(&self, name: &str, call: &Call) -> bool {
         let is_statement = |ty: &Ty| match ty {
             Ty::Text(text) | Ty::Statement(text) => text.is_statement(),
+            Ty::External(path) => libraries::is_query(path),
             _ => false,
         };
         if !libraries::runs_sql(name) {
@@ -369,11 +381,13 @@ impl<'a> Walker<'_, 'a> {
             let any = values.any(|(_, value, _)| value.iter().any(is_statement));
             // This one of pandas gets the name of a table.
             let fills_table = name == "to_sql" && !call.arguments.is_empty();
-            return fills_table || (any && !libraries::keeps_text(name));
+            let changes = libraries::keeps_text(name) || libraries::changes_query(name);
+            return fills_table || (any && !changes);
         }
         let is_sql = |ty: &Ty| match ty {
             Ty::Statement(_) => true,
             Ty::Text(text) => text.is_sql(),
+            Ty::External(path) => libraries::is_query(path),
             _ => false,
         };
         let mut values = call.arguments.values();

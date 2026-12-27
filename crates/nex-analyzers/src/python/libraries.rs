@@ -401,8 +401,108 @@ pub fn is_database(path: &str) -> bool {
         "tortoise",
         "trino",
     ];
-    let root = path.split(['.', '(']).next().unwrap_or_default();
-    ROOTS.binary_search(&root).is_ok()
+    ROOTS.binary_search(&root(path)).is_ok()
+}
+
+pub fn is_alchemy(path: &str) -> bool {
+    path.starts_with("sqlalchemy") || path.starts_with("sqlmodel")
+}
+
+/// A statement that SQLAlchemy builds, such as `select(orders).where(...)`.
+pub fn is_query(path: &str) -> bool {
+    let made = [
+        "select()",
+        "insert()",
+        "update()",
+        "delete()",
+        "union()",
+        "union_all()",
+    ];
+    is_alchemy(path) && path.split('.').any(|part| made.contains(&part))
+}
+
+/// Methods and functions of SQLAlchemy that make another query of one.
+pub fn changes_query(name: &str) -> bool {
+    const NAMES: &str = "alias aliased any contains correlate cte except_all exists filter from_select has having intersect intersect_all is_distinct_from join label lateral not_in options outerjoin scalar_subquery select_from subquery union union_all where";
+    name.ends_with('_') || NAMES.split(' ').any(|known| known == name)
+}
+
+fn root(path: &str) -> &str {
+    path.split(['.', '(']).next().unwrap_or_default()
+}
+
+/// Functions that make another text of one, or show it.
+pub fn is_for_text(path: &str) -> bool {
+    let known = [
+        "base64", "copy", "difflib", "hashlib", "html", "inspect", "io", "json", "logging",
+        "pprint", "re", "shlex", "string", "textwrap", "warnings",
+    ];
+    known.contains(&root(path))
+}
+
+/// Whether a function of the library can return an object that it got, or make one of a class.
+pub fn may_return(path: &str) -> bool {
+    /// Of the standard library, those that keep objects or run functions.
+    const KEEPERS: [&str; 20] = [
+        "asyncio",
+        "collections",
+        "concurrent",
+        "contextlib",
+        "contextvars",
+        "copy",
+        "enum",
+        "functools",
+        "heapq",
+        "inspect",
+        "itertools",
+        "multiprocessing",
+        "operator",
+        "pickle",
+        "queue",
+        "random",
+        "sys",
+        "threading",
+        "types",
+        "weakref",
+    ];
+    let root = root(path);
+    let is_test = matches!(root, "unittest" | "pytest" | "mock");
+    let is_other = is_test || is_database(path) || super::modules::is_standard(root);
+    !is_other || KEEPERS.contains(&root)
+}
+
+/// Whether the object of a method can be one of the project that something of a library keeps or
+/// finds, as in `request.app.state.orders.save()`. The methods of its own classes are none of
+/// these: `Session().get()`. Neither are names that data has too, unless the way leads through a
+/// place for objects of the program.
+pub fn gives_objects(path: &str) -> bool {
+    let Some((object, name)) = path.rsplit_once('.') else {
+        return false;
+    };
+    let places = [".state.", ".extensions[", ".app[", "flask.g.", "quart.g."];
+    if places.iter().any(|place| object.contains(place)) {
+        return true;
+    }
+    let of_app = [".config", ".logger", ".json"];
+    let is_app = |rest: &str| !of_app.iter().any(|own| rest.starts_with(own));
+    let mut apps = ["flask.current_app", "quart.current_app"].iter();
+    let is_kept = match object.find(['(', '[']) {
+        Some(at) if &object[at..] == "()" => {
+            let class = object[..at].rsplit('.').next().unwrap_or_default();
+            class.starts_with(char::is_lowercase)
+        }
+        found => {
+            let own = apps.find_map(|app| object.strip_prefix(app));
+            found.is_some() || own.is_some_and(|rest| !rest.is_empty() && is_app(rest))
+        }
+    };
+    is_kept && (may_return(path) || is_alchemy(path)) && !is_of_data(name)
+}
+
+/// Methods of texts, containers, files and dates.
+pub fn is_of_data(name: &str) -> bool {
+    const NAMES: &str = "add append as_bytes as_integer_ratio as_string bit_length capitalize casefold center clear close conjugate copy count date decode difference difference_update discard encode endswith expandtabs extend fileno find flush format format_map get group groupdict groups index insert intersection isalnum isalpha isdecimal isdigit isdisjoint isidentifier islower isnumeric isoformat isspace issubset issuperset istitle isupper items join json keys ljust lower lstrip partition pop popitem popleft read readable readline readlines remove removeprefix removesuffix replace reverse rfind rindex rjust rotate rpartition rsplit rstrip seek setdefault sort split splitlines startswith strftime strip swapcase symmetric_difference tell time timestamp title to_bytes tolist total_seconds translate truncate union update upper values write writelines zfill appendleft extendleft";
+    NAMES.split(' ').any(|known| known == name)
 }
 
 /// Methods that usually get SQL.

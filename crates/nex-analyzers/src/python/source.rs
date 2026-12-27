@@ -20,6 +20,8 @@ pub struct File<'u> {
     /// Index of the source.
     pub source: usize,
     pub path: &'u str,
+    /// Its classes stand for others only in tests.
+    pub is_test: bool,
     /// With dots, from the folder of the source on.
     pub module: String,
     pub text: &'u str,
@@ -49,6 +51,7 @@ impl<'u> File<'u> {
         Self {
             source,
             path,
+            is_test: is_test(path),
             module,
             text,
             lines: Lines::new(text),
@@ -129,6 +132,15 @@ impl<'u> File<'u> {
         }
         self.surroundings = Some(around.finish());
     }
+}
+
+fn is_test(path: &str) -> bool {
+    let (folders, file) = path.rsplit_once('/').unwrap_or(("", path));
+    let name = file.split('.').next().unwrap_or_default();
+    folders.split('/').any(|f| matches!(f, "test" | "tests"))
+        || name.starts_with("test_")
+        || name.ends_with("_test")
+        || matches!(name, "conftest" | "tests")
 }
 
 /// Of code without comments and layout, but with its blocks.
