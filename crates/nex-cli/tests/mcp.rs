@@ -73,7 +73,20 @@ impl Project {
         assert_eq!(replies[0]["id"], "init");
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
         let tools = replies[1]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        let names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "nex_status",
+                "nex_find",
+                "nex_deps",
+                "nex_refs",
+                "nex_path",
+                "nex_explain",
+                "nex_impact",
+                "nex_gaps"
+            ]
+        );
         for tool in tools {
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
             assert_eq!(tool["annotations"]["readOnlyHint"], true);
@@ -171,6 +184,8 @@ fn live_edits_only_mark_the_published_comparison_stale() {
     fs::remove_file(p.0.join("Extra.sql")).unwrap();
     fs::write(p.0.join("Example.sql"), "CREATE TABLE T (id int)").unwrap();
     p.cli(&["scan"]);
+    let cli_impact: Value =
+        serde_json::from_str(&p.cli(&["impact", "--base", &base.to_string(), "--json"])).unwrap();
     let queries = [
         ("nex_status", json!({})),
         ("nex_impact", json!({"base":base})),
@@ -179,6 +194,7 @@ fn live_edits_only_mark_the_published_comparison_stale() {
     let comparison = &before[1]["result"]["structuredContent"];
     assert_eq!(comparison["data"]["base"]["id"], base);
     assert_eq!(comparison["stale"], false);
+    assert_eq!(comparison["data"], cli_impact);
     fs::write(p.0.join("Extra.sql"), "CREATE TABLE U (id int)").unwrap();
     let after = p.calls(&queries);
     assert_eq!(after[0]["result"]["structuredContent"]["data"], status());
@@ -186,4 +202,36 @@ fn live_edits_only_mark_the_published_comparison_stale() {
     assert_eq!(stale["stale"], true);
     assert_eq!(stale["snapshot"], comparison["snapshot"]);
     assert_eq!(stale["data"], comparison["data"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn given_a_read_only_wal_directory_when_sidecars_are_missing_then_explain_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("wal");
+    let id = publish(&p.0, &Graph::default(), || false).unwrap().unwrap();
+    let dir = p.0.join(".nex");
+    assert!(!dir.join("index.db-wal").exists());
+    assert!(!dir.join("index.db-shm").exists());
+    let original = fs::metadata(&dir).unwrap().permissions();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    // A privileged test process may still be able to create sidecars.
+    let writable = fs::File::create(dir.join("probe")).is_ok();
+    let replies = p.calls(&[("nex_status", json!({}))]);
+    fs::set_permissions(&dir, original).unwrap();
+    let result = &replies[0]["result"];
+    if writable {
+        assert_eq!(result["structuredContent"]["snapshot"]["id"], id);
+    } else {
+        assert_eq!(result["isError"], true);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        for hint in ["readonly_index", "index.db-wal", "index.db-shm", "backup"] {
+            assert!(text.contains(hint), "{text}");
+        }
+    }
+    let retry = p.calls(&[("nex_status", json!({}))]);
+    assert_eq!(
+        retry[0]["result"]["structuredContent"]["snapshot"]["id"],
+        id
+    );
 }
