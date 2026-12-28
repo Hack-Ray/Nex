@@ -2,11 +2,13 @@
 
 Nex 是從 XScanner 2.0 延伸的本機依賴分析工具。第一個目標是讓開發者改動一張 SQL Server 資料表時，能沿著預存程序、C# 服務一路追到另一個 repository 的呼叫端。
 
-**目前可用的是 Windows x64 的 `xscanner`。** [安裝與操作](#xscanner-20) · [完整使用手冊](docs/USER_MANUAL.zh-TW.md) · [開發進度](https://github.com/Hack-Ray/Nex/issues)
+**Rust 版 `nex` 已發布，支援 Windows x64 和 Linux x64。** [安裝 nex](#安裝與解除安裝) · [下載與版本說明](https://github.com/Hack-Ray/Nex/releases/latest)
+
+原有的 Windows x64 `xscanner` 仍可使用。[安裝與操作](#xscanner-20) · [完整使用手冊](docs/USER_MANUAL.zh-TW.md) · [開發進度](https://github.com/Hack-Ray/Nex/issues)
 
 ## Nex 開發計畫
 
-Rust 版尚未發布，現有使用者請繼續使用 `xscanner` 和 `.xscanner/`。從原始碼建置後，目前可以設定來源、掃描 SQL Server 與 PostgreSQL 腳本、C# 專案和 Python 程式中的原生 SQL、查詢依賴，並找出修改會影響的程式。也可透過 MCP 查詢已發布的快照。
+現有使用者可以繼續使用 `xscanner` 和 `.xscanner/`。安裝 `nex` 後，目前可以設定來源、掃描 SQL Server 與 PostgreSQL 腳本、C# 專案和 Python 程式中的原生 SQL、查詢依賴，並找出修改會影響的程式。也可透過 MCP 查詢已發布的快照。
 
 ### 設定來源（已可使用）
 
@@ -352,7 +354,7 @@ added  db::dbo.archiveorder  procs/ArchiveOrder.sql:1
 
 ### 安裝與解除安裝
 
-第一個正式版發布後才能使用以下指令。支援 Windows x64 和 Linux x64，不需要系統管理員權限。重跑安裝指令即可更新。
+以下指令會安裝最新的正式版。支援 Windows x64 和 Linux x64，不需要系統管理員權限。重跑安裝指令即可更新。
 
 Windows（PowerShell）
 
