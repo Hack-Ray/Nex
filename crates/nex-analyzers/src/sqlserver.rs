@@ -6,7 +6,9 @@ use crate::Jobs;
 use nex_core::analysis::Registry;
 use nex_core::error::Result;
 use nex_core::DatabaseRules;
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const WORKER_VARIABLE: &str = "NEX_SQL_WORKER";
@@ -28,6 +30,14 @@ impl DatabaseRules for SqlServer {
     fn normalize(&self, id: &str) -> String {
         id.to_lowercase()
     }
+    fn is_system_procedure(&self, name: &str) -> bool {
+        static NAMES: OnceLock<HashSet<&str>> = OnceLock::new();
+        let load = || {
+            let lines = include_str!("sqlserver/procedures.txt").lines();
+            lines.filter(|line| !line.starts_with('#')).collect()
+        };
+        NAMES.get_or_init(load).contains(name)
+    }
 }
 
 pub fn sql_server(program: PathBuf) -> Worker {
@@ -38,5 +48,42 @@ pub(crate) fn register(registry: &mut Registry, jobs: Jobs) -> Result<()> {
     match find(WORKER_VARIABLE, "nex-sql-worker")? {
         Ok(program) => registry.register(Box::new(sql_server(program).jobs(jobs))),
         Err(reason) => registry.unavailable("tsql", SqlServer.kind(), EXTENSIONS, reason),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_listed_names_are_system_procedures() {
+        let is_system = |name: &str| SqlServer.is_system_procedure(&SqlServer.normalize(name));
+        for name in [
+            "sp_addextendedproperty",
+            "sp_xml_preparedocument",
+            "SP_Rename",
+            "sp_OACreate",
+            "sp_add_job",
+            "sysmail_add_account_sp",
+            "xp_logevent",
+        ] {
+            assert!(is_system(name), "{name}");
+        }
+        // The last ones run a text that can use objects of a source.
+        for name in [
+            "",
+            "sp_",
+            "sp_archive_orders",
+            "sp_rename_orders",
+            "sp_executesql",
+            "sp_add_jobstep",
+            "xp_cmdshell",
+        ] {
+            assert!(!is_system(name), "{name}");
+        }
+        let names = include_str!("sqlserver/procedures.txt").lines();
+        for name in names.filter(|line| !line.starts_with('#')) {
+            assert_eq!(SqlServer.normalize(name.trim()), name);
+        }
     }
 }

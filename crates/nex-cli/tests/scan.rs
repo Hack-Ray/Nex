@@ -391,6 +391,71 @@ fn real_worker_keeps_databases_schemas_and_modules_apart() {
     assert!(text.contains(r"not_found: dbo.[c\n\u{1b}]"), "{text}");
 }
 
+#[test]
+#[ignore = "needs the .NET worker"]
+fn system_procedures_are_no_gaps_unless_a_source_defines_them() {
+    let worker = env::var(WORKER).expect("set NEX_SQL_WORKER to the built worker");
+    let sandbox = Sandbox::new();
+    sandbox.write(
+        "Client/calls.sql",
+        "CREATE PROCEDURE dbo.LoadOrders @doc nvarchar(max) AS
+BEGIN
+  DECLARE @h int
+  EXEC sp_xml_preparedocument @h OUTPUT, @doc
+  EXEC dbo.SP_XML_RemoveDocument @h
+  EXEC sys.sp_addextendedproperty N'a'
+  EXEC Shop..sp_addextendedproperty N'a'
+  EXEC Shop.dbo.sp_addextendedproperty N'a'
+  EXEC Shop.sys.sp_addextendedproperty N'a'
+  EXEC sales.sp_addextendedproperty N'a'
+  EXEC sp_archive_orders
+  EXEC dbo.sp_rename_orders
+  EXEC sp_executesql @doc
+END
+GO
+EXEC sp_addextendedproperty N'a'
+EXEC [dbo].[sp_addextendedproperty] N'a'
+",
+    );
+    let gaps = || -> Vec<String> {
+        let json = sandbox.ok(&["scan", "--json"], Some(&worker));
+        let report: Value = serde_json::from_str(&json).unwrap();
+        let all = report["gaps"].as_array().unwrap().iter();
+        all.filter(|g| g["source"] == "local")
+            .map(|g| {
+                let text = |key: &str| g[key].as_str().unwrap().to_owned();
+                format!("{} {}: {}", g["line"], text("code"), text("detail"))
+            })
+            .collect()
+    };
+    let others = [
+        "10 not_found: sales.sp_addextendedproperty",
+        "11 not_found: dbo.sp_archive_orders",
+        "12 not_found: dbo.sp_rename_orders",
+        "13 dynamic_sql: EXEC sp_executesql",
+    ];
+    assert_eq!(gaps(), others);
+
+    sandbox.write(
+        "Client/own.sql",
+        "CREATE PROCEDURE dbo.sp_addextendedproperty AS SELECT 1",
+    );
+    let found = gaps();
+    let unconfirmed = "no source confirms that it is this database";
+    assert_eq!(
+        found[..2],
+        [
+            format!("7 cross_database: Shop..sp_addextendedproperty; {unconfirmed}"),
+            format!("8 cross_database: Shop.dbo.sp_addextendedproperty; {unconfirmed}"),
+        ]
+    );
+    assert_eq!(found[2..], others);
+    let refs = sandbox.ok(&["refs", "dbo.sp_addextendedproperty"], None);
+    let place = |line: &str| line.rsplit('\t').next().map(str::to_owned);
+    let places: Vec<_> = refs.lines().filter_map(place).collect();
+    assert_eq!(places, ["calls.sql:16", "calls.sql:17"]);
+}
+
 /// Both databases have the same names, and a SQL Server source can also be bound to the
 /// PostgreSQL one by mistake.
 #[test]

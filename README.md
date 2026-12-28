@@ -97,6 +97,7 @@ Unconfirmed:
 - **涵蓋範圍** 資料表、View、預存程序、函式、觸發程序與同義字，以及它們的讀取、寫入、執行與外部索引鍵。不在這些物件內的陳述式算在檔案上。
 - **未涵蓋** 序列（`NEXT VALUE FOR`）、索引（`CREATE INDEX`）、資料表型別、temporal 歷史表、`READTEXT` 與權限（`GRANT`）目前不分析，也不會列為缺口。
 - **缺口** 無法確認的依賴不會猜測，會列出代碼、檔案與行號，例如動態 SQL、語法錯誤、連結的伺服器、找不到的物件，以及不只一個可能的名稱。說明不含腳本原文，只有物件或變數名稱。`x.value('(/a)[1]', 'int')` 這類寫法視為 xml 欄位的方法，只有來源中也定義同名函式時才列為缺口。完整清單用 `nex scan --json`。
+- **內建程序** `sp_addextendedproperty`、`sp_xml_preparedocument` 等系統程序在來源中找不到時不列為缺口，未帶 schema、`dbo.`、`sys.`、`Demo..` 與 `Demo.dbo.` 的寫法都適用。判斷依據是 Microsoft 文件中的[名稱清單](crates/nex-analyzers/src/sqlserver/procedures.txt)，不是 `sp_` 開頭，因此找不到的 `dbo.sp_archive_orders` 仍列為 `not_found`。來源中有同名程序時照常建立關係，寫明 `sys.` 時除外。以文字傳入的物件名稱（例如 `sp_rename N'dbo.Orders'`）不分析。會執行傳入文字的程序仍列為缺口：`sp_executesql` 等列為 `dynamic_sql`，`sp_add_jobstep`、`sp_send_dbmail`、`sp_execute_remote`、`sp_execute_external_script` 與 `xp_cmdshell` 等依一般名稱處理。
 - **範圍** 腳本中的名稱只在該來源與它綁定的資料庫中尋找。沒寫 schema 時，預存程序先找自己的 schema 再找 `dbo`，其他地方只接受唯一且位於 `dbo` 的物件。
 - **資料庫名稱** `Demo.dbo.Orders` 只對應以 `USE Demo` 或 `CREATE TABLE Demo.dbo.Orders` 等寫法確認建立在 `Demo` 的物件，否則列為缺口。同一來源的物件最好全部都寫同一個 `USE`，或全部不寫，兩者都視為同一個資料庫。寫法混合或有多個資料庫時，同名物件會分開記錄。沒寫資料庫的引用只對應同樣沒寫資料庫的物件，其他資料庫也有同名物件時列為缺口。
 - **略過** 不讀取 `.git`、`.nex`、`.xscanner`、`bin`、`obj` 與 `node_modules`，也不跟隨連結。各種語言都一樣，因此放在 `bin` 的 Python 檔案也不分析。來源包含另一個來源時，每個檔案只分析一次。
