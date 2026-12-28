@@ -28,7 +28,7 @@ from pathlib import Path
 # `#i#` is the number of a module and `#p#` that of the one before it. What follows `==>` is
 # the expected result for that line, noted by hand and removed from the file:
 # `<from> <kind> <to>`, or `<from> gap <code>`. Methods start with their assembly. SQL in a
-# program belongs to the line of its text.
+# program belongs to the line of its text. A line can have several results.
 
 TABLE = """\
 CREATE TABLE dbo.Table#i# (Id int NOT NULL PRIMARY KEY, Parent int NULL, Total money, Name nvarchar(50))
@@ -94,7 +94,7 @@ namespace Shop
 
         public static object Search(SqlConnection connection, string filter)
         {
-            var command = new SqlCommand("SELECT Id FROM dbo.Table#i# WHERE " + filter, connection); ==> SERVICE.Search(CONNECTION,System.String) gap dynamic_sql
+            var command = new SqlCommand("SELECT Id FROM dbo.Table#i# WHERE " + filter, connection); ==> SERVICE.Search(CONNECTION,System.String) gap dynamic_sql ==> SERVICE.Search(CONNECTION,System.String) READS dbo.table#i#
             return command.ExecuteScalar();
         }
 
@@ -168,10 +168,10 @@ class Project:
             return part.replace("#i#", str(i)).replace("#p#", str(previous))
         lines, found = [], set()
         for line, content in enumerate(text.splitlines(), 1):
-            code, _, notes = content.partition(" ==> ")
+            code, *notes = content.split(" ==> ")
             lines.append(code.replace("#i#", str(i)).replace("#p#", str(previous)))
-            if notes:
-                owner, kind, target = number(notes).split(" ")
+            for note in notes:
+                owner, kind, target = number(note).split(" ")
                 found.add((owner, kind, target, path.partition("/")[2], line))
         self.expected[path] = found
         file = self.root / path
