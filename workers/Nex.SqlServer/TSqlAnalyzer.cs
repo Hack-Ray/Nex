@@ -761,10 +761,19 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
         if (node.FromClause is { } from)
             return Parts.Any(p => p.Start >= from.StartOffset && p.Start <= End(from));
         var end = Math.Max(End(last), Math.Max(End(node.OutputClause), End(node.OutputIntoClause)));
+        // After `@`, a part is the name of a variable.
+        var parts = Parts.Where(p => p.Start > node.StartOffset && Whole[p.Start - 1] != '@');
         if (node.WhereClause is null)
-            return Parts.Any(p => p.Start >= node.StartOffset && p.End >= end && (p.Start <= end || string.IsNullOrWhiteSpace(Whole[end..p.Start])));
-        // Before a WHERE, a part that is a value of its own is only that.
-        return Parts.Any(p => p.End == end && (p.Start == last.StartOffset || char.IsLetterOrDigit(Whole[p.Start - 1]) || "_@#$'\")]".Contains(Whole[p.Start - 1])));
+            return parts.Any(p => p.End >= end && (p.Start <= end || string.IsNullOrWhiteSpace(Whole[end..p.Start])));
+        // Before a WHERE, only a part that the statement does not need can be a clause.
+        return parts.Any(p => p.End == end && (p.Start == last.StartOffset || IsValid(Whole[node.StartOffset..p.Start] + Whole[p.End..End(node)])));
+    }
+
+    private static bool IsValid(string text)
+    {
+        using var reader = new StringReader(text);
+        new TSql160Parser(initialQuotedIdentifiers: true).Parse(reader, out var errors);
+        return errors.Count == 0;
     }
 
     /// <summary>The table behind an alias or expression, or null when it is not certain.</summary>
