@@ -595,3 +595,29 @@ fn set_local_leaves_trigger_and_rule_schemas_to_their_table() {
         ]
     );
 }
+
+/// Their details are cut at the same place, so nobody can tell the two calls apart.
+#[test]
+fn gaps_that_read_the_same_are_one_with_all_candidates() {
+    let sandbox = Sandbox::postgres();
+    let name = "recalculate_every_monthly_customer_balance_total";
+    let optional = ["bigint", "boolean", "date", "inet"].map(|t| format!("a {t}, b int DEFAULT 0"));
+    let others = ["a uuid", "a uuid, b text", "a uuid, b xml"].map(str::to_owned);
+    let one = |parameters: String| {
+        format!(
+            "CREATE FUNCTION {name}({parameters}) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;\n"
+        )
+    };
+    let functions: String = optional.into_iter().chain(others).map(one).collect();
+    sandbox.write("db/functions.sql", &functions);
+    let call = format!("SELECT {name}(a), {name}(a, b) FROM (SELECT 1) z;");
+    sandbox.write("db/calls.sql", &call);
+    let gaps = sandbox.gaps();
+    let calls: Vec<_> = gaps.iter().filter(|g| g.starts_with("calls.sql")).collect();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    // One fits only the first call, and two only the second.
+    for parameters in ["bigint,integer", "uuid", "uuid,text", "uuid,xml"] {
+        let text = sandbox.ok(&["refs", &format!("db::{name}({parameters})")]);
+        assert_eq!(split(&text), (vec![], vec!["calls.sql:1\t7"]), "{text}");
+    }
+}

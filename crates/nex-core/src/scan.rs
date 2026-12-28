@@ -81,9 +81,6 @@ pub struct GapInfo {
     pub detail: String,
     /// Object ID.
     pub from: String,
-    /// IDs of the known objects that the reference can mean.
-    #[serde(skip)]
-    pub candidates: Vec<String>,
 }
 
 /// The last snapshot stays the current one unless this returns a report. Analyses of
@@ -278,12 +275,12 @@ pub(crate) fn collect(
     scan.definitions.sort();
     let objects = &scan.graph.objects;
     let known = |id: &&String| objects.contains_key(*id);
-    let gaps = scan.graph.gaps.iter().map(|gap| Gap {
+    let gaps = scan.graph.gaps.iter().map(|(gap, candidates)| Gap {
         from: gap.from.clone(),
         reference: format!("{}: {}", gap.code, gap.detail),
         file: gap.file.clone(),
         line: gap.line,
-        candidates: gap.candidates.iter().filter(known).cloned().collect(),
+        candidates: candidates.iter().filter(known).cloned().collect(),
     });
     let graph = Graph {
         gaps: gaps.collect(),
@@ -302,7 +299,7 @@ pub(crate) fn collect(
         graph,
         version,
         sources,
-        gaps: scan.graph.gaps.into_iter().collect(),
+        gaps: scan.graph.gaps.into_keys().collect(),
         skipped,
         usage: scan.usage,
         reused: scan.reused,
@@ -528,7 +525,9 @@ struct Parsed {
 struct Collected {
     objects: BTreeMap<String, Object>,
     edges: BTreeSet<Edge>,
-    gaps: BTreeSet<GapInfo>,
+    /// With the IDs of the objects that the reference can mean. Gaps that read the same, also
+    /// after their details were cut, are one.
+    gaps: BTreeMap<GapInfo, BTreeSet<String>>,
 }
 
 impl Collected {
@@ -1015,15 +1014,15 @@ impl Scan<'_> {
             detail.push('…');
         }
         let from_id = self.graph.add(from);
-        self.graph.gaps.insert(GapInfo {
+        let gap = GapInfo {
             source: self.config.name(&from.source).to_owned(),
             file: file.to_owned(),
             line,
             code: code.to_owned(),
             detail,
             from: from_id,
-            candidates,
-        });
+        };
+        self.graph.gaps.entry(gap).or_default().extend(candidates);
     }
 
     fn edge(&mut self, from: &Object, to: &Object, kind: &str, file: &str, line: u32) {
@@ -1144,12 +1143,14 @@ impl Scan<'_> {
                 Some(rules) => self.locate(index, origin, rules, &name)?,
                 None => index.code(self.config, &origin.source, &entry.language, r),
             };
+            // Candidates are what `from` may use. Here they would be what may use it.
+            let candidates = |all: Vec<String>| if r.incoming { Vec::new() } else { all };
             match found {
                 Found::One(object) if r.uncertain => {
                     let it = describe(self.config, &object);
                     let shown = name.shown(rules.map_or("", |rules| rules.kind()));
                     let detail = format!("{shown} may be {it} or no object");
-                    let all = vec![object.id()];
+                    let all = candidates(vec![object.id()]);
                     self.unclear(owner(r.from), "ambiguous", detail, all, file, line);
                 }
                 Found::Missing(..) if r.uncertain => {}
@@ -1162,7 +1163,14 @@ impl Scan<'_> {
                 Found::Missing("unknown_package", _) if !unknown.insert((r.from, &r.package)) => {}
                 Found::Missing(code, detail) => self.gap(owner(r.from), code, detail, file, line),
                 Found::Ambiguous(detail, all) => {
-                    self.unclear(owner(r.from), "ambiguous", detail, all, file, line);
+                    self.unclear(
+                        owner(r.from),
+                        "ambiguous",
+                        detail,
+                        candidates(all),
+                        file,
+                        line,
+                    );
                 }
             }
         }

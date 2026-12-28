@@ -1133,3 +1133,32 @@ fn changed(units: &[Unit], change: fn(&mut Analysis)) -> Result<Vec<Analysis>> {
     change(&mut results[0]);
     Ok(results)
 }
+
+/// Two sources may have the interface. The one that implements it is not its user.
+#[test]
+fn given_unclear_interface_then_its_implementation_is_no_possible_user() {
+    let sandbox = Sandbox::new();
+    for source in ["one", "two"] {
+        sandbox.write(&format!("{source}/s.fcode"), "package Shop\nfn face");
+        sandbox.add(source, source);
+    }
+    sandbox.write(
+        "app/a.fcode",
+        "fn save\nserves Shop/face\nfn click\ncall Shop/face",
+    );
+    let report = sandbox.scan(&registry());
+    let unclear = "ambiguous: face in Shop may be from one or two";
+    assert_eq!(
+        gaps(&report),
+        [
+            format!("local a.fcode:2 {unclear}"),
+            format!("local a.fcode:4 {unclear}")
+        ]
+    );
+    let possible = possible(&sandbox.graph());
+    assert_eq!(possible.len(), 1, "{possible:?}");
+    assert!(
+        possible[0].starts_with("local//click may use "),
+        "{possible:?}"
+    );
+}
