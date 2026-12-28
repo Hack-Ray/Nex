@@ -17,10 +17,17 @@ internal sealed partial class Commands
             return false;
         // With arguments of unknown types several forms can be meant.
         var methods = method is not null ? [method] : info.CandidateSymbols.OfType<IMethodSymbol>().ToList();
-        var positions = solution.SqlCalls.Where(c => c.Methods.Contains(name) && IsOf(c.Type, node))
-            .Select(c => c.SqlArgument).Distinct().ToList();
+        var found = solution.SqlCalls.Where(c => c.Methods.Contains(name))
+            .Select(c => (IsOf: IsOf(c.Type, node, name), c.SqlArgument)).ToList();
+        var positions = found.Where(f => f.IsOf == true).Select(f => f.SqlArgument).Distinct().ToList();
         if (positions.Count == 0)
-            return false;
+        {
+            // Without the missing base the compiler takes one that is here. It is no gap then.
+            if (method is null || !found.Exists(f => f.IsOf is null))
+                return false;
+            result.Report(owner, "unresolved_call", $"nothing shows which {name} is meant; a base class is missing", line);
+            return true;
+        }
         // The declared method comes before an extension method that is only named alike.
         methods.RemoveAll(m => m.ReducedFrom is not null && !solution.SqlCalls.Any(c => c.Methods.Contains(name) && IsNamed(m.ContainingType, c.Type)));
 
@@ -104,7 +111,8 @@ internal sealed partial class Commands
     /// </summary>
     private readonly Lazy<SemanticModel> _declared = new(() => solution.DeclaredModel(model.SyntaxTree));
 
-    private bool IsOf(string declared, InvocationExpressionSyntax node)
+    /// <returns>Null when a missing base may have the method, but a class here has one of that name too.</returns>
+    private bool? IsOf(string declared, InvocationExpressionSyntax node, string name)
     {
         var receiver = Receiver(node.Expression);
         var isKnown = model.GetSymbolInfo(node).Symbol is not null
@@ -122,31 +130,31 @@ internal sealed partial class Commands
         var methods = info.Symbol is IMethodSymbol only ? [only] : info.CandidateSymbols.OfType<IMethodSymbol>().ToList();
         if (methods.Exists(m => m.MethodKind == MethodKind.LocalFunction))
             return false;
-        if (receiver is null)
+        // The closest class that has the method hides those around it.
+        foreach (var user in users)
         {
-            // The closest class that has the method hides those around it. A missing base may have it.
-            foreach (var user in users)
+            var isHere = methods.Exists(m => m.ReducedFrom is null && Bases(user).Any(t => SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, m.ContainingType.OriginalDefinition)));
+            // A method of a derived class that fits comes before those of its bases.
+            if (isHere && info.Symbol is IMethodSymbol chosen && !OverridesMissing(chosen))
+                return IsOf(declared, chosen, [user]);
+            if (HasMissingBase(user) && Inherits(user, declared))
             {
-                if (methods.Exists(m => Bases(user).Any(t => SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, m.ContainingType.OriginalDefinition))))
-                {
-                    users = [user];
-                    break;
-                }
-                if (Inherits(user, declared))
-                    return true;
+                var own = MethodsOf(user, name).ToList();
+                // Only an interface has these, and a call needs a value of it in front.
+                if (receiver is null && own.Count > 0 && own.TrueForAll(m => m.MethodKind == MethodKind.ExplicitInterfaceImplementation))
+                    continue;
+                return own.TrueForAll(m => IsOf(declared, m, [user])) ? true : null;
+            }
+            if (isHere)
+            {
+                users = [user];
+                break;
             }
         }
-        if (methods.Count > 0 && methods.TrueForAll(m => IsOf(declared, m, users)))
-            return true;
-        // The methods of a missing type are unknown. They come before extension methods, and
-        // are only meant when no method of a derived class can be.
-        if (info.CandidateReason != CandidateReason.Inaccessible
-            && methods.Exists(m => m.ReducedFrom is null && (info.Symbol is not null || (!IsOf(declared, m, users) && CanFit(m, node, types)))))
-            return false;
-        if (users.Any(t => Inherits(t, declared)))
-            return true;
         if (methods.Count > 0)
-            return false;
+            return methods.TrueForAll(m => IsOf(declared, m, users));
+        if (receiver is not null && users.Any(t => Inherits(t, declared)))
+            return true;
         if (receiver is null)
         {
             return UsingsAt(node).Any(u => u.StaticKeyword != default
@@ -157,32 +165,18 @@ internal sealed partial class Commands
             && (types.GetAliasInfo(receiver)?.Target.Name ?? (IsName(receiver) ? NameOf(receiver) : null)) == declared;
     }
 
-    /// <summary>
-    /// Whether the arguments leave a method possible. Only their number and a text for a
-    /// parameter that never gets one rule it out. Everything else may fit.
-    /// </summary>
-    private static bool CanFit(IMethodSymbol method, InvocationExpressionSyntax node, SemanticModel types)
-    {
-        var arguments = node.ArgumentList.Arguments;
-        var parameters = method.Parameters;
-        if ((arguments.Count > parameters.Length && parameters is not [.., { IsParams: true }])
-            || arguments.Count < parameters.Count(p => !p.IsOptional && !p.IsParams))
-            return false;
-        for (var i = 0; i < arguments.Count; i++)
-        {
-            var parameter = arguments[i].NameColon is { Name.Identifier.ValueText: var name }
-                ? parameters.FirstOrDefault(p => p.Name == name)
-                : i < parameters.Length ? parameters[i] : parameters[^1];
-            if (parameter is null || (types.GetTypeInfo(arguments[i].Expression).Type?.SpecialType == SpecialType.System_String && IsNeverText(TypeOfOne(parameter)!)))
-                return false;
-        }
-        return true;
-    }
+    private static bool OverridesMissing(IMethodSymbol method) => method.OriginalDefinition is { IsOverride: true, OverriddenMethod: null };
 
-    /// <summary>For example a number. Other types can have a conversion from a text.</summary>
-    private static bool IsNeverText(ITypeSymbol type) => NotNull(type) is var one
-        && (one.TypeKind is TypeKind.Enum or TypeKind.Delegate || Is(one, "Connection") || Is(one, "Transaction")
-            || one.SpecialType is (>= SpecialType.System_Boolean and <= SpecialType.System_Double) or SpecialType.System_DateTime);
+    /// <summary>The first type of a base list counts as a class. Others are interfaces, which give a class no methods.</summary>
+    private static bool HasMissingBase(ITypeSymbol type) => WithInterfaces(type)
+        .Any(t => t.TypeKind == TypeKind.Error || t.ContainingAssembly?.Name.StartsWith(Solution.DeclaredAssembly, StringComparison.Ordinal) == true);
+
+    private static IEnumerable<IMethodSymbol> MethodsOf(ITypeSymbol type, string name) => WithInterfaces(type)
+        .SelectMany(t => t.GetMembers()).OfType<IMethodSymbol>()
+        .Where(m => m.Name == name || (m.MethodKind == MethodKind.ExplicitInterfaceImplementation && m.Name.EndsWith("." + name, StringComparison.Ordinal)));
+
+    private static IEnumerable<ITypeSymbol> WithInterfaces(ITypeSymbol type) =>
+        type.TypeKind is TypeKind.Interface or TypeKind.TypeParameter ? Bases(type).Concat(type.AllInterfaces) : Bases(type);
 
     /// <summary>A type parameter can also be what is left of a call whose types are missing.</summary>
     private static bool IsKnown(ITypeSymbol type) => type.TypeKind is not (TypeKind.Error or TypeKind.TypeParameter);
@@ -200,7 +194,7 @@ internal sealed partial class Commands
         {
             var type = one.ContainingType;
             // It overrides a method of a base that is missing.
-            if (one is { IsOverride: true, OverriddenMethod: null } && Inherits(type, declared))
+            if (OverridesMissing(one) && Inherits(type, declared))
                 return true;
             // The method can also implement one of a declared interface.
             if (IsNamed(type, declared) || type.AllInterfaces.Any(i => IsNamed(i, declared) && i.GetMembers(one.Name)

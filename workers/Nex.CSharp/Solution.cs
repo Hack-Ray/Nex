@@ -164,6 +164,9 @@ internal sealed partial class Solution
     /// <summary>The settings have no type arguments, so `Shop.Repository` is also `Shop.Repository&lt;T&gt;`.</summary>
     private const int MaxArity = 4;
 
+    /// <summary>What the names of the assemblies with declared types start with.</summary>
+    public const string DeclaredAssembly = "nex.declared.";
+
     /// <param name="types">The name of a class, and after spaces those of classes inside of it.</param>
     private static MetadataReference Declare(string types)
     {
@@ -171,7 +174,7 @@ internal sealed partial class Solution
         var end = all[0].LastIndexOf('.');
         var inner = all.Skip(1).Select(t => t[(all[0].Length + 1)..].Split('.')).ToList();
         var code = $"namespace {string.Join('.', all[0][..end].Split('.').Select(p => "@" + p))} {{ {Classes(all[0][(end + 1)..], inner)} }}";
-        return CSharpCompilation.Create("nex.declared." + all[0], [CSharpSyntaxTree.ParseText(code)], Platform.Framework,
+        return CSharpCompilation.Create(DeclaredAssembly + all[0], [CSharpSyntaxTree.ParseText(code)], Platform.Framework,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)).ToMetadataReference();
 
         static string Classes(string name, IEnumerable<string[]> inner)
