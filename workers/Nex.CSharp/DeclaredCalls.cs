@@ -34,10 +34,13 @@ internal sealed partial class Commands
                 isExplained = true;
                 continue;
             }
-            var types = forms.OfType<IParameterSymbol>().Select(TypeOfOne).Append(model.GetTypeInfo(text).Type).ToList();
+            var types = forms.OfType<IParameterSymbol>().Select(TypeOfOne).ToList();
+            var given = model.GetTypeInfo(text).Type;
             // The text of a command is found where the command gets it.
-            var isCommand = types.Exists(IsCommand);
-            if (!isCommand && types.Exists(IsNoText))
+            var isCommand = types.Exists(IsCommand) || IsCommand(given);
+            // A parameter for text gets one, even if the value is converted.
+            var isText = types.Exists(t => t?.SpecialType == SpecialType.System_String);
+            if (!isCommand && !isText && (types.Exists(IsNoText) || (given is not null && IsNoText(NotNull(given)))))
                 continue;
             isExplained = true;
             if (!isCommand)
@@ -92,6 +95,9 @@ internal sealed partial class Commands
 
     // ---- Types ---------------------------------------------------------------------------
 
+    /// <summary>For `var`, and for types that contain or inherit each other in code with errors.</summary>
+    private const int MaxSteps = 20;
+
     private bool IsOf(string declared, InvocationExpressionSyntax node, List<IMethodSymbol> methods)
     {
         var receiver = Receiver(node.Expression);
@@ -103,31 +109,30 @@ internal sealed partial class Commands
         }
         var users = receiver is null ? Around() : model.GetTypeInfo(receiver).Type is { } known ? [NotNull(known)] : [];
         if (methods.Count > 0)
-            return methods.TrueForAll(m => IsOf(declared, m, users, node));
-        if (users.SelectMany(u => Bases(u).Concat(u.AllInterfaces)).Any(t => IsNamed(t, declared, node)))
-            return true;
-        return receiver is null
-            ? _scope.Value.Statics.Any(type => IsWritten(type, declared, node))
-            : IsUnknownName(receiver) && IsWritten(WithoutAlias(receiver), declared, node);
+            return methods.TrueForAll(m => IsOf(declared, m, users));
+        if (receiver is null)
+            return users.Any(t => Inherits(t, declared)) || UsingsAt(node).Any(u => u.StaticKeyword != default && IsMeant(u.NamespaceOrType, declared));
+        if (IsUnknownName(receiver))
+            return IsMeant(receiver, declared);
+        return users.Any(t => t.TypeKind == TypeKind.Error ? IsMissing(t, Origin(receiver, t, 0), declared) : Inherits(t, declared));
     }
 
-    private bool IsOf(string declared, IMethodSymbol method, IEnumerable<ITypeSymbol> users, SyntaxNode at)
+    private static bool IsOf(string declared, IMethodSymbol method, IEnumerable<ITypeSymbol> users)
     {
         if (method.MethodKind == MethodKind.LocalFunction)
             return false;
-        for (var one = method.ReducedFrom ?? method; one is not null; one = one.OverriddenMethod)
+        for (var one = (method.ReducedFrom ?? method).OriginalDefinition; one is not null; one = one.OverriddenMethod?.OriginalDefinition)
         {
-            if (IsNamed(one.ContainingType, declared, at))
+            var type = one.ContainingType;
+            // The method can also implement one of a declared interface.
+            if (IsNamed(type, declared) || type.AllInterfaces.Any(i => IsNamed(i, declared) && i.GetMembers(one.Name)
+                    .Any(m => SymbolEqualityComparer.Default.Equals(type.FindImplementationForInterfaceMember(m)?.OriginalDefinition, one))))
                 return true;
         }
-        // Or implement it for a declared interface.
-        if (method.ContainingType.AllInterfaces.Any(i => IsNamed(i, declared, at)
-            && i.GetMembers(method.Name).Any(m => SymbolEqualityComparer.Default.Equals(method.ContainingType.FindImplementationForInterfaceMember(m), method.OriginalDefinition))))
-            return true;
         // A class can also inherit the method: `OrderHelper.RunSql` of `OrderHelper : DbHelper`.
         var owner = method.ContainingType.OriginalDefinition;
         return method.ReducedFrom is null && users.Any(user => Bases(user).Any(t => SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner))
-            && Bases(user).TakeWhile(t => !SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner)).Any(t => IsNamed(t, declared, at)));
+            && Bases(user).TakeWhile(t => !SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner)).Any(t => IsNamed(t, declared)));
     }
 
     private static IEnumerable<ITypeSymbol> Bases(ITypeSymbol type)
@@ -141,23 +146,105 @@ internal sealed partial class Commands
         }
     }
 
+    /// <summary>
+    /// Whether a type is the declared one or derives from it. Where a base is missing, its
+    /// name counts as it is written in the list of bases, maybe in another file.
+    /// </summary>
+    private bool Inherits(ITypeSymbol type, string declared)
+    {
+        var known = new HashSet<ISymbol>(SymbolEqualityComparer.Default);
+        var next = new Stack<ITypeSymbol>([type]);
+        while (next.TryPop(out var one))
+        {
+            if (!known.Add(one.OriginalDefinition))
+                continue;
+            if (IsNamed(one, declared))
+                return true;
+            foreach (var written in one.DeclaringSyntaxReferences.SelectMany(r => Parents(r.GetSyntax())))
+            {
+                if (ModelOf(written)?.GetTypeInfo(written).Type is not { } parent)
+                    continue;
+                if (parent.TypeKind != TypeKind.Error)
+                    next.Push(parent);
+                else if (IsMeant(written, declared))
+                    return true;
+            }
+            if (one.DeclaringSyntaxReferences.IsEmpty && one.BaseType is { } inherited)
+                next.Push(inherited);
+        }
+        return false;
+    }
+
+    private static IEnumerable<TypeSyntax> Parents(SyntaxNode declaration) => declaration switch
+    {
+        BaseTypeDeclarationSyntax type => type.BaseList?.Types.Select(t => t.Type) ?? [],
+        TypeParameterSyntax parameter => (parameter.Parent?.Parent switch
+        {
+            TypeDeclarationSyntax type => type.ConstraintClauses,
+            MethodDeclarationSyntax method => method.ConstraintClauses,
+            LocalFunctionStatementSyntax local => local.ConstraintClauses,
+            _ => default,
+        }).Where(c => c.Name.Identifier.ValueText == parameter.Identifier.ValueText)
+            .SelectMany(c => c.Constraints).OfType<TypeConstraintSyntax>().Select(c => c.Type),
+        _ => [],
+    };
+
     /// <summary>A type that is not here may be a class, but `DbHelper?` is then a `Nullable`.</summary>
     private static ITypeSymbol NotNull(ITypeSymbol type) =>
         type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T, TypeArguments: [var inner] } ? inner : type;
 
-    private bool IsNamed(ITypeSymbol type, string declared, SyntaxNode at)
+    /// <summary>For a type whose whole name is known.</summary>
+    private static bool IsNamed(ITypeSymbol type, string declared) => type.Name.Length > 0
+        && (declared.Contains('.') ? WithoutArguments(Qualifier(type) is { } prefix ? $"{prefix}.{type.Name}" : type.Name) == declared : type.Name == declared);
+
+    // ---- Names of missing types ----------------------------------------------------------
+
+    /// <summary>Without the place where it is written, only the whole name or a short declaration counts.</summary>
+    private bool IsMissing(ITypeSymbol type, TypeSyntax? written, string declared) =>
+        written is not null ? IsMeant(written, declared) : IsNamed(type, declared);
+
+    /// <summary>Where the code names the missing type that a value has.</summary>
+    private TypeSyntax? Origin(ExpressionSyntax value, ITypeSymbol type, int steps)
     {
-        if (type.Name.Length == 0)
-            return false;
-        var name = Qualifier(type) is { } prefix ? $"{prefix}.{type.Name}" : type.Name;
-        return type.TypeKind == TypeKind.Error ? IsWritten(name, declared, at)
-            : declared.Contains('.') ? WithoutArguments(name) == declared : type.Name == declared;
+        if (steps > MaxSteps || ModelOf(value) is not { } own)
+            return null;
+        TypeSyntax? In(SyntaxNode? around) => around is null || ModelOf(around) is not { } context ? null
+            : around.DescendantNodesAndSelf().OfType<TypeSyntax>().FirstOrDefault(t => !t.IsVar && (t == around || SyntaxFacts.IsInTypeOnlyContext(t))
+                && context.GetTypeInfo(t).Type is { TypeKind: TypeKind.Error } one && one.Name == type.Name);
+        // `new DbHelper()`, `(DbHelper)value` and `Get<DbHelper>()`.
+        if (In(value) is { } here && SyntaxFacts.IsInTypeOnlyContext(here))
+            return here;
+        foreach (var part in value.DescendantNodesAndSelf().OfType<ExpressionSyntax>())
+        {
+            foreach (var reference in own.GetSymbolInfo(part).Symbol?.DeclaringSyntaxReferences ?? [])
+            {
+                var (named, source) = reference.GetSyntax() switch
+                {
+                    VariableDeclaratorSyntax { Parent: VariableDeclarationSyntax all } one => (all.Type, one.Initializer?.Value),
+                    PropertyDeclarationSyntax one => (one.Type, null),
+                    IndexerDeclarationSyntax one => (one.Type, null),
+                    MethodDeclarationSyntax one => (one.ReturnType, null),
+                    LocalFunctionStatementSyntax one => (one.ReturnType, null),
+                    ForEachStatementSyntax one => (one.Type, one.Expression),
+                    // The type of a parameter of a lambda comes from the call that gets the lambda.
+                    ParameterSyntax one => (one.Type, one.Ancestors().OfType<InvocationExpressionSyntax>().FirstOrDefault()?.Expression),
+                    SingleVariableDesignationSyntax { Parent: DeclarationExpressionSyntax one } => (one.Type, one.Ancestors().OfType<InvocationExpressionSyntax>().FirstOrDefault()?.Expression),
+                    SingleVariableDesignationSyntax { Parent: DeclarationPatternSyntax one } => (one.Type, null),
+                    _ => ((TypeSyntax?)null, (ExpressionSyntax?)null),
+                };
+                if (In(named) is { } found)
+                    return found;
+                if (named is null or { IsVar: true } && source is not null && Origin(source, type, steps + 1) is { } earlier)
+                    return earlier;
+            }
+        }
+        return null;
     }
 
-    /// <summary>Whether a name in the code can mean the declared type, which is not here.</summary>
-    private bool IsWritten(string written, string declared, SyntaxNode at)
+    /// <summary>Whether a name can mean the declared type, with what `using` makes available there.</summary>
+    private bool IsMeant(ExpressionSyntax name, string declared)
     {
-        written = WithoutArguments(written);
+        var written = WithoutArguments(WithoutAlias(name));
         var isWhole = written.StartsWith("global::", StringComparison.Ordinal);
         if (isWhole)
             written = written["global::".Length..];
@@ -168,9 +255,24 @@ internal sealed partial class Commands
         if (isWhole || !declared.EndsWith("." + written, StringComparison.Ordinal))
             return false;
         var space = declared[..^(written.Length + 1)];
-        return _scope.Value.Namespaces.Contains(space) || at.Ancestors().OfType<BaseNamespaceDeclarationSyntax>()
-            .Any(n => model.GetDeclaredSymbol(n)?.ToDisplayString() is { } around && (around == space || around.StartsWith(space + ".", StringComparison.Ordinal)));
+        return UsingsAt(name).Any(u => u.Alias is null && u.StaticKeyword == default && WithoutGlobal(u.NamespaceOrType) == space)
+            || name.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().Any(n => ModelOf(n)?.GetDeclaredSymbol(n)?.ToDisplayString() is { } around
+                && (around == space || around.StartsWith(space + ".", StringComparison.Ordinal)));
     }
+
+    /// <summary>`D.DbHelper` after `using D = Shop.Data` is `Shop.Data.DbHelper`.</summary>
+    private string WithoutAlias(ExpressionSyntax name)
+    {
+        var written = name.ToString();
+        var end = written.IndexOfAny(['.', ':', '<', ' ', '\r', '\n']);
+        var first = end < 0 ? written : written[..end];
+        if (UsingsAt(name).FirstOrDefault(u => u.Alias?.Name.Identifier.ValueText == first) is not { } alias)
+            return written;
+        // One above all namespaces has the whole name.
+        return (alias.Parent is CompilationUnitSyntax ? "global::" : "") + WithoutGlobal(alias.NamespaceOrType) + written[first.Length..].Replace("::", ".");
+    }
+
+    private static string WithoutGlobal(TypeSyntax name) => name.ToString().Replace("global::", "");
 
     /// <summary>`Shop.Repository&lt;int&gt;` becomes `Shop.Repository`.</summary>
     private static string WithoutArguments(string name)
@@ -185,40 +287,42 @@ internal sealed partial class Commands
         }));
     }
 
-    /// <summary>A name such as `Data.DbHelper` that starts with nothing that has a value.</summary>
+    /// <summary>A name such as `Data.DbHelper` of a type that is not here. It stands for no value.</summary>
     private bool IsUnknownName(ExpressionSyntax expression) => expression switch
     {
+        _ when model.GetSymbolInfo(expression).Symbol is not (null or INamespaceSymbol or IErrorTypeSymbol) => false,
         MemberAccessExpressionSyntax access => IsUnknownName(access.Expression),
-        AliasQualifiedNameSyntax => true,
-        SimpleNameSyntax => model.GetSymbolInfo(expression).Symbol is null or INamespaceOrTypeSymbol,
+        AliasQualifiedNameSyntax or SimpleNameSyntax => true,
         _ => false,
     };
 
-    /// <summary>`D.DbHelper` after `using D = Shop.Data` is `Shop.Data.DbHelper`.</summary>
-    private string WithoutAlias(ExpressionSyntax receiver)
+    /// <summary>
+    /// The directives that count at a place, the closest ones first. Those of another file or
+    /// of another block of the same namespace do not, unless they are global.
+    /// </summary>
+    private IEnumerable<UsingDirectiveSyntax> UsingsAt(SyntaxNode place)
     {
-        var written = receiver.ToString();
-        var end = written.IndexOfAny(['.', ':', '<', ' ', '\r', '\n']);
-        var first = end < 0 ? written : written[..end];
-        // The closest one counts. One above all namespaces has the whole name.
-        var own = receiver.Ancestors().Select(n => n switch
+        var own = place.Ancestors().SelectMany(n => n switch
         {
-            BaseNamespaceDeclarationSyntax space => (space.Usings, Start: ""),
-            CompilationUnitSyntax file => (file.Usings, Start: "global::"),
+            BaseNamespaceDeclarationSyntax space => space.Usings,
+            CompilationUnitSyntax unit => unit.Usings,
             _ => default,
-        }).SelectMany(u => u.Usings.Select(one => (Using: one, u.Start)));
-        var shared = _scope.Value.Shared.Select(one => (Using: one, Start: "global::"));
-        var (found, start) = own.Concat(shared).FirstOrDefault(u => u.Using.Alias?.Name.Identifier.ValueText == first);
-        return found is null ? written : start + found.NamespaceOrType.ToString().Replace("global::", "") + written[first.Length..].Replace("::", ".");
+        });
+        return ModelOf(place)?.Compilation is { } compilation ? own.Concat(SharedBy(compilation)) : own;
     }
 
-    /// <summary>What `using` makes available in this file, also from other files of the project.</summary>
-    private readonly Lazy<(HashSet<string> Namespaces, List<string> Statics, List<UsingDirectiveSyntax> Shared)> _scope = new(() =>
+    private readonly Dictionary<Compilation, List<UsingDirectiveSyntax>> _shared = [];
+
+    private List<UsingDirectiveSyntax> SharedBy(Compilation compilation)
     {
-        var own = model.SyntaxTree.GetRoot().DescendantNodes(n => n is CompilationUnitSyntax or BaseNamespaceDeclarationSyntax).OfType<UsingDirectiveSyntax>();
-        var shared = model.Compilation.SyntaxTrees.Where(t => t != model.SyntaxTree)
-            .SelectMany(t => t.GetCompilationUnitRoot().Usings.Where(u => u.GlobalKeyword != default)).ToList();
-        var all = own.Concat(shared).Where(u => u.Alias is null).ToLookup(u => u.StaticKeyword != default, u => u.NamespaceOrType.ToString().Replace("global::", ""));
-        return (all[false].ToHashSet(StringComparer.Ordinal), all[true].ToList(), shared);
-    });
+        if (!_shared.TryGetValue(compilation, out var shared))
+        {
+            _shared[compilation] = shared = compilation.SyntaxTrees
+                .SelectMany(t => t.GetCompilationUnitRoot().Usings.Where(u => u.GlobalKeyword != default)).ToList();
+        }
+        return shared;
+    }
+
+    private SemanticModel? ModelOf(SyntaxNode node) =>
+        node.SyntaxTree == model.SyntaxTree ? model : solution.File(node.SyntaxTree) is null ? null : solution.Model(node.SyntaxTree);
 }
