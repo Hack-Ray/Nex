@@ -1417,3 +1417,30 @@ def h():
         ],
     )]);
 }
+
+#[test]
+fn django_query_rows_keep_their_model_for_writes() {
+    cases(&[(
+        r#"from django.db import models
+class Order(models.Model):
+    class Meta:
+        db_table = "orders"
+def purge():
+    for row in Order.objects.all():
+        row.delete()
+def remove():
+    Order.objects.filter(a=1)[0].delete()
+def edit():
+    for row in Order.objects.all()[:2]:
+        row.save()
+"#,
+        &[
+            "6 purge bound: SELECT * FROM \"orders\"",
+            "7 purge bound: INSERT INTO \"orders\" DEFAULT VALUES",
+            "9 remove bound: INSERT INTO \"orders\" DEFAULT VALUES",
+            "9 remove bound: SELECT * FROM \"orders\"",
+            "11 edit bound: SELECT * FROM \"orders\"",
+            "12 edit bound: INSERT INTO \"orders\" DEFAULT VALUES",
+        ],
+    )]);
+}

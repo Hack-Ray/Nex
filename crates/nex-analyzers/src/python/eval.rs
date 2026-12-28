@@ -3,6 +3,7 @@
 use super::annotations::generic;
 use super::libraries::{self, Db, Does};
 use super::modules::Module;
+use super::orm::{Orm, Target};
 use super::solve::{Key, Stage};
 use super::strings;
 use super::text::Text;
@@ -387,6 +388,8 @@ impl<'a> Walker<'_, 'a> {
         let name = self.constant(&key);
         let object = self.present(&object);
         object.each(|ty| match ty {
+            Ty::Orm(Orm::Query(..)) if node.slice.is_slice_expr() => ty.clone().into(),
+            Ty::Orm(Orm::Query(..)) => self.items(&ty.clone().into()),
             Ty::Tuple(_) | Ty::Many(_) if node.slice.is_slice_expr() => {
                 self.items(&ty.clone().into()).many()
             }
@@ -435,6 +438,7 @@ impl<'a> Walker<'_, 'a> {
         let items = value.each(|ty| match ty {
             Ty::Tuple(all) => all.iter().cloned().fold(Value::default(), Value::or),
             Ty::Many(all) => (**all).clone(),
+            Ty::Orm(Orm::Query(Target::Model(id), _)) => Ty::Instance(*id, Own::Exact).into(),
             Ty::Db(Db::Result) => Value::unknown(),
             Ty::Text(_) | Ty::Other | Ty::Db(_) | Ty::Int(_) => Value::other(),
             Ty::External(path) => external(path, "[]"),
