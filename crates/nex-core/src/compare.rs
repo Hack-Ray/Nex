@@ -7,8 +7,9 @@ use crate::{files, fingerprint};
 use nex_store::{FileVersion, Version};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::Builder;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +83,15 @@ fn hashes(
         .div_ceil(FILES_FOR_EACH)
         .min(cores)
         .clamp(1, MAX_READERS);
+    read_all(&wanted, readers, Builder::new)
+}
+
+/// The hash of each file. If the system cannot start more threads, those that run read all.
+fn read_all(
+    wanted: &[Option<&Path>],
+    readers: usize,
+    thread: impl Fn() -> Builder,
+) -> Vec<Option<String>> {
     let next = AtomicUsize::new(0);
     let read = || {
         let mut found = Vec::new();
@@ -97,7 +107,9 @@ fn hashes(
     };
     let mut hashes = vec![None; wanted.len()];
     std::thread::scope(|scope| {
-        let others: Vec<_> = (1..readers).map(|_| scope.spawn(read)).collect();
+        let others: Vec<_> = (1..readers)
+            .map_while(|_| thread().spawn_scoped(scope, read).ok())
+            .collect();
         let own = read();
         let others = others
             .into_iter()
@@ -321,4 +333,31 @@ pub(crate) fn changes(
     }
     found.sort_by(|a, b| a.file.cmp(&b.file));
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_files_are_read_without_more_threads() {
+        // No system has room for such a stack.
+        let too_large = || Builder::new().stack_size(usize::MAX / 8);
+        assert!(too_large().spawn(|| ()).is_err());
+
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let files = [
+            folder.join("compare.rs"),
+            folder.join("lib.rs"),
+            folder.join("missing.rs"),
+        ];
+        let known = files.each_ref().map(|f| fingerprint::of_file(f).ok());
+        assert!(known[0].is_some() && known[1].is_some() && known[2].is_none());
+        let wanted: Vec<_> = (0..100).map(|i| files.get(i % 4).map(|f| &**f)).collect();
+        let expected: Vec<_> = (0..100)
+            .map(|i| known.get(i % 4).cloned().flatten())
+            .collect();
+        assert_eq!(read_all(&wanted, 8, too_large), expected);
+        assert_eq!(read_all(&wanted, 8, Builder::new), expected);
+    }
 }
