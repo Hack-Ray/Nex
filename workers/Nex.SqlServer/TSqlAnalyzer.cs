@@ -132,6 +132,8 @@ internal static partial class TSqlAnalyzer
             return (error, holes.FindLastIndex(h => h.Start <= error.Offset), error.Offset - added);
         }
         walker.HasUnknownStart = Enumerable.Range(0, forms.Length).Any(i => StartsStatement(parts, i));
+        walker.Omitted = [.. holes.Where((h, i) => !isNumber[i] && h.Start == h.End).Select(h => h.Start),
+            .. script.ScriptTokenStream.Where(t => t.TokenType == TSqlTokenType.Identifier && t.Text.IndexOf(Walker.Unknown, StringComparison.Ordinal) > 0).Select(t => t.Offset)];
         script.Accept(new CutNames(whole.ToString(), holes));
         var lists = new Lists(whole.ToString(), holes);
         script.Accept(lists);
@@ -332,6 +334,12 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
 
     /// <summary>A name without a schema may be a common table expression that is not here.</summary>
     public bool HasUnknownStart { get; set; }
+
+    /// <summary>
+    /// Where an unknown part was left out, or goes on with a name. It can be a clause that
+    /// says what an UPDATE or DELETE writes to.
+    /// </summary>
+    public IReadOnlyList<int> Omitted { get; set; } = [];
 
     /// <summary>The text with what stands for the unknown parts, to look at what is next to one.</summary>
     public string Whole { get; set; } = "";
@@ -759,6 +767,9 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
     private bool CanSayTarget(UpdateDeleteSpecificationBase node, TSqlFragment last)
     {
         static int End(TSqlFragment? of) => of is null ? 0 : of.StartOffset + of.FragmentLength;
+        // No FROM of the statement can follow its WHERE.
+        if (Omitted.Any(o => node.WhereClause is not { } where || (o >= node.StartOffset && o < where.StartOffset)))
+            return true;
         if (node.FromClause is { } from)
             return Clauses.Any(p => p.Start >= from.StartOffset && p.Start <= End(from));
         var end = Math.Max(End(last), Math.Max(End(node.OutputClause), End(node.OutputIntoClause)));

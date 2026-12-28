@@ -967,6 +967,8 @@ fn text_with_unknown_parts_keeps_the_names_that_are_written() {
         ("UPDATE o SET x = 1 WHERE i = 1\u{fdd0}", &["1 - WRITES o"]),
         ("UPDATE o SET x = 1 WHERE i = 1 \u{fdd0}; UPDATE o SET x = 1 \u{fdd0}", &["1 - WRITES o", "1 - maybe WRITES o"]),
         ("DELETE FROM o \u{fdd0}", &["1 - maybe WRITES o"]),
+        ("DELETE o \u{fdd0} WHERE i = 1 \u{fdd0}", &["1 - maybe WRITES o"]),
+        ("UPDATE o SET x = f(1) \u{fdd0} WHERE i = 1", &["1 - maybe WRITES o"]),
         ("DELETE o FROM dbo.a a WHERE 1 = 1 \u{fdd0}", &["1 - READS dbo.a", "1 - WRITES o"]),
         // U+FDD1 is a number.
         ("UPDATE o SET x = @x\u{fdd1} WHERE i = @i\u{fdd1}", &["1 - WRITES o"]),

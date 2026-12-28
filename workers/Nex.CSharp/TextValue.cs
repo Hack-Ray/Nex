@@ -50,11 +50,16 @@ internal sealed class TextValue
     {
         if (_parts is [{ Text: "" }])
             return other;
-        // Two parts that are not known are one.
-        var rest = _parts[^1].Text.EndsWith(Hole) && other._parts[0].Text.StartsWith(Hole)
-            ? other._parts.Skip(1).Prepend(other._parts[0] with { Text = other._parts[0].Text[1..] })
-            : other._parts;
-        return new([.. _parts, .. rest.Where(p => p.Text.Length > 0)]);
+        var (first, rest) = (_parts, other._parts);
+        // Two parts that are not known are one. It is a number only if both are.
+        if (first[^1].Text is [.., (Hole or Number) and var end] && rest[0].Text is [(Hole or Number) and var start, ..])
+        {
+            if (end == Hole || start == Number)
+                rest = [rest[0] with { Text = rest[0].Text[1..] }, .. rest.Skip(1)];
+            else
+                first = [.. first.SkipLast(1), first[^1] with { Text = first[^1].Text[..^1] }];
+        }
+        return new([.. first.Where(p => p.Text.Length > 0), .. rest.Where(p => p.Text.Length > 0)]);
     }
 
     /// <summary>

@@ -2171,11 +2171,16 @@ new SqlCommand(p, c);",
         // A number brings no clause, also as text. A format can.
         (
             "int n = p.Length; long? m = n; new SqlCommand(\"UPDATE a SET x = @x\" + n + \" WHERE i = @i\" + m + n.ToString(), c);",
-            &[&three, "3 sqlserver \"UPDATE a SET x = @x# WHERE i = @i##\" [3]"],
+            &[&three, "3 sqlserver \"UPDATE a SET x = @x# WHERE i = @i#\" [3]"],
         ),
         (
             "new SqlCommand($\"SELECT {p.Length} {p.Length:N0} {p.Length.ToString(p)} {System.DayOfWeek.Monday} {b}\", c);",
             &[&three, "3 sqlserver \"SELECT # ? ? ? ?\" [3]"],
+        ),
+        // Next to another unknown part it is no number.
+        (
+            "new SqlCommand(\"SELECT 1 WHERE 1 = 1\" + p.Length + p + \" AND x = \" + p + p.Length, c);",
+            &[&three, "3 sqlserver \"SELECT 1 WHERE 1 = 1? AND x = ?\" [3]"],
         ),
         // The left side is read before the right one runs.
         (
