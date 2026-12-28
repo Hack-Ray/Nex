@@ -2651,6 +2651,7 @@ fn declared_methods_of_a_missing_class_that_are_overridden() {
             ),
             1,
         ),
+        (format!("{dao} class Low : Dao {{ public override void RunSql(string s) {{ }} }} class A {{ void M(Low d) {{ d.RunSql(\"SELECT 1\"); }} }}"), 1),
         // Not the declared class, and not an override.
         (
             format!(
@@ -2670,7 +2671,7 @@ fn declared_methods_of_a_missing_class_that_are_overridden() {
     let cases: Vec<_> = codes.iter().map(|(code, n)| (code.as_str(), *n)).collect();
     let calls = [declare("Shop.Data.DbHelper", &["RunSql"], 0)];
     declared_in(&calls, &cases);
-    declared_in(&[declare("DbHelper", &["RunSql"], 0)], &cases[..4]);
+    declared_in(&[declare("DbHelper", &["RunSql"], 0)], &cases[..5]);
 
     // A text that is not known is a gap at the call.
     let code = format!(
@@ -2701,6 +2702,11 @@ fn declared_methods_next_to_others_of_a_derived_class_are_gaps() {
         format!("class Dao : DbHelper {{ public void RunSql(int id) {{ }} }} {call}"),
         format!("class Dao : DbHelper {{ private void RunSql(string s) {{ }} }} {call}"),
         format!("class Order {{ }} class Dao : DbHelper {{ public void RunSql(Order o) {{ }} }} {call}"),
+        // Overridden twice, with another form in between.
+        format!("class Mid : DbHelper {{ {over} public void RunSql(string s, int timeout = 30) {{ }} }} class Dao : Mid {{ {over} }} {call}"),
+        format!("class Mid : DbHelper {{ {over} public void RunSql(string s, params object[] all) {{ }} }} class Low : Mid {{ {over} }} class Dao : Low {{ {over} }} {call}"),
+        // The method of the interface does not tell whether the base has one.
+        "using static Tools; static class Tools { public static void RunSql(string s) { } } interface IKnown { void RunSql(string s); } class Dao : DbHelper, IKnown { void IKnown.RunSql(string s) { } void M() { RunSql(\"SELECT 1\"); } }".to_owned(),
     ];
     for name in ["Shop.Data.DbHelper", "DbHelper"] {
         for code in &codes {

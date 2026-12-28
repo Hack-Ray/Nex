@@ -139,11 +139,7 @@ internal sealed partial class Commands
                 return IsOf(declared, chosen, [user]);
             if (HasMissingBase(user) && Inherits(user, declared))
             {
-                var own = MethodsOf(user, name).ToList();
-                // Only an interface has these, and a call needs a value of it in front.
-                if (receiver is null && own.Count > 0 && own.TrueForAll(m => m.MethodKind == MethodKind.ExplicitInterfaceImplementation))
-                    continue;
-                return own.TrueForAll(m => IsOf(declared, m, [user])) ? true : null;
+                return MethodsOf(user, name).All(m => IsOf(declared, m, [user])) ? true : null;
             }
             if (isHere)
             {
@@ -165,7 +161,14 @@ internal sealed partial class Commands
             && (types.GetAliasInfo(receiver)?.Target.Name ?? (IsName(receiver) ? NameOf(receiver) : null)) == declared;
     }
 
-    private static bool OverridesMissing(IMethodSymbol method) => method.OriginalDefinition is { IsOverride: true, OverriddenMethod: null };
+    /// <summary>Whether the method that is overridden first, below any number of others, is not here.</summary>
+    private static bool OverridesMissing(IMethodSymbol method)
+    {
+        var first = method;
+        while (first.OverriddenMethod is { } overridden)
+            first = overridden;
+        return first.IsOverride;
+    }
 
     /// <summary>The first type of a base list counts as a class. Others are interfaces, which give a class no methods.</summary>
     private static bool HasMissingBase(ITypeSymbol type) => WithInterfaces(type)
