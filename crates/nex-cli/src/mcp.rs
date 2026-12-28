@@ -4,7 +4,7 @@ use crate::query;
 use nex_core::{
     error::{Error, Result},
     impact::published_impact,
-    status::{status, State},
+    status::{freshness, status, State},
     timing::step,
     workspace::Workspace,
 };
@@ -123,8 +123,10 @@ fn call(workspace: &Workspace, name: &str, args: &Value) -> Result<Value> {
         )?;
         (report, json!(impact))
     } else {
-        let report = status(workspace, &registry)?;
-        let data = if name == "nex_status" {
+        let is_status = name == "nex_status";
+        let check = if is_status { status } else { freshness };
+        let report = check(workspace, &registry)?;
+        let data = if is_status {
             json!(report)
         } else {
             let snapshot = report

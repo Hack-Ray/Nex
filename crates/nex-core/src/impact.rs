@@ -323,7 +323,7 @@ pub fn published_impact(
     base: Option<i64>,
     depth: usize,
 ) -> Result<(crate::status::StatusReport, ImpactReport)> {
-    let status = crate::status::status(workspace, registry)?;
+    let status = crate::status::freshness(workspace, registry)?;
     let latest = status
         .snapshot
         .as_ref()

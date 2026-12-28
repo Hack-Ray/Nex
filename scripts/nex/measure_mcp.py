@@ -67,7 +67,8 @@ class Session:
         self.process.wait()
 
 
-def measure(options, root):
+def measure(options, folder):
+    root = folder / "project"
     Project(root, options.size)
     client = root / "Client"
     git = ["git", "-c", "user.name=measure", "-c", "user.email=measure@localhost", "-c", "core.autocrlf=false"]
@@ -82,7 +83,7 @@ def measure(options, root):
         # Another one starts each time, so that a slow moment does not always hit the same.
         turn = round_ % len(options.nex)
         for program in options.nex[turn:] + options.nex[:turn]:
-            with open(root / f"errors-{round_}-{options.nex.index(program)}.txt", "w+b") as errors:
+            with open(folder / f"errors-{round_}-{options.nex.index(program)}.txt", "w+b") as errors:
                 session = Session(program, client, errors)
                 for name in QUERIES:
                     for number in range(options.queries):
