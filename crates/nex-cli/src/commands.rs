@@ -431,7 +431,10 @@ fn status_text(report: &StatusReport) -> String {
     }];
     for reason in &report.reasons {
         lines.push(match *reason {
-            "settings_changed" => "The sources or bindings changed since the snapshot".into(),
+            "settings_changed" => {
+                "The sources or bindings changed since the snapshot, or the declared SQL calls did"
+                    .into()
+            }
             "analyzer_changed" => "The snapshot was made with other analyzers".into(),
             _ => "The snapshot is from an older nex; what changed since then is not known".into(),
         });

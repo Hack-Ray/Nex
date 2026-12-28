@@ -279,7 +279,8 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
 
     private void Called(InvocationExpressionSyntax node, IMethodSymbol? method, SymbolInfo info, string? name, int line)
     {
-        if (_commands.IsUnknownCall(node, method, info, _owner, line))
+        var isDeclared = _commands.IsDeclared(node, method, info, _owner, line);
+        if (!isDeclared && _commands.IsUnknownCall(node, method, info, _owner, line))
             return;
         if (method is not null)
         {
@@ -290,7 +291,7 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
         {
             _result.Report(_owner, "ambiguous", $"{name} has {info.CandidateSymbols.Length} forms; some types are unknown here", line);
         }
-        else if (name is not null && !Unresolved(name, UnknownReceiver(node.Expression), line))
+        else if (name is not null && !Unresolved(name, UnknownReceiver(node.Expression), line) && !isDeclared)
         {
             _commands.IsUnknownCall(node, method, info, _owner, line, isLast: true);
         }

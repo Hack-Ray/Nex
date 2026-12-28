@@ -75,6 +75,28 @@ pub trait SourceAnalyzer {
     /// itself failed: nothing of the scan is then published. Problems inside a unit
     /// are findings.
     fn analyze(&self, units: &[Unit]) -> Result<Vec<Analysis>>;
+
+    /// Whether [`Self::analyze_with`] uses the calls. Other results do not depend on them.
+    fn reads_sql_calls(&self) -> bool {
+        false
+    }
+
+    /// Like [`Self::analyze`], with methods that people declared to run SQL.
+    fn analyze_with(&self, units: &[Unit], _calls: &[SqlCall]) -> Result<Vec<Analysis>> {
+        self.analyze(units)
+    }
+}
+
+/// Methods of a class that run the SQL in one of their arguments. The settings declare them,
+/// because no source has their code or shows what it does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SqlCall {
+    /// With or without the namespace.
+    pub r#type: String,
+    pub methods: Vec<String>,
+    /// Position in the declaration of the method, from 0.
+    pub sql_argument: u8,
 }
 
 /// A whole file or one SQL fragment.

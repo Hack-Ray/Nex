@@ -19,9 +19,9 @@ internal static class Host
 
     /// <param name="analyze">
     /// Reads the files one by one, or all of them before the first result. It passes every
-    /// result on, from any thread and in any order.
+    /// result on, from any thread and in any order. The second argument has the declared calls.
     /// </param>
-    public static int Run(string name, Served analyzer, Action<IEnumerable<Request>, Action<Result>> analyze)
+    public static int Run(string name, Served analyzer, Action<IEnumerable<Request>, IReadOnlyList<SqlCall>, Action<Result>> analyze)
     {
         var exitCode = 1;
         var thread = new Thread(() =>
@@ -78,7 +78,7 @@ internal static class Host
         thread.Start();
     }
 
-    private static void Talk(Served analyzer, Action<IEnumerable<Request>, Action<Result>> analyze)
+    private static void Talk(Served analyzer, Action<IEnumerable<Request>, IReadOnlyList<SqlCall>, Action<Result>> analyze)
     {
         // Not the console encodings: Windows would use a code page, or add a BOM.
         var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
@@ -133,7 +133,7 @@ internal static class Host
         if (hello.Process is { } nex)
             StopWith(nex);
         var sent = 0;
-        analyze(Files(), result =>
+        analyze(Files(), hello.SqlCalls ?? [], result =>
         {
             Send(result);
             Interlocked.Increment(ref sent);

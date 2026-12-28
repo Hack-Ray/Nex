@@ -2,7 +2,7 @@
 //! README.md. Without that variable these tests fail instead of passing silently.
 
 use nex_analyzers::{csharp, worker::Worker, CSHARP_VARIABLE};
-use nex_core::analysis::{validate, Analysis, SourceAnalyzer, Unit};
+use nex_core::analysis::{validate, Analysis, SourceAnalyzer, SqlCall, Unit};
 use nex_core::contract;
 
 fn worker() -> Worker {
@@ -13,6 +13,10 @@ fn worker() -> Worker {
 
 /// Paths start with the source.
 fn analyze(files: &[(&str, &str)]) -> Vec<Analysis> {
+    analyze_with(files, &[])
+}
+
+fn analyze_with(files: &[(&str, &str)], calls: &[SqlCall]) -> Vec<Analysis> {
     let units: Vec<_> = files
         .iter()
         .map(|(path, text)| {
@@ -27,7 +31,7 @@ fn analyze(files: &[(&str, &str)]) -> Vec<Analysis> {
         })
         .collect();
     let worker = worker();
-    let results = worker.analyze(&units).unwrap();
+    let results = worker.analyze_with(&units, calls).unwrap();
     validate(&worker, &units, &results).unwrap();
     results
 }
@@ -1681,6 +1685,896 @@ fn damaged_libraries_of_a_project_only_affect_its_calls() {
         if unit.file.ends_with(".cs") {
             let own = result.references.iter().any(|r| r.name.contains(".G"));
             assert!(own, "{}: {:?}", unit.file, describe(result));
+        }
+    }
+}
+
+fn declare(r#type: &str, methods: &[&str], sql_argument: u8) -> SqlCall {
+    SqlCall {
+        r#type: r#type.into(),
+        methods: methods.iter().map(|m| (*m).to_owned()).collect(),
+        sql_argument,
+    }
+}
+
+/// What every body gives at line 2, each in a project of its own. `more` is another file.
+fn declared(more: &str, calls: &[SqlCall], cases: &[(&str, &str, &[&str])]) {
+    let files: Vec<_> = (0..)
+        .zip(cases)
+        .map(|(i, (using, body, _))| {
+            let code = format!("{using} class A {{ void M(string p, int id) {{\n{body}\n}} }}")
+                .replace("List<", "System.Collections.Generic.List<");
+            (format!("s{i}"), code)
+        })
+        .collect();
+    let paths: Vec<_> = files
+        .iter()
+        .map(|(s, _)| ["A.cs", "Shop.csproj", "More.cs"].map(|file| format!("{s}/{file}")))
+        .collect();
+    let all: Vec<_> = files
+        .iter()
+        .zip(&paths)
+        .flat_map(|((_, code), [a, b, c])| [(&**a, &**code), (&**b, SHOP.1), (&**c, more)])
+        .collect();
+    let results = analyze_with(&all, calls);
+    for (i, (using, body, expected)) in cases.iter().enumerate() {
+        let found = describe(&results[3 * i]);
+        let found: Vec<_> = found
+            .iter()
+            // A type that is not here stays a gap of its own when other names are unknown too.
+            .filter(|line| !line.contains("? unresolved_call: "))
+            .map(|line| line.replace("2 Shop/A.M(System.String,System.Int32) ", ""))
+            .map(|line| line.replace(&format!("s{i}:"), ""))
+            .collect();
+        assert_eq!(found, *expected, "{using} {body}");
+    }
+}
+
+const SELECT: &str = "sqlserver \"SELECT 1\" [2]";
+const NO_TEXT: &str = "? dynamic_sql: nothing shows the text that RunSql gets";
+const DYNAMIC: &str = "? dynamic_sql: the text of RunSql is not constant";
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_methods_of_a_missing_library_run_sql() {
+    let simple = [declare("DbHelper", &["RunSql", "LoadTable"], 0)];
+    declared(
+        "class Other { public static void RunSql(string s) { } }",
+        &simple,
+        &[
+            ("", "DbHelper.RunSql(\"SELECT 1\");", &[SELECT]),
+            ("", "Data.DbHelper.RunSql(\"SELECT 1\");", &[SELECT]),
+            ("", "global::Data.DbHelper.RunSql(\"SELECT 1\", id);", &[SELECT]),
+            ("", "DbHelper.LoadTable<int>(\"SELECT 1\");", &[SELECT]),
+            ("", "new DbHelper().RunSql(\"SELECT 1\");", &[SELECT]),
+            ("", "DbHelper h = null; h?.RunSql(\"SELECT 1\");", &[SELECT]),
+            ("using H = Data.DbHelper;", "H.RunSql(\"SELECT 1\");", &[SELECT]),
+            ("using static Data.DbHelper;", "RunSql(\"SELECT 1\");", &[SELECT]),
+            ("class B : DbHelper { }", "B.RunSql(\"SELECT 1\");", &[SELECT]),
+            ("", "DbHelper? h = null; h.RunSql(\"SELECT 1\"); h!.RunSql(\"SELECT 1\");", &[SELECT, SELECT]),
+            ("", "DbHelper? h = null; h?.RunSql(\"SELECT 1\");", &[SELECT]),
+            ("", "void F<T>(T h) where T : DbHelper { h.RunSql(\"SELECT 1\"); }", &[SELECT]),
+            // Only a name runs that procedure, which the analyzer for SQL decides.
+            ("", "DbHelper.RunSql(\"dbo.SaveOrder\");", &["sqlserver \"dbo.SaveOrder\" [2]"]),
+            ("", "var s = \"SELECT \" + 1; DbHelper.RunSql(s);", &[SELECT]),
+            // What cannot be known is never silent.
+            ("", "DbHelper.RunSql(p);", &[DYNAMIC]),
+            ("", "DbHelper.RunSql($\"SELECT {id}\");", &[DYNAMIC]),
+            ("", "DbHelper.RunSql(Names.Get());", &[DYNAMIC]),
+            ("", "DbHelper.RunSql(sql: \"SELECT 1\");", &[NO_TEXT]),
+            ("", "DbHelper.RunSql();", &[NO_TEXT]),
+            (
+                "",
+                "DbHelper.RunSql(id, \"SELECT 1\");",
+                &["? unsupported_database_call: RunSql is declared to run SQL, but the declared argument is no text here"],
+            ),
+            (
+                "",
+                "DbHelper.RunSql(id, Names.Get());",
+                &["? unsupported_database_call: RunSql is declared to run SQL, but the declared argument is no text here"],
+            ),
+            ("", "var h = new DbHelper(); h.RunSql(\"SELECT 1\");", &[SELECT]),
+            ("", "foreach (var h in new List<DbHelper>()) h.RunSql(\"SELECT 1\");", &[SELECT]),
+            ("", "List<DbHelper> h = null; h[0].RunSql(\"SELECT 1\");", &[SELECT]),
+            ("", "((DbHelper)p).RunSql(\"SELECT 1\");", &[SELECT]),
+            // Other classes, other methods and other values with that name.
+            ("using DbHelper = Other.Tool;", "DbHelper.RunSql(\"SELECT 1\");", &[]),
+            ("", "Other.RunSql(\"SELECT 1\");", &["CALLS Shop/Other.RunSql(System.String)"]),
+            ("", "Unknown.RunSql(\"SELECT 1\");", &[]),
+            ("", "Unknown.DbHelper2.RunSql(\"SELECT 1\");", &[]),
+            ("", "DbHelper.Other(\"SELECT 1\"); DbHelper.runsql(\"SELECT 1\");", &[]),
+            ("", "void RunSql(string s) { } RunSql(\"SELECT 1\");", &[]),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_namespaces_tell_equal_names_apart() {
+    declared(
+        "",
+        &[declare("Shop.Data.DbHelper", &["RunSql"], 0)],
+        &[
+            (
+                "using Shop.Data;",
+                "DbHelper.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            ("", "Shop.Data.DbHelper.RunSql(\"SELECT 1\");", &[SELECT]),
+            (
+                "",
+                "Shop.Data.DbHelper h = null; h.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            (
+                "using H = Shop.Data.DbHelper;",
+                "H.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            (
+                "using Shop.Data; class B : DbHelper { }",
+                "B.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            (
+                "using D = Shop.Data;",
+                "D.DbHelper.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            (
+                "using D = Shop.Data;",
+                "D::DbHelper.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            (
+                "using D = Shop;",
+                "D.Data.DbHelper.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            (
+                "using D = Shop.Data;",
+                "D.DbHelper h = null; h.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            (
+                "global using D = Shop.Data;",
+                "D.DbHelper.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            (
+                "using Shop.Data; using DbHelper = Other.DbHelper;",
+                "DbHelper.RunSql(\"SELECT 1\"); DbHelper h = null; h.RunSql(\"SELECT 1\");",
+                &[],
+            ),
+            (
+                "using D = Other.Data;",
+                "D.DbHelper.RunSql(\"SELECT 1\");",
+                &[],
+            ),
+            ("using Other.Data;", "DbHelper.RunSql(\"SELECT 1\");", &[]),
+            ("", "DbHelper.RunSql(\"SELECT 1\");", &[]),
+            ("", "Other.Data.DbHelper.RunSql(\"SELECT 1\");", &[]),
+            ("using Shop;", "Data.DbHelper.RunSql(\"SELECT 1\");", &[]),
+            (
+                "using Shop;",
+                "global::Data.DbHelper.RunSql(\"SELECT 1\");",
+                &[],
+            ),
+        ],
+    );
+    // The namespace around the code, and an import for the whole project.
+    let calls = [declare("Shop.Data.DbHelper", &["RunSql"], 0)];
+    let results = analyze_with(
+        &[
+            (
+                "s/A.cs",
+                "namespace Shop.Orders { class A { void M() {\nData.DbHelper.RunSql(\"SELECT 1\");\n} } }",
+            ),
+            ("s/B.cs", "class B { void M() {\nDbHelper.RunSql(\"SELECT 1\");\n} }"),
+            ("s/Usings.cs", "global using Shop.Data;"),
+            SHOP,
+        ],
+        &calls,
+    );
+    let sql = "2 Shop/Shop.Orders.A.M sqlserver \"SELECT 1\" [2]".to_owned();
+    assert!(describe(&results[0]).contains(&sql));
+    let sql = "2 Shop/B.M sqlserver \"SELECT 1\" [2]".to_owned();
+    assert!(describe(&results[1]).contains(&sql));
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_methods_of_the_sources_run_sql_and_are_called() {
+    let helper = "using System.Data.SqlClient;
+namespace Shop.Data {
+public class Base { public void Inherited(string s) { } public virtual void Changed(string s) { } }
+public class DbHelper : Base {
+public static void RunSql(string sql) { }
+public static void RunSql(SqlConnection c, string sql) { }
+public static void RunSql(SqlCommand c) { }
+public static void RunSql(int timeout, string sql = \"\") { }
+public static void Fill(object target, string sql, params object[] values) { }
+public static void Batch(params string[] sql) { }
+public override void Changed(string s) { }
+}
+public class OrderHelper : DbHelper { public override void Changed(string s) { } }
+public interface IWorker { void Do(string s); }
+public class Worker : IWorker { public void Do(string s) { } public void Other(string s) { } }
+public static class Extensions { public static void Go(this SqlConnection c, string sql) { } }
+}
+namespace Other { public class DbHelper { public static void RunSql(string sql) { } } }";
+    let calls = |name: &str| format!("CALLS Shop/Shop.Data.{name}");
+    let run = calls("DbHelper.RunSql(System.String)");
+    let on = calls("DbHelper.RunSql(System.Data.SqlClient.SqlConnection,System.String)");
+    let command = calls("DbHelper.RunSql(System.Data.SqlClient.SqlCommand)");
+    let fill = calls("DbHelper.Fill(System.Object,System.String,System.Object[])");
+    let batch = calls("DbHelper.Batch(System.String[])");
+    let inherited = calls("Base.Inherited(System.String)");
+    let changed = calls("OrderHelper.Changed(System.String)");
+    let go = calls("Extensions.Go(System.Data.SqlClient.SqlConnection,System.String)");
+    let using = "using Shop.Data; using System.Data.SqlClient;";
+    declared(
+        helper,
+        &[
+            declare("Shop.Data.DbHelper", &["RunSql", "Batch", "Inherited", "Changed"], 0),
+            declare("DbHelper", &["Fill"], 1),
+            declare("Extensions", &["Go"], 1),
+            declare("Shop.Data.IWorker", &["Do", "Other"], 0),
+        ],
+        &[
+            (using, "DbHelper.RunSql(\"SELECT 1\");", &[&run, SELECT]),
+            (using, "OrderHelper.RunSql(\"SELECT 1\");", &[&run, SELECT]),
+            (using, "DbHelper.RunSql(sql: \"SELECT 1\");", &[&run, SELECT]),
+            (using, "DbHelper.Fill(sql: \"SELECT 1\", target: p);", &[&fill, SELECT]),
+            (using, "DbHelper.Fill(p, \"SELECT 1\", 1, 2, \"x\");", &[&fill, SELECT]),
+            (using, "DbHelper.Fill(p, p, \"SELECT 1\");", &["? dynamic_sql: the text of Fill is not constant", &fill]),
+            // Only the declared argument of a list counts.
+            (using, "DbHelper.Batch(\"SELECT 1\", \"x\");", &[&batch, SELECT]),
+            (using, "DbHelper.Batch(new[] { \"SELECT 1\" });", &["? dynamic_sql: the text of Batch is not constant", &batch]),
+            (using, "DbHelper.Batch();", &["? dynamic_sql: nothing shows the text that Batch gets", &batch]),
+            // Another form of the method: its command has the text, or another argument.
+            (using, "DbHelper.RunSql(new SqlCommand(\"SELECT 1\"));", &[&command, SELECT]),
+            (
+                using,
+                "DbHelper.RunSql(new SqlConnection(), \"SELECT 1\");",
+                &["? unsupported_database_call: RunSql is declared to run SQL, but the declared argument is no text here", &on],
+            ),
+            (using, "DbHelper h = null; h.Inherited(\"SELECT 1\");", &[&inherited, SELECT]),
+            (using, "Base h = null; h.Inherited(\"SELECT 1\");", &[&inherited]),
+            (using, "OrderHelper h = null; h.Changed(\"SELECT 1\");", &[&changed, SELECT]),
+            (using, "new SqlConnection().Go(\"SELECT 1\");", &[&go, SELECT]),
+            (using, "Extensions.Go(new SqlConnection(), \"SELECT 1\");", &[&go, SELECT]),
+            (using, "Worker w = null; w.Do(\"SELECT 1\");", &["CALLS Shop/Shop.Data.Worker.Do(System.String)", SELECT]),
+            (using, "Worker w = null; w.Other(\"SELECT 1\");", &["CALLS Shop/Shop.Data.Worker.Other(System.String)"]),
+            ("using Other;", "DbHelper.RunSql(\"SELECT 1\");", &["CALLS Shop/Other.DbHelper.RunSql(System.String)"]),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_sql_keeps_its_lines_and_nothing_changes_without_a_declaration() {
+    let files = [
+        (
+            "s/A.cs",
+            "class A { void M() {\nDbHelper.RunSql(\n@\"SELECT Id\nFROM dbo.Orders\nWHERE Id = @Id\", 1);\nDbHelper.ExecuteScalar(\"SELECT 1\");\n} }",
+        ),
+        SHOP,
+    ];
+    let builtin = "6 Shop/A.M ? unsupported_database_call: ExecuteScalar runs SQL in code that is not analyzed";
+    assert_eq!(describe(&analyze(&files)[0]), [builtin]);
+    let other = [declare("Other", &["RunSql", "ExecuteScalar"], 0)];
+    assert_eq!(describe(&analyze_with(&files, &other)[0]), [builtin]);
+    let calls = [declare("DbHelper", &["RunSql", "ExecuteScalar"], 0)];
+    let results = analyze_with(&files, &calls);
+    assert_eq!(
+        describe(&results[0]),
+        [
+            "3 Shop/A.M sqlserver \"SELECT Id\\nFROM dbo.Orders\\nWHERE Id = @Id\" [3, 4, 5]",
+            "6 Shop/A.M sqlserver \"SELECT 1\" [6]",
+        ]
+    );
+    assert_eq!(results[0].fragments[0].parameters, "@name");
+}
+
+/// The name of a missing type means what it means in the file that writes it.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_names_count_where_they_are_written() {
+    let calls = [declare("Shop.Data.DbHelper", &["RunSql"], 0)];
+    let run = "RunSql(\"SELECT 1\");";
+    let member = |using: &str| {
+        format!("{using} class Session {{ public DbHelper Field, Other; public DbHelper Property {{ get; set; }} public static DbHelper Make() => null; public static (DbHelper, int) Pair() => default; public static System.Collections.Generic.List<(DbHelper, int)> Pairs() => null; public static System.Collections.Generic.List<DbHelper> All() => null; public static void Out(out DbHelper h) => h = null; public static System.Func<DbHelper> Lazy() => null; }} class Base : DbHelper {{ protected DbHelper Own; }} interface IBase : DbHelper {{ }}")
+    };
+    let bodies = [
+        format!("new Session().Field.{run}"),
+        format!("Session s = null; s.Property.{run}"),
+        format!("Session s = null; s?.Property.{run}"),
+        format!("Session.Make().{run}"),
+        format!("var h = Session.Make(); h.{run}"),
+        format!("var s = new Session(); var h = s.Other; h.{run}"),
+        format!("Base b = null; b.{run}"),
+        format!("var (h, n) = Session.Pair(); h.{run}"),
+        format!("foreach (var (h, n) in Session.Pairs()) h.{run}"),
+        format!("var all = from h in Session.All() select h.{run}"),
+        format!("var all = from n in new[] {{ 1 }} let h = Session.Make() select h.{run}"),
+        format!("var all = from n in new[] {{ 1 }} join h in Session.All() on n equals 1 select h.{run}"),
+        format!("Session.All().ForEach(h => h.{});", run.trim_end_matches(';')),
+        format!("Session.Out(out var h); h.{run}"),
+        format!("Session.Lazy()().{run}"),
+        format!("IBase b = null; b.{run}"),
+        format!("void F<T>(T b) where T : Base {{ b.{run} }}"),
+    ];
+    let mut cases = Vec::new();
+    for body in &bodies {
+        cases.push(("", "using Shop.Data;", body.clone(), true));
+        cases.push(("using Shop.Data;", "using Other.Data;", body.clone(), false));
+    }
+    let count = cases.len();
+    let mut files = Vec::new();
+    for (i, (own, other, body, _)) in cases.iter().enumerate() {
+        files.push((
+            format!("s{i}/A.cs"),
+            format!("using System.Linq; {own} class A {{ void M() {{\n{body}\n}} }}"),
+        ));
+        files.push((format!("s{i}/Session.cs"), member(other)));
+        files.push((format!("s{i}/Shop.csproj"), SHOP.1.to_owned()));
+    }
+    let single = [
+        // Inherited, without naming the object.
+        (format!("class A : Base {{ void M() {{\n{run}\n}} }}"), "using Shop.Data;", true),
+        (format!("using Shop.Data; class A : Base {{ void M() {{\nOwn.{run}\n}} }}"), "using Other.Data;", false),
+        // The name already belongs to a class of the sources.
+        (format!("using Shop.Data; namespace App {{ class DbHelper : Vendor.Missing {{ }} class A {{ void M() {{\nDbHelper.{run}\n}} }} }}"), "", false),
+        (format!("using DbHelper = Shop.Data.DbHelper; namespace App {{ class DbHelper : Vendor.Missing {{ }} class A {{ void M() {{\nDbHelper.{run}\n}} }} }}"), "", false),
+        // Another block has other directives.
+        (format!("namespace P {{ using Shop.Data; }} namespace Q {{ using Other.Data; class A {{ void M() {{\nDbHelper.{run}\n}} }} }}"), "", false),
+        (format!("namespace P {{ using static Shop.Data.DbHelper; }} namespace Q {{ class A {{ void M() {{\n{run}\n}} }} }}"), "", false),
+        (format!("namespace Q {{ using Shop.Data; class A {{ void M() {{\nDbHelper.{run}\n}} }} }}"), "", true),
+    ];
+    for (i, (code, using, _)) in single.iter().enumerate() {
+        files.push((format!("t{i}/A.cs"), code.clone()));
+        files.push((format!("t{i}/Session.cs"), member(using)));
+        files.push((format!("t{i}/Shop.csproj"), SHOP.1.to_owned()));
+    }
+    let files: Vec<_> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let results = analyze_with(&files, &calls);
+    let expected = cases.iter().map(|c| c.3).chain(single.iter().map(|c| c.2));
+    for (i, is_sql) in expected.enumerate() {
+        let texts: Vec<_> = results[3 * i].fragments.iter().map(|f| &*f.text).collect();
+        let wanted: &[&str] = if is_sql { &["SELECT 1"] } else { &[] };
+        assert_eq!(texts, wanted, "{} {}", i >= count, files[3 * i].1);
+    }
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_text_from_a_value_type_is_a_gap() {
+    declared(
+        "struct Text { public static implicit operator string(Text t) => null; }
+static class Local { public static void RunSql(string s) { } }
+interface IWorker { void Do(string s); } class Worker<T> : IWorker { public virtual void Do(string s) { } }",
+        &[declare("Local", &["RunSql"], 0), declare("IWorker", &["Do"], 0)],
+        &[
+            ("", "void F(Missing? m) => Local.RunSql(m);", &[DYNAMIC, "CALLS Shop/Local.RunSql(System.String)"]),
+            (
+                "",
+                "void F(Text t) => Local.RunSql(t);",
+                &[DYNAMIC, "CALLS Shop/Local.RunSql(System.String)", "CALLS Shop/Text.op_Implicit(Text)~System.String"],
+            ),
+            ("", "Worker<int> w = null; w.Do(\"SELECT 1\");", &["CALLS Shop/Worker`1.Do(System.String)", SELECT]),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_types_use_the_declaration_scope() {
+    let calls = [declare("Shop.Data.FullHelper", &["RunSql"], 0)];
+    let results = analyze_with(
+        &[
+            (
+                "s/Report.cs",
+                "using Shop.Data; class Report { void M(Session s) { s.Db.RunSql(\"SELECT 1\"); new Repo().RunSql(\"SELECT 2\"); } }",
+            ),
+            (
+                "s/Session.cs",
+                "using Other.Data; class Session { public FullHelper Db { get; set; } } class Repo : FullHelper { }",
+            ),
+            (
+                "s/Orders.cs",
+                "class Orders : Base { void M() { Db.RunSql(\"SELECT 3\"); } }",
+            ),
+            (
+                "s/Base.cs",
+                "using Shop.Data; class Base { protected FullHelper Db; }",
+            ),
+            (
+                "s/App.cs",
+                "using Shop.Data; using Vendor.Missing; namespace App { class FullHelper { } class A { void M() { FullHelper.RunSql(\"SELECT 4\"); } } }",
+            ),
+            (
+                "s/Siblings.cs",
+                "namespace P { using Shop.Data; class Z { } } namespace Q { using Other.Data; class A { void M() { FullHelper.RunSql(\"SELECT 5\"); } } }",
+            ),
+            SHOP,
+        ],
+        &calls,
+    );
+    for index in [0, 4, 5] {
+        assert!(
+            results[index].fragments.is_empty(),
+            "{:?}",
+            describe(&results[index])
+        );
+    }
+    assert_eq!(results[2].fragments[0].text, "SELECT 3");
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_converted_and_unknown_nullable_sql_report_dynamic_sql() {
+    let calls = [declare("Local", &["Exec"], 0)];
+    let results = analyze_with(
+        &[
+            (
+                "s/A.cs",
+                "class Local { public static void Exec(string s) { } }
+struct Text { public static implicit operator string(Text t) => \"\"; }
+class A { void M(Missing? m, Text t) {
+    Local.Exec(m);
+    Local.Exec(t);
+} }",
+            ),
+            SHOP,
+        ],
+        &calls,
+    );
+    let lines: Vec<_> = results[0]
+        .findings
+        .iter()
+        .filter(|finding| finding.code == "dynamic_sql")
+        .map(|finding| finding.line)
+        .collect();
+    assert_eq!(lines, [4, 5]);
+}
+
+/// Every way to get a value has the type that the compiler would give it with the library.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_whole_names_mean_what_the_compiler_says() {
+    const SHOP_FILE: &str = "using Shop.Data; ";
+    const OTHER_FILE: &str = "using Other.Data; ";
+    let calls = [declare("Shop.Data.DbHelper", &["RunSql"], 0)];
+    // The first file has `using Shop.Data`. `RUN` is the call.
+    let body = |body: &str| {
+        format!("{SHOP_FILE}class A {{ DbHelper own; void M(object o) {{ {body} }} }}")
+    };
+    let wrap = "static class Wrap { public static DbHelper Old(object h) => null; public static T Get<T>() => default; public static void Out(Shop.Data.DbHelper a, out Other.Data.DbHelper b) => b = null; public static Shop.Data.DbHelper Both(out Other.Data.DbHelper b) { b = null; return null; } public static (Shop.Data.DbHelper n, Other.Data.DbHelper o) Pair() => default; } class Session { public Session(object o) { } public DbHelper Db; }";
+    let other = format!("{OTHER_FILE}{wrap}");
+    let shop = format!("{SHOP_FILE}{wrap}");
+    let more = "class BasePage<T> { protected T Db; } class Runner<T> { public Runner(System.Action<T> a) { } } class Tasks { public static System.Threading.Tasks.Task<Shop.Data.DbHelper> Make() => null; } delegate Shop.Data.DbHelper Maker();";
+    let cases: Vec<(String, &str, bool)> = vec![
+        (body("var h = new DbHelper(); h.RUN"), "", true),
+        (
+            body("var h = new DbHelper(\"x\") { Timeout = 3 }; h.RUN"),
+            "",
+            true,
+        ),
+        (body("new DbHelper().RUN"), "", true),
+        (body("using var h = new DbHelper(); h.RUN"), "", true),
+        (body("using (var h = new DbHelper()) h.RUN"), "", true),
+        (body("(own ??= new DbHelper()).RUN"), "", true),
+        (body("if (o is DbHelper { } h) h.RUN"), "", true),
+        (body("if (own is { } h) h.RUN"), "", true),
+        (body("switch (own) { case var h: h.RUN break; }"), "", true),
+        (body("System.Action<DbHelper> f = h => h.RUN"), "", true),
+        (body("new Runner<DbHelper>(h => h.CALL);"), more, true),
+        (body("Maker make = null; make().RUN"), more, true),
+        (
+            format!("{SHOP_FILE}class A : BasePage<DbHelper> {{ void M() {{ Db.RUN }} }}"),
+            more,
+            true,
+        ),
+        (
+            "class A { async void M() { var h = await Tasks.Make(); h.RUN } }".to_owned(),
+            more,
+            true,
+        ),
+        (
+            format!("{SHOP_FILE}class A : DbHelper {{ void M() {{ base.RUN }} }}"),
+            "",
+            true,
+        ),
+        (
+            format!("{SHOP_FILE}class A : DbHelper {{ void M() {{ RUN }} }}"),
+            "",
+            true,
+        ),
+        (
+            "namespace Shop.Data { class A { void M() { new DbHelper().RUN } } }".to_owned(),
+            "",
+            true,
+        ),
+        // Two classes with the same short name in one expression.
+        (body("Wrap.Old(own).RUN"), &other, false),
+        (body("Wrap.Old((DbHelper)o).RUN"), &other, false),
+        (body("Wrap.Old(new DbHelper()).RUN"), &other, false),
+        (body("Wrap.Old(Wrap.Get<DbHelper>()).RUN"), &other, false),
+        (body("new Session(typeof(DbHelper)).Db.RUN"), &other, false),
+        (body("Wrap.Out(null, out var h); h.RUN"), &other, false),
+        (body("Wrap.Both(out var h); h.RUN"), &other, false),
+        (body("var (n, h) = Wrap.Pair(); h.RUN"), &other, false),
+        (body("var (h, n) = Wrap.Pair(); h.RUN"), &other, true),
+        (
+            body("Wrap.Old((DbHelper)o).RUN").replace(SHOP_FILE, OTHER_FILE),
+            &shop,
+            true,
+        ),
+    ];
+    let mut files = Vec::new();
+    for (i, (code, second, _)) in cases.iter().enumerate() {
+        let code = code
+            .replace("RUN", "RunSql(\"SELECT 1\");")
+            .replace("CALL", "RunSql(\"SELECT 1\")");
+        files.push((format!("s{i}/A.cs"), code));
+        files.push((format!("s{i}/B.cs"), (*second).to_owned()));
+        files.push((format!("s{i}/Shop.csproj"), SHOP.1.to_owned()));
+    }
+    let files: Vec<_> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let results = analyze_with(&files, &calls);
+    for (i, (_, _, is_sql)) in cases.iter().enumerate() {
+        let count = results[3 * i].fragments.len();
+        assert_eq!(count, usize::from(*is_sql), "{}", files[3 * i].1);
+    }
+}
+
+/// The time for a long chain once doubled with every lambda.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_calls_after_a_long_chain_take_no_time() {
+    let steps: String = (0..60)
+        .map(|i| format!("\n.Where(x => x.A{i} == x.B{i})"))
+        .collect();
+    let code =
+        format!("class A {{ void M() {{ var q = Lib.Start(){steps}; q.RunSql(\"SELECT 1\"); }} }}");
+    let start = std::time::Instant::now();
+    let calls = [declare("Shop.Data.DbHelper", &["RunSql"], 0)];
+    let results = analyze_with(&[("s/A.cs", &code), SHOP], &calls);
+    assert!(results[0].fragments.is_empty());
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+/// Declared types that are missing for one project never hide what another name means.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_types_do_not_hide_known_ones() {
+    let project = |references: &[&str]| {
+        let all: String = references
+            .iter()
+            .map(|name| format!("<ProjectReference Include=\"../{name}/{name}.csproj\" />"))
+            .collect();
+        SHOP.1.replace(
+            "</Project>",
+            &format!("<ItemGroup>{all}</ItemGroup></Project>"),
+        )
+    };
+    let calls = [
+        declare("Shop.Data.DbHelper", &["RunSql"], 0),
+        declare("Shop.Outer.Sql", &["Go"], 0),
+    ];
+    let known = "namespace Other.Data { public class DbHelper { public static void RunSql(string s) { } public void Do() { } } }
+namespace Shop { public class Outer { public class Sql { public static void Go(string s) { } } } }";
+    let cases = [
+        // The namespace around the code has the missing class, but this project does not.
+        ("using Other.Data; namespace Shop.Data.Reports { class A { void M() { DbHelper.RUN } } }", false),
+        ("using Other.Data; namespace Shop.Data { class R : DbHelper { void M() { RUN this.RUN } } }", false),
+        ("using Other.Data; namespace Shop.Data { class A { void M<T>(T t) where T : DbHelper { t.RUN } } }", false),
+        ("class A { void M() { Shop.Outer.Sql.Go(\"SELECT 1\"); } }", true),
+        ("using Shop; class A { void M() { Outer.Sql.Go(\"SELECT 1\"); } }", true),
+        ("using Shop.Data; class A { DbHelper h; void M() { h.RUN } }", true),
+    ];
+    let mut files = vec![
+        ("known/Known.cs".to_owned(), known.to_owned()),
+        ("known/known.csproj".to_owned(), project(&[])),
+    ];
+    for (i, (code, _)) in cases.iter().enumerate() {
+        files.push((
+            format!("s{i}/A.cs"),
+            code.replace("RUN", "RunSql(\"SELECT 1\");"),
+        ));
+        files.push((format!("s{i}/s{i}.csproj"), project(&["known"])));
+    }
+    let files: Vec<_> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let results = analyze_with(&files, &calls);
+    for (i, (code, is_sql)) in cases.iter().enumerate() {
+        let count = results[2 + 2 * i].fragments.len();
+        assert_eq!(count, usize::from(*is_sql), "{code}");
+    }
+}
+
+/// An import for the whole project is written in another file.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_calls_with_a_static_import_of_another_file() {
+    let calls = [declare("Shop.Data.DbHelper", &["RunSql"], 0)];
+    let code = "using System.Data.SqlClient; class A { void M(SqlConnection c) { RunSql(\"SELECT 1\"); new SqlCommand(\"SELECT 2\", c); } }";
+    let import =
+        "<ItemGroup><Using Include=\"System.Math\" Static=\"true\" /></ItemGroup></Project>";
+    let generated = SHOP.1.replace("</Project>", import);
+    let results = analyze_with(
+        &[
+            ("a/A.cs", code),
+            ("a/G.cs", "global using static System.Math;"),
+            ("a/a.csproj", SHOP.1),
+            ("b/A.cs", code),
+            ("b/G.cs", "global using static Shop.Data.DbHelper;"),
+            ("b/b.csproj", SHOP.1),
+            ("c/A.cs", code),
+            ("c/c.csproj", &generated),
+        ],
+        &calls,
+    );
+    let texts = |i: usize| -> Vec<_> { results[i].fragments.iter().map(|f| &*f.text).collect() };
+    assert_eq!(texts(0), ["SELECT 2"], "{:?}", results[0].findings);
+    assert_eq!(texts(3), ["SELECT 1", "SELECT 2"]);
+    assert_eq!(texts(6), ["SELECT 2"], "{:?}", results[6].findings);
+}
+
+/// Nothing tells whether a missing type is a class. An interface can be anywhere in a list.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_interfaces_and_derived_classes_with_their_own_forms() {
+    let calls = [declare("Shop.Data.IDb", &["RunSql"], 0)];
+    let known = "class Known { } interface IKnown { void RunSql(int id); } interface IBoth : IKnown, IDb { } class Dao : IDb { public void RunSql(int id) { } } static class Tools { public static void RunSql(this IDb db, int id) { } public static T Same<T>(T value) => value; }";
+    let constraints = [
+        "IDb",
+        "IDb, new()",
+        "class, IDb",
+        "class, IDb, new()",
+        "struct, IDb",
+        "IKnown, IDb",
+        "Known, IDb",
+    ];
+    let mut bodies: Vec<_> = constraints
+        .iter()
+        .map(|all| format!("void M<T>(T value) where T : {all} {{ value.RUN }}"))
+        .collect();
+    bodies.extend(
+        [
+            "void M(IBoth value) { value.RUN }",
+            "void M(Dao value) { value.RUN }",
+            "void M(IDb value) { value.RUN }",
+            "void M(IDb value) { Tools.Same(value).RUN }",
+        ]
+        .map(str::to_owned),
+    );
+    let mut files = Vec::new();
+    for (i, body) in bodies.iter().enumerate() {
+        let body = body.replace("RUN", "RunSql(\"SELECT 1\");");
+        files.push((
+            format!("s{i}/A.cs"),
+            format!("using Shop.Data; {known} class A {{ {body} }}"),
+        ));
+        files.push((format!("s{i}/Shop.csproj"), SHOP.1.to_owned()));
+    }
+    let files: Vec<_> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let results = analyze_with(&files, &calls);
+    for (i, body) in bodies.iter().enumerate() {
+        // Nothing tells whether the method that is here is meant.
+        let is_unclear = ["IKnown, IDb", "IBoth value", "Dao value"]
+            .iter()
+            .any(|own| body.contains(own));
+        assert_eq!(
+            results[2 * i].fragments.len(),
+            usize::from(!is_unclear),
+            "{body}"
+        );
+        if is_unclear {
+            let findings = &results[2 * i].findings;
+            assert!(
+                findings.iter().any(|f| f.code == "unresolved_call"),
+                "{body}: {findings:?}"
+            );
+        }
+    }
+}
+
+/// Each code is a project with `using Shop.Data`. `Vendor` is missing too.
+fn declared_in(calls: &[SqlCall], cases: &[(&str, usize)]) {
+    let files: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (code, _))| {
+            [
+                (format!("s{i}/A.cs"), format!("using Shop.Data; {code}")),
+                (format!("s{i}/Shop.csproj"), SHOP.1.to_owned()),
+            ]
+        })
+        .collect();
+    let files: Vec<_> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let results = analyze_with(&files, calls);
+    for (i, (code, count)) in cases.iter().enumerate() {
+        assert_eq!(results[2 * i].fragments.len(), *count, "{code}");
+    }
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_methods_come_after_those_of_a_derived_class() {
+    let cases = [
+        // It may fit, since nothing tells the type of the second argument.
+        ("class Dao : DbHelper { public void RunSql(string name, object o) { } } class A { void M() { new Dao().RunSql(\"SELECT 1\", Vendor.Make()); } }", 0),
+        ("class Dao : DbHelper { public void RunSql(string name, object o) { } void M() { RunSql(\"SELECT 1\", Vendor.Make()); } }", 0),
+        ("class Dao : DbHelper { public void RunSql<T>(string name, T o) { } void M() { RunSql(\"SELECT 1\", Vendor.Make()); } }", 0),
+        ("class Dao : DbHelper { public void RunSql(string name, params int[] o) { } void M() { RunSql(\"SELECT 1\", 1, Vendor.Make()); } }", 0),
+        ("class Dao : DbHelper { void M() { RunSql(\"SELECT 1\", Vendor.Make()); void RunSql(string name, object o) { } } }", 0),
+        // These hide the others even if they do not fit.
+        ("class Dao : DbHelper { void M() { RunSql(\"SELECT 1\"); void RunSql(int id) { } } }", 0),
+        ("class Dao : DbHelper { class In { void RunSql(int id) { } void M() { RunSql(\"SELECT 1\"); } } }", 0),
+        ("class Dao : DbHelper { public void RunSql(string name, int id, out string error) { error = null; } void M() { RunSql(\"SELECT 1\", Vendor.Id, out var e); } }", 0),
+        ("class Dao : DbHelper { public void RunSql(string name, int id, out string error) { error = null; } void M() { RunSql(\"SELECT 1\", Vendor.Id, out string e); } }", 0),
+        ("class Dao : DbHelper { public void RunSql(System.FormattableString name, int id) { } void M() { RunSql($\"SELECT 1\", Vendor.Id); } }", 0),
+        ("class Scope : Vendor.Base { } class Dao : DbHelper { public void RunSql(string name, System.IDisposable o) { } void M() { RunSql(\"SELECT 1\", new Scope()); } }", 0),
+        ("class Scope : Vendor.Base { } class Dao : DbHelper { public void RunSql(string name, System.Collections.Generic.IEnumerable<System.IDisposable> o) { } void M() { RunSql(\"SELECT 1\", new Scope[0]); } }", 0),
+        ("class Dao : DbHelper { public void RunSql(params System.Collections.Generic.List<string> names) { } void M() { RunSql(\"SELECT 1\", Vendor.Name); } }", 0),
+        // Nobody guesses which one is meant, even if this one cannot fit.
+        ("class Dao : DbHelper { public void RunSql(int id) { } void M() { RunSql(\"SELECT 1\"); } }", 0),
+        ("class Dao : DbHelper { public void RunSql(string name, object o) { } void M() { RunSql(\"SELECT 1\"); } }", 0),
+        ("class Dao : DbHelper { public void RunSql(string name, int id) { } void M() { RunSql(\"SELECT 1\", \"x\"); } }", 0),
+        ("class Dao : DbHelper { public void RunSql(string name, int id) { } void M() { RunSql(\"SELECT 1\", other: 1); } }", 0),
+        ("class Dao : DbHelper { class In { void M() { RunSql(\"SELECT 1\"); } } }", 1),
+        ("class Base<T> : DbHelper { public void RunSql(T id) { } } class A { void M() { new Base<int>().RunSql(\"SELECT 1\"); } }", 0),
+        ("class Dao : DbHelper { private void RunSql(string name) { } } class A { void M() { new Dao().RunSql(\"SELECT 1\"); } }", 0),
+        // The missing base of the inner class comes before the class around it.
+        ("class Outer { static void RunSql(string name) { } class In : DbHelper { void M() { RunSql(\"SELECT 1\"); } } }", 1),
+        ("class Outer { void RunSql(int id) { } class In : DbHelper { void M() { RunSql(\"SELECT 1\"); } } }", 1),
+    ];
+    for name in ["Shop.Data.DbHelper", "DbHelper"] {
+        declared_in(&[declare(name, &["RunSql"], 0)], &cases);
+    }
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_types_in_nullable_constraints_and_in_other_types() {
+    let calls = [
+        declare("Shop.Data.DbHelper", &["RunSql"], 0),
+        declare("Shop.Outer", &["RunSql"], 0),
+        declare("Shop.Outer.Sql", &["RunSql"], 0),
+        declare("Shop.Outer.Deep.Sql", &["RunSql"], 0),
+    ];
+    let run = "RunSql(\"SELECT 1\");";
+    let codes = [
+        format!("class A {{ void M<T>(T t) where T : DbHelper? {{ t.{run} }} }}"),
+        format!("class A {{ void M<T>(T t) where T : class, DbHelper? {{ t.{run} }} }}"),
+        format!("class A {{ void M<T>(T t) where T : Shop.Data.DbHelper? {{ t.{run} }} }}"),
+        format!("class B {{ public virtual void M<T>(T t) where T : class, DbHelper {{ }} }} class A : B {{ public override void M<T>(T t) {{ t.{run} }} }}"),
+        format!("class A {{ void M() {{ Shop.Outer.{run} }} }}"),
+        format!("class A {{ void M() {{ Shop.Outer.Sql.{run} }} }}"),
+        format!("class A {{ void M() {{ Shop.Outer.Deep.Sql.{run} }} }}"),
+        format!("class A {{ void M(Shop.Outer.Sql s) {{ s.{run} }} }}"),
+    ];
+    let cases: Vec<_> = codes.iter().map(|code| (code.as_str(), 1)).collect();
+    declared_in(&calls, &cases);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_methods_of_a_missing_class_that_are_overridden() {
+    let dao = "class Dao : DbHelper { public override void RunSql(string s) { } }";
+    let more = "class Dao : DbHelper { public override void RunSql(string s, object o) { } } class Last : Dao { public override void RunSql(string s, object o) { } }";
+    let codes = [
+        (
+            format!("{dao} class A {{ void M(Dao d) {{ d.RunSql(\"SELECT 1\"); }} }}"),
+            1,
+        ),
+        (
+            format!("{dao} class A : Dao {{ void M() {{ RunSql(\"SELECT 1\"); }} }}"),
+            1,
+        ),
+        (
+            format!("{more} class A {{ void M(Last d) {{ d.RunSql(\"SELECT 1\", 1); }} }}"),
+            1,
+        ),
+        (
+            format!(
+                "{more} class A {{ void M(Last d) {{ d.RunSql(\"SELECT 1\", Vendor.Make()); }} }}"
+            ),
+            1,
+        ),
+        (format!("{dao} class Low : Dao {{ public override void RunSql(string s) {{ }} }} class A {{ void M(Low d) {{ d.RunSql(\"SELECT 1\"); }} }}"), 1),
+        // Not the declared class, and not an override.
+        (
+            format!(
+                "{} class A {{ void M(Dao d) {{ d.RunSql(\"SELECT 1\"); }} }}",
+                dao.replace("DbHelper", "Other.Data.DbHelper")
+            ),
+            0,
+        ),
+        (
+            format!(
+                "{} class A {{ void M(Dao d) {{ d.RunSql(\"SELECT 1\"); }} }}",
+                dao.replace("override", "new")
+            ),
+            0,
+        ),
+    ];
+    let cases: Vec<_> = codes.iter().map(|(code, n)| (code.as_str(), *n)).collect();
+    let calls = [declare("Shop.Data.DbHelper", &["RunSql"], 0)];
+    declared_in(&calls, &cases);
+    declared_in(&[declare("DbHelper", &["RunSql"], 0)], &cases[..5]);
+
+    // A text that is not known is a gap at the call.
+    let code = format!(
+        "using Shop.Data; {dao} class A {{ void M(Dao d, string p) {{\nd.RunSql(p);\n}} }}"
+    );
+    let results = analyze_with(&[("s/A.cs", &code), SHOP], &calls);
+    let gaps: Vec<_> = results[0]
+        .findings
+        .iter()
+        .map(|f| (f.code.as_str(), f.line))
+        .collect();
+    assert_eq!(gaps, [("dynamic_sql", 2)]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_methods_next_to_others_of_a_derived_class_are_gaps() {
+    let over = "public override void RunSql(string s) { }";
+    let call = "class A { void M(Dao d) { d.RunSql(\"SELECT 1\"); } }";
+    let one = |more: &str| format!("class Dao : DbHelper {{ {over} {more} }} {call}");
+    let codes = [
+        one("public void RunSql(string s, int timeout = 30) { }"),
+        one("public void RunSql(string s, params object[] all) { }"),
+        one("public void RunSql(object o) { }"),
+        one("public void RunSql(int id) { }"),
+        format!("class Mid : DbHelper {{ public void RunSql(object o) {{ }} }} class Dao : Mid {{ {over} }} {call}"),
+        format!("class Dao : DbHelper {{ {over} public void RunSql(object o) {{ }} void M() {{ RunSql(\"SELECT 1\"); }} }}"),
+        format!("class Dao : DbHelper {{ public void RunSql(int id) {{ }} }} {call}"),
+        format!("class Dao : DbHelper {{ private void RunSql(string s) {{ }} }} {call}"),
+        format!("class Order {{ }} class Dao : DbHelper {{ public void RunSql(Order o) {{ }} }} {call}"),
+        // Overridden twice, with another form in between.
+        format!("class Mid : DbHelper {{ {over} public void RunSql(string s, int timeout = 30) {{ }} }} class Dao : Mid {{ {over} }} {call}"),
+        format!("class Mid : DbHelper {{ {over} public void RunSql(string s, params object[] all) {{ }} }} class Low : Mid {{ {over} }} class Dao : Low {{ {over} }} {call}"),
+        // The method of the interface does not tell whether the base has one.
+        "using static Tools; static class Tools { public static void RunSql(string s) { } } interface IKnown { void RunSql(string s); } class Dao : DbHelper, IKnown { void IKnown.RunSql(string s) { } void M() { RunSql(\"SELECT 1\"); } }".to_owned(),
+    ];
+    for name in ["Shop.Data.DbHelper", "DbHelper"] {
+        for code in &codes {
+            let code = format!("using Shop.Data; {code}");
+            let results =
+                analyze_with(&[("s/A.cs", &code), SHOP], &[declare(name, &["RunSql"], 0)]);
+            assert!(results[0].fragments.is_empty(), "{code}");
+            let gaps: Vec<_> = results[0]
+                .findings
+                .iter()
+                .map(|f| f.code.as_str())
+                .collect();
+            assert_eq!(gaps, ["unresolved_call"], "{code}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_types_that_are_here_do_not_hide_what_a_call_means() {
+    let tools = "public static class Tools { public static void RunSql(string s) { } }";
+    let call = "void M() { RunSql(\"SELECT 1\"); }";
+    let cases = [
+        // Everything is here.
+        (format!("using static Tools; {tools} namespace Shop.Data {{ public interface IDb {{ void RunSql(string s); }} }} class Rep : Shop.Data.IDb {{ void Shop.Data.IDb.RunSql(string s) {{ }} {call} }}"), 0),
+        (format!("using static Tools; {tools} namespace Shop.Data {{ public class DbHelper {{ private void RunSql(string s) {{ }} }} }} class Dao : Shop.Data.DbHelper {{ {call} }}"), 0),
+        (format!("using static Tools; {tools} namespace Shop.Data {{ public class DbHelper {{ }} }} class Dao : Shop.Data.DbHelper {{ {call} }}"), 0),
+        (format!("namespace Shop.Data {{ public class DbHelper {{ public void RunSql(string s) {{ }} }} }} class Dao : Shop.Data.DbHelper {{ public void RunSql(int id) {{ }} {call} }}"), 1),
+        // The interface is missing.
+        (format!("class Outer {{ static void RunSql(string s) {{ }} class In : Shop.Data.IDb {{ void Shop.Data.IDb.RunSql(string s) {{ }} {call} }} }}"), 0),
+    ];
+    for names in [["Shop.Data.DbHelper", "Shop.Data.IDb"], ["DbHelper", "IDb"]] {
+        let calls = names.map(|name| declare(name, &["RunSql"], 0));
+        for (code, count) in &cases {
+            let results = analyze_with(&[("s/A.cs", code), SHOP], &calls);
+            assert_eq!(results[0].fragments.len(), *count, "{code}");
         }
     }
 }

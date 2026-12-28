@@ -20,13 +20,13 @@ internal static class CSharpAnalyzer
     public static bool IsKnownType(string path) => path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)
         || Array.Exists(OtherTypes, e => path.EndsWith(e, StringComparison.OrdinalIgnoreCase));
 
-    public static IEnumerable<Result> Analyze(IReadOnlyList<Request> requests)
+    public static IEnumerable<Result> Analyze(IReadOnlyList<Request> requests, IReadOnlyList<SqlCall> sqlCalls)
     {
         var files = requests.Select(r => new SourceFile(r)).ToList();
         if (files.Count == 0)
             return [];
         var results = new Results(files);
-        var solution = new Solution(new FileTable(files), results);
+        var solution = new Solution(new FileTable(files), results) { SqlCalls = sqlCalls };
 
         // A file can belong to several projects, so one thread handles all of them.
         var code = solution.Units.SelectMany(u => u.Files.Select(f => (File: f, Unit: u)))

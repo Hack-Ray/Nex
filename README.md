@@ -169,6 +169,20 @@ Unconfirmed:
   - Enterprise Library 的 `GetStoredProcCommand`（含以 `var` 接收命令）、LINQ to SQL 的 `ExecuteCommand` 與 `ExecuteQuery`（含在衍生類別中省略 `this` 的呼叫）、NHibernate 的 `CreateSQLQuery`。未還原套件時，依接收物件的型別（例如 `Database`、`DataContext`、`ISession`）判斷。若型別明確指定其他命名空間（例如 `Other.ISession`），不列為缺口。型別名稱不可得時參考匯入的命名空間與建立物件的工廠，無從辨識時可能漏報。
   - Entity Framework 直接執行 SQL 的方法（`ExecuteSqlRaw`、`ExecuteSqlInterpolated`、`ExecuteSql`、`ExecuteSqlCommand`、`FromSqlRaw`、`FromSqlInterpolated`、`FromSql`、`SqlQuery`、`SqlQueryRaw` 等，含 `Async`）。`FromSql` 與 `SqlQuery` 也是其他套件常用的名稱，因此呼叫對象的型別名稱明顯無關時不列出。
   - 名為 `ExecuteNonQuery`、`ExecuteScalar`、`ExecuteDataset` 等並收到文字的 helper。
+- **自訂的 SQL helper** 專案用自己的方法執行 SQL，而方法來自沒有掃描的 DLL，或 nex 看不出參數會被執行時，在 `.nex/config.toml` 宣告：
+
+  ```toml
+  [[sql_calls]]
+  type = "DbHelper"               # 或完整名稱 "Shop.Data.DbHelper"
+  methods = ["LoadTable", "RunSql"]
+  sql_argument = 0                # 第幾個參數是 SQL，從 0 起算
+  ```
+
+  - 該引數與 `SqlCommand` 的文字以相同方式分析（T-SQL），只有名稱的文字視為執行該程序，內容不固定時列為 `dynamic_sql`。方法在掃描的來源中時，`CALLS` 照常建立。
+  - `sql_argument` 依方法宣告的順序計算，擴充方法的 `this` 參數也算一個。具名引數在看得到方法宣告時會對應到正確的參數，看不到時列為 `dynamic_sql`。`params` 只看指定的那一個引數。
+  - 能解析型別時以型別比對，繼承或覆寫宣告類別的方法，以及實作所宣告介面的方法也算。缺少 DLL 時以程式寫出的型別名稱比對，`type` 是完整名稱時，寫出該名稱的檔案還要有對應的 `using`、別名或命名空間。欄位、回傳型別或基底類別寫在其他檔案時，看的是那個檔案。型別名稱沒有出現在掃描的來源中時無法比對，例如 `Create()` 在 DLL 中的 `Factory.Create().RunSql(…)`。外層類別也在缺少的 DLL 中時，巢狀類別要以完整名稱呼叫，或另外宣告外層類別。基底類別在缺少的 DLL 中，而衍生類別自己也有同名方法（覆寫除外）時，不推測呼叫的是哪一個：能確定是衍生類別的方法就不套用宣告，否則列為 `unresolved_call`。
+  - 多載的 SQL 位置不同時，可以為同一個方法寫多筆宣告。每一筆都套用到所有多載，因此其他文字參數落在宣告的位置時也會視為 SQL。看得出是連線、交易等型別的引數會略過，收到命令時以命令的文字為準。有文字但不在宣告的位置時列為 `unsupported_database_call`。
+  - 改變宣告後 `nex status` 顯示索引過期，下次掃描重新分析 C#。沒有宣告時，設定檔與結果都和以前相同。不認識這個欄位的舊版 nex 會停止並回報設定無效，不會改寫檔案。
 - **資料庫** 支援 `System.Data.SqlClient` 與 `Microsoft.Data.SqlClient`，沒有還原套件也能辨識。其他類別即使叫做 `SqlCommand` 也不算。來源要先用 `nex bind` 綁定資料庫，否則列為候選。
 - **方法識別** 組件名稱加上完整簽章，例如 `Shop.Server:Shop.OrderService.Save(Shop.Order)`。同名方法、多載與不同組件的同名型別都會分開。
 - **跨來源** 呼叫其他來源的方法時，組件名稱與簽章都要相符。兩個來源建置同名組件時列為 `ambiguous`，來源的簽章與使用中的 DLL 不同時列為 `not_found`，不會猜測。
