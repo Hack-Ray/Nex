@@ -31,6 +31,15 @@ fn cli(dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// The text names the workspace and the next command, and says nothing about analyzers.
+fn assert_next_step(out: Output, action: &str) {
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    assert!(lines[0].starts_with(action), "{stdout}");
+    assert_eq!(lines[1], "Next: nex scan");
+}
+
 #[test]
 fn given_worktree_when_initialized_from_child_then_preserve_xscanner() {
     let project = Project::new();
@@ -57,7 +66,9 @@ fn given_worktree_when_initialized_from_child_then_preserve_xscanner() {
 fn given_existing_workspace_when_rerun_from_child_then_keep_settings() {
     let project = Project::new();
     let root = &project.0;
-    assert!(cli(root, &["init"]).status.success());
+    let first = cli(root, &["init"]);
+    assert!(first.status.success());
+    assert_next_step(first, "Initialized ");
     let config = root.join(".nex/config.toml");
     fs::write(&config, "custom = true").unwrap();
     let child = root.join("a/b");
@@ -65,8 +76,13 @@ fn given_existing_workspace_when_rerun_from_child_then_keep_settings() {
 
     let out = cli(&child, &["init"]);
     assert!(out.status.success());
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("Reused") && stdout.contains("unavailable"));
+    assert_next_step(out, "Reused ");
+    let out = cli(&child, &["init", "--json"]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        r#"{"created":false,"analyzers":"unavailable","analyzers_run":0}"#
+    );
     assert!(!child.join(".nex").exists());
     assert_eq!(fs::read_to_string(config).unwrap(), "custom = true");
 }

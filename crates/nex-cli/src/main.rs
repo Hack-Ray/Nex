@@ -89,12 +89,13 @@ fn init(args: &[std::ffi::OsString]) -> ExitCode {
     let json = args.iter().any(|arg| arg == "--json");
     match run(args) {
         Ok(report) => {
-            let status = if report.analyzers_run == 0 {
-                "unavailable"
-            } else {
-                "completed"
-            };
             if json {
+                // `init` analyzes nothing. "unavailable" stays for scripts that read this field.
+                let status = if report.analyzers_run == 0 {
+                    "unavailable"
+                } else {
+                    "completed"
+                };
                 println!(
                     r#"{{"created":{},"analyzers":"{}","analyzers_run":{}}}"#,
                     report.created, status, report.analyzers_run
@@ -107,7 +108,7 @@ fn init(args: &[std::ffi::OsString]) -> ExitCode {
                 };
                 let root = nex_core::plain(&report.root);
                 println!(
-                    "{action} {}\nAnalyzers: {status}",
+                    "{action} {}\nNext: nex scan",
                     printable(&root.display().to_string())
                 );
             }
