@@ -1094,12 +1094,14 @@ impl Scan<'_> {
                 Some(rules) => self.locate(index, origin, rules, &name)?,
                 None => index.code(self.config, &origin.source, &entry.language, r),
             };
+            // Candidates are what `from` may use. Here they would be what may use it.
+            let candidates = |all: Vec<String>| if r.incoming { Vec::new() } else { all };
             match found {
                 Found::One(object) if r.uncertain => {
                     let it = describe(self.config, &object);
                     let shown = name.shown(rules.map_or("", |rules| rules.kind()));
                     let detail = format!("{shown} may be {it} or no object");
-                    let all = vec![object.id()];
+                    let all = candidates(vec![object.id()]);
                     self.unclear(owner(r.from), "ambiguous", detail, all, file, line);
                 }
                 Found::Missing(..) if r.uncertain => {}
@@ -1112,7 +1114,14 @@ impl Scan<'_> {
                 Found::Missing("unknown_package", _) if !unknown.insert((r.from, &r.package)) => {}
                 Found::Missing(code, detail) => self.gap(owner(r.from), code, detail, file, line),
                 Found::Ambiguous(detail, all) => {
-                    self.unclear(owner(r.from), "ambiguous", detail, all, file, line);
+                    self.unclear(
+                        owner(r.from),
+                        "ambiguous",
+                        detail,
+                        candidates(all),
+                        file,
+                        line,
+                    );
                 }
             }
         }
