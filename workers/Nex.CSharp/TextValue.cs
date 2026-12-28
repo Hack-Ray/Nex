@@ -292,7 +292,14 @@ internal sealed class TextValue
     }
 
     /// <summary>Its constant is a number, but a text gets its name.</summary>
-    public static bool IsEnum(ExpressionSyntax expression, SemanticModel model) => model.GetTypeInfo(expression).Type?.TypeKind == TypeKind.Enum;
+    public static bool IsEnum(ExpressionSyntax expression, SemanticModel model)
+    {
+        static bool Is(ITypeSymbol? type) => type is { TypeKind: TypeKind.Enum }
+            || type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T, TypeArguments: [{ TypeKind: TypeKind.Enum }] };
+        // `Kind kind = 0` is allowed.
+        var type = model.GetTypeInfo(expression);
+        return Is(type.Type) || Is(type.ConvertedType);
+    }
 
     private static Part LiteralPart(SyntaxToken token, string value, SourceFile file)
     {

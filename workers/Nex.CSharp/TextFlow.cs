@@ -162,13 +162,14 @@ internal sealed class TextFlow(Solution solution, SourceFile file, SemanticModel
     /// <summary>`string.Format`, also with a culture as the first argument.</summary>
     private Texts? Format(List<ExpressionSyntax> arguments, Func<ExpressionSyntax, Texts> read)
     {
-        // What is not here can be the format as well as a culture.
-        if (arguments.Count > 0 && !arguments[0].IsKind(SyntaxKind.NullLiteralExpression) && model.GetTypeInfo(arguments[0]).Type is null or { TypeKind: TypeKind.Error or TypeKind.Dynamic })
-            return null;
-        if (arguments.Count > 1 && !IsText(model.GetTypeInfo(arguments[0]).Type) && IsText(model.GetTypeInfo(arguments[1]).Type))
+        ITypeSymbol? TypeOf(int i) => i < arguments.Count ? model.GetTypeInfo(arguments[i]).Type : null;
+        if (!IsText(TypeOf(0)))
+        {
+            // What is not here can be the format as well as a culture.
+            if (!IsText(TypeOf(1)) || TypeOf(0) is { TypeKind: TypeKind.Error or TypeKind.Dynamic } || (TypeOf(0) is null && !arguments[0].IsKind(SyntaxKind.NullLiteralExpression)))
+                return null;
             arguments.RemoveAt(0);
-        if (arguments.Count == 0)
-            return null;
+        }
         // A list of values that was made elsewhere.
         var isList = arguments.Count == 2 && model.GetTypeInfo(arguments[1]).Type is null or IArrayTypeSymbol;
         var values = isList ? [] : arguments.Skip(1).Select(read).ToList();
