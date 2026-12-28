@@ -174,7 +174,7 @@ Unconfirmed:
   - Enterprise Library 的 `GetStoredProcCommand`（含以 `var` 接收命令）、LINQ to SQL 的 `ExecuteCommand` 與 `ExecuteQuery`（含在衍生類別中省略 `this` 的呼叫）、NHibernate 的 `CreateSQLQuery`。未還原套件時，依接收物件的型別（例如 `Database`、`DataContext`、`ISession`）判斷。若型別明確指定其他命名空間（例如 `Other.ISession`），不列為缺口。型別名稱不可得時參考匯入的命名空間與建立物件的工廠，無從辨識時可能漏報。
   - Entity Framework 直接執行 SQL 的方法（`ExecuteSqlRaw`、`ExecuteSqlInterpolated`、`ExecuteSql`、`ExecuteSqlCommand`、`FromSqlRaw`、`FromSqlInterpolated`、`FromSql`、`SqlQuery`、`SqlQueryRaw` 等，含 `Async`）。`FromSql` 與 `SqlQuery` 也是其他套件常用的名稱，因此呼叫對象的型別名稱明顯無關時，只有引數像 SQL 才列出。
   - 名為 `ExecuteNonQuery`、`ExecuteScalar`、`ExecuteDataset` 等並收到文字的 helper。
-  - 其他沒有掃描、也沒有宣告的方法，只要有引數可還原成像 SQL 的文字，說明為 `… gets SQL, but its code is not analyzed`。判斷依據是陳述式的開頭與結構，`"Select a file"` 與 `"Update failed"` 不算。只寫程序名稱的文字也不算。方法可能只是記錄文字，確定會執行時請用 `[[sql_calls]]` 宣告。.NET 本身的方法、建構子與委派不列入。
+  - 其他沒有掃描、也沒有宣告的方法，只要有引數可還原成像 SQL 的文字，說明為 `… gets SQL, but its code is not analyzed`。判斷依據是陳述式的開頭與結構，`"Select a file"` 與 `"Update failed"` 不算。只寫程序名稱的文字、省略 `FROM` 又沒有條件的 `DELETE Orders`、少見的開頭（例如 `GRANT`、`BACKUP`），以及只有字首大寫而讀起來像句子的 SQL（例如 `"Delete from Orders"`）也不算。反過來，`"select file from list"` 這類與 SQL 結構相同的句子會列入。方法可能只是記錄文字，確定會執行時請用 `[[sql_calls]]` 宣告。.NET 本身的方法、建構子與委派不列入。
 - **自訂的 SQL helper** 專案用自己的方法執行 SQL，而方法來自沒有掃描的 DLL，或 nex 看不出參數會被執行時，在 `.nex/config.toml` 宣告：
 
   ```toml

@@ -156,10 +156,16 @@ pub struct GapFilter<'a> {
 
 impl GapFilter<'_> {
     /// A value that the snapshot does not know is an error. No gap would look like good news.
-    pub fn gaps<'g>(&self, graph: &'g Graph, config: &Config) -> io::Result<Vec<&'g Gap>> {
+    /// `files` tells the source and path of each scanned file.
+    pub fn gaps<'g, E: From<io::Error>>(
+        &self,
+        graph: &'g Graph,
+        config: &Config,
+        files: impl FnOnce() -> Result<Vec<(String, String)>, E>,
+    ) -> Result<Vec<&'g Gap>, E> {
         let mut gaps: Vec<_> = graph.gaps.iter().collect();
         if let Some(file) = self.file {
-            gaps = in_file(graph, config, file, gaps)?;
+            gaps = in_file(graph, config, file, gaps, files)?;
         }
         if let Some(code) = self.code {
             let codes: BTreeSet<_> = graph.gaps.iter().map(code_of).collect();
@@ -169,7 +175,7 @@ impl GapFilter<'_> {
                     "no gap in the snapshot has the code {code:?}; codes: {}",
                     known.join(", ")
                 );
-                return Err(io::Error::new(io::ErrorKind::NotFound, message));
+                return Err(io::Error::new(io::ErrorKind::NotFound, message).into());
             }
             gaps.retain(|gap| code_of(gap) == code);
         }
@@ -181,32 +187,30 @@ impl GapFilter<'_> {
     }
 }
 
-fn in_file<'g>(
+fn in_file<'g, E: From<io::Error>>(
     graph: &'g Graph,
     config: &Config,
     value: &str,
     gaps: Vec<&'g Gap>,
-) -> io::Result<Vec<&'g Gap>> {
+    files: impl FnOnce() -> Result<Vec<(String, String)>, E>,
+) -> Result<Vec<&'g Gap>, E> {
     let sources: HashMap<_, _> = graph.objects.iter().map(|o| (o.id(), &*o.source)).collect();
     let (source, name) = match split_alias(value) {
         Ok((alias, name)) => (alias.map(|a| config.id_of(a).unwrap_or(a)), name),
         Err(_) => (None, value),
     };
     let name = name.replace('\\', "/");
+    let name = name.strip_prefix("./").unwrap_or(&name);
     let is_meant = |of: Option<&str>, file: &str| {
-        let rest = file.strip_suffix(&*name);
+        let rest = file.strip_suffix(name);
         rest.is_some_and(|rest| rest.is_empty() || rest.ends_with('/'))
             && source.is_none_or(|source| of == Some(source))
     };
-    let files = graph.objects.iter().filter(|o| o.kind == "file");
-    let is_file = files
-        .into_iter()
-        .any(|o| is_meant(Some(&o.source), &o.name));
     let of = |gap: &&Gap| is_meant(sources.get(&gap.from).copied(), &gap.file);
     let gaps: Vec<_> = gaps.into_iter().filter(of).collect();
-    if gaps.is_empty() && !is_file {
+    if gaps.is_empty() && !files()?.iter().any(|(of, file)| is_meant(Some(of), file)) {
         let message = format!("unknown file {value:?}; use [alias::]path or the end of a path");
-        return Err(io::Error::new(io::ErrorKind::NotFound, message));
+        return Err(io::Error::new(io::ErrorKind::NotFound, message).into());
     }
     Ok(gaps)
 }

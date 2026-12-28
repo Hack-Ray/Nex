@@ -382,11 +382,37 @@ fn given_a_new_nested_source_then_published_impact_does_not_claim_a_deletion() {
 }
 
 #[test]
+fn a_scanned_file_without_gaps_is_known() {
+    let p = Project::new("clean");
+    fs::create_dir_all(p.0.join("src")).unwrap();
+    fs::write(p.0.join("src/clean.py"), "def save():\n    pass\n").unwrap();
+    fs::write(p.0.join("empty.py"), "").unwrap();
+    fs::write(p.0.join("notes.txt"), "text").unwrap();
+    p.cli(&["scan"]);
+    // What nobody scanned since then is not known either.
+    fs::write(p.0.join("late.py"), "").unwrap();
+    let files = ["src/clean.py", "clean.py", "local::empty.py"];
+    let unknown = ["notes.txt", "late.py", "ean.py", "other::clean.py"];
+    let calls = files.iter().chain(&unknown);
+    let calls: Vec<_> = calls
+        .map(|file| ("nex_gaps", json!({ "file": file })))
+        .collect();
+    let replies = p.calls(&calls);
+    for (i, reply) in replies.iter().enumerate() {
+        let result = &reply["result"];
+        if i < files.len() {
+            assert_eq!(result["structuredContent"]["data"], json!([]), "{reply}");
+        } else {
+            assert_eq!(result["isError"], true, "{reply}");
+        }
+    }
+}
+
+#[test]
 fn gaps_are_filtered_by_file_code_and_object() {
     let p = Project::new("gaps");
     let submit = Object::code("local", "cs", "method", "Submit");
     let save = Object::code("local", "cs", "method", "Save");
-    let file = |name: &str| Object::code("local", "cs", "file", name);
     let gap = |reference: &str, file: &str, line, candidates: Vec<String>| Gap {
         from: submit.id(),
         reference: reference.into(),
@@ -402,12 +428,7 @@ fn gaps_are_filtered_by_file_code_and_object() {
             gap("ambiguous: Load", "Old/Report.cs", 4, vec![submit.id()]),
         ],
         edges: vec![],
-        objects: vec![
-            submit.clone(),
-            save.clone(),
-            file("Web/Empty.cs"),
-            file("Web/Order.cs"),
-        ],
+        objects: vec![submit.clone(), save.clone()],
     };
     publish(&p.0, &graph, || false).unwrap().unwrap();
     let cases = [
@@ -425,7 +446,7 @@ fn gaps_are_filtered_by_file_code_and_object() {
         ),
         // Everything exists, but no gap has all of it.
         (json!({"object":"Save","code":"dynamic_sql"}), vec![]),
-        (json!({"file":"Web/Empty.cs"}), vec![]),
+        (json!({"file":"./Web/Report.cs"}), vec![3]),
     ];
     let calls: Vec<_> = cases
         .iter()
