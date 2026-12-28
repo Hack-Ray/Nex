@@ -23,6 +23,7 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
     private readonly record struct Event(Holder Holder, int Position, bool IsNew, int? Type);
 
     private readonly Dictionary<SyntaxNode, List<Event>> _events = [];
+    private readonly TextFlow _flow = new(solution, file, model);
 
     // ---- Types ---------------------------------------------------------------------------
 
@@ -118,7 +119,8 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
         Run(text.Expression, holder, node, Database(type), type!.Name, owner);
     }
 
-    private bool IsText(ExpressionSyntax expression) => TextValue.Of(expression, model, file, solution) is not null;
+    private bool IsText(ExpressionSyntax expression) =>
+        TextValue.Of(expression, model, file, solution) is not null || _flow.Of(expression).All.Any(t => t.IsKnown);
 
     /// <summary>`command.CommandText = "..."`, also inside of an object initializer.</summary>
     public void Assigned(AssignmentExpressionSyntax node, int? owner)
@@ -173,15 +175,31 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
     private void Run(ExpressionSyntax expression, Holder holder, SyntaxNode at, string? database, string command, int? owner)
     {
         var line = file.LineAt(expression.SpanStart);
-        if (TextValue.Of(expression, model, file, solution) is not { } value)
+        var types = Types(holder, at);
+        if (TextValue.Of(expression, model, file, solution) is { } value)
+        {
+            Run(value, types, line, database, command, owner);
+            return;
+        }
+        var texts = _flow.Of(expression);
+        if (!texts.All.Any(t => t.IsKnown))
         {
             result.Report(owner, "dynamic_sql", $"the text of {command} is not constant", line);
             return;
         }
+        if (texts.IsCut)
+            result.Report(owner, "dynamic_sql", $"the text of {command} has too many forms; only some are analyzed", line);
+        else if (texts.All.Any(t => !t.IsWhole))
+            result.Report(owner, "dynamic_sql", $"only parts of the text of {command} are constant", line);
+        foreach (var text in texts.All.Where(t => t.IsWhole || (t.IsKnown && !types.Contains(StoredProcedure) && !types.Contains(TableDirect))))
+            Run(text.Broken(), types, line, database, command, owner);
+    }
+
+    private void Run(TextValue value, List<int?> types, int line, string? database, string command, int? owner)
+    {
         var text = value.Text;
         if (string.IsNullOrWhiteSpace(text))
             return;
-        var types = Types(holder, at);
         if (types.Contains(TableDirect))
         {
             result.Report(owner, "unsupported_database_call", $"{command} uses CommandType.TableDirect", line);

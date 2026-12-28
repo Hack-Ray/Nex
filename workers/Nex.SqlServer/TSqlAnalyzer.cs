@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using Nex.Worker;
@@ -44,8 +45,69 @@ internal static partial class TSqlAnalyzer
         };
     }
 
+    /// <summary>Stands for a part that the program around the text did not show.</summary>
+    private const char Hole = '\uFDD0';
+
+    /// <summary>
+    /// What such a part can be: a value or name, a condition, a number, or whole clauses. They
+    /// are tried in this order until the text has no syntax error.
+    /// </summary>
+    private static readonly string[] Forms = [Walker.Unknown, Walker.Unknown + "=1", "0", ""];
+
+    private const int MaxAttempts = 100;
+
+    private static void ParseParts(string text, Walker walker)
+    {
+        var parts = text.Split(Hole);
+        var forms = new int[parts.Length - 1];
+        ParseError? first = null;
+        for (var attempt = 0; attempt < MaxAttempts; attempt++)
+        {
+            var whole = new StringBuilder(parts[0]);
+            var starts = new int[forms.Length];
+            for (var i = 0; i < forms.Length; i++)
+            {
+                starts[i] = whole.Length;
+                whole.Append(Forms[forms[i]]).Append(parts[i + 1]);
+            }
+            using var reader = new StringReader(whole.ToString());
+            var script = new TSql160Parser(initialQuotedIdentifiers: true).Parse(reader, out var errors);
+            if (errors.Count == 0)
+            {
+                walker.HasUnknownStart = Enumerable.Range(0, forms.Length).Any(i => StartsStatement(parts, i));
+                walker.HasUnknownClauses = forms.Any(f => Forms[f] == "")
+                    || script.ScriptTokenStream.Any(t => t.TokenType == TSqlTokenType.Identifier && t.Text.IndexOf(Walker.Unknown, StringComparison.Ordinal) > 0);
+                script.Accept(walker);
+                walker.Hash(script.ScriptTokenStream);
+                return;
+            }
+            var error = errors.MinBy(e => e.Offset)!;
+            first ??= error;
+            // Most likely the last part before the error caused it. The parser can also blame
+            // the start of what a later part does not fit into.
+            bool HasMore(int i) => forms[i] + 1 < Forms.Length
+                // Without its first word, nothing tells what a statement does.
+                && !(Forms[forms[i] + 1] == "" && StartsStatement(parts, i));
+            var at = Array.FindLastIndex(starts, s => s <= error.Offset);
+            if (at < 0 || !HasMore(at))
+                at = Enumerable.Range(at + 1, forms.Length - at - 1).Where(HasMore).Append(-1).First();
+            if (at < 0)
+                break;
+            forms[at]++;
+        }
+        walker.Report("parse_error", $"syntax error {first!.Number}; this SQL input is not analyzed", first.Line);
+    }
+
+    private static bool StartsStatement(string[] parts, int hole) =>
+        parts[hole].AsSpan().TrimEnd() is [] or [.., ';'] && (hole == 0 || parts[hole].Contains(';'));
+
     private static void Parse(string text, Walker walker)
     {
+        if (text.Contains(Hole))
+        {
+            ParseParts(text, walker);
+            return;
+        }
         // Only sqlcmd knows "GO 5". Keep the length, so that positions stay the same.
         text = RepeatedBatch().Replace(text, m => m.Groups[1].Value + new string(' ', m.Groups[2].Length));
         var parser = new TSql160Parser(initialQuotedIdentifiers: true);
@@ -157,6 +219,15 @@ internal static partial class TSqlAnalyzer
 
 internal sealed class Walker(string? database) : TSqlFragmentVisitor
 {
+    /// <summary>What a part of the text that nobody knows is called while it is parsed.</summary>
+    public const string Unknown = "_nex_unknown_";
+
+    /// <summary>A name without a schema may be a common table expression that is not here.</summary>
+    public bool HasUnknownStart { get; set; }
+
+    /// <summary>What an UPDATE or DELETE writes to may be an alias from a clause that is not here.</summary>
+    public bool HasUnknownClauses { get; set; }
+
     private const string DefaultSchema = "dbo";
     private static readonly string[] Tables = ["table", "view", "synonym"];
     private static readonly string[] Functions = ["function", "synonym"];
@@ -201,7 +272,7 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
     public List<Finding> Findings { get; } = [];
 
     public void Report(string code, string detail, int line) =>
-        Findings.Add(new Finding(_owner, code, detail, Math.Max(line, 1)));
+        Findings.Add(new Finding(_owner, code, detail.Replace(Unknown, "…"), Math.Max(line, 1)));
 
     /// <summary>Tell which part of a file belongs to which definition.</summary>
     public void Hash(IList<TSqlParserToken> tokens)
@@ -352,6 +423,8 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
     public override void Visit(UseStatement node)
     {
         _database = Text(node.DatabaseName);
+        if (IsUnknown(_database))
+            _database = null;
         _databaseUnknown = _database is null;
     }
 
@@ -367,7 +440,7 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
     private int? Define(TSqlFragment node, string kind, SchemaObjectName name, string? schema = null, bool partial = false)
     {
         var database = Text(name.DatabaseIdentifier);
-        if (IsTemporary(name) || UnknownDatabase(database, name.StartLine))
+        if (IsTemporary(name) || name.Identifiers.Any(i => IsUnknown(i.Value)) || UnknownDatabase(database, name.StartLine))
             return null;
         Definitions.Add(new Definition(partial ? _owner : null, kind, database ?? _database,
             Schema(name) ?? schema ?? _newSchema, name.BaseIdentifier.Value, name.StartLine, partial));
@@ -416,13 +489,13 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
 
     public override void ExplicitVisit(UpdateSpecification node)
     {
-        Write(node.Target, node.FromClause);
+        Write(node.Target, node.FromClause, canBeAlias: true);
         node.AcceptChildren(this);
     }
 
     public override void ExplicitVisit(DeleteSpecification node)
     {
-        Write(node.Target, node.FromClause);
+        Write(node.Target, node.FromClause, canBeAlias: true);
         node.AcceptChildren(this);
     }
 
@@ -535,7 +608,7 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
     public override void Visit(AdHocTableReference node) =>
         Report("external_data", "OPENDATASOURCE", node.StartLine);
 
-    private void Write(TableReference? target, FromClause? from)
+    private void Write(TableReference? target, FromClause? from, bool canBeAlias = false)
     {
         if (target is null or VariableTableReference)
             return;
@@ -563,7 +636,8 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
         if (Follow(source, _scope) is not { } found)
             Report("ambiguous_target", $"{Join(name)} does not stand for exactly one table", name.StartLine);
         else if (found.Name is { } table)
-            Refer("WRITES", Tables, table, name.StartLine);
+            Refer("WRITES", Tables, table, name.StartLine,
+                canBeAlias && HasUnknownClauses && source == named && name.Identifiers.Count == 1);
     }
 
     /// <summary>The table behind an alias or expression, or null when it is not certain.</summary>
@@ -623,6 +697,10 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
         // Temporary objects live in the session, system objects belong to SQL Server.
         if (name.StartsWith('#') || Same(schema, "sys") || Same(schema, "INFORMATION_SCHEMA"))
             return;
+        // A name with a part that is not known can mean anything.
+        if (IsUnknown(name) || IsUnknown(schema) || IsUnknown(database) || IsUnknown(server))
+            return;
+        uncertain |= HasUnknownStart && schema is null && database is null;
         if (server is not null)
         {
             Report("linked_server", string.Join('.', server, database, schema, name), line);
@@ -659,6 +737,8 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
         && target.Count > 0
         && !Same(target[^1].Value, DefaultSchema)
         && (target.Count > 1 || ((StringLiteral)parameters[0]).Value.IndexOfAny([.. "/.([@<$*:"]) >= 0);
+
+    private static bool IsUnknown(string? name) => name?.Contains(Unknown, StringComparison.Ordinal) ?? false;
 
     private static bool IsTemporary(SchemaObjectName name) => name.BaseIdentifier.Value.StartsWith('#');
 

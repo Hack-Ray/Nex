@@ -273,15 +273,11 @@ fn sql_that_is_not_certain_is_a_gap() {
     let unknown = "unknown_command: CommandText is set on an object of an unknown type";
     let cases = [
         ("new SqlCommand(p, c);", not_constant.to_owned()),
-        ("new SqlCommand(\"dbo.\" + p, c);", not_constant.into()),
-        ("new SqlCommand($\"dbo.{p}\", c);", not_constant.into()),
+        ("new SqlCommand(p + 1, c);", not_constant.into()),
+        ("new SqlCommand($\"{p}, {b}\", c);", not_constant.into()),
         (
-            "var s = \"dbo.a\"; if (b) s = \"dbo.b\"; new SqlCommand(s);",
-            not_constant.into(),
-        ),
-        (
-            "new SqlCommand(b ? \"dbo.a\" : \"dbo.b\", c);",
-            not_constant.into(),
+            "new SqlCommand(\"dbo.\" + p) { CommandType = CommandType.StoredProcedure };",
+            "dynamic_sql: only parts of the text of SqlCommand are constant".into(),
         ),
         (
             "var x = new SqlCommand(); x.CommandText += \"a\";",
@@ -1732,6 +1728,7 @@ fn declared(more: &str, calls: &[SqlCall], cases: &[(&str, &str, &[&str])]) {
 const SELECT: &str = "sqlserver \"SELECT 1\" [2]";
 const NO_TEXT: &str = "? dynamic_sql: nothing shows the text that RunSql gets";
 const DYNAMIC: &str = "? dynamic_sql: the text of RunSql is not constant";
+const PART: &str = "? dynamic_sql: only parts of the text of RunSql are constant";
 
 #[test]
 #[ignore = "needs the .NET worker"]
@@ -1755,7 +1752,7 @@ fn declared_methods_of_a_missing_library_run_sql() {
             ("", "var s = \"SELECT \" + 1; DbHelper.RunSql(s);", &[SELECT]),
             // What cannot be known is never silent.
             ("", "DbHelper.RunSql(p);", &[DYNAMIC]),
-            ("", "DbHelper.RunSql($\"SELECT {id}\");", &[DYNAMIC]),
+            ("", "DbHelper.RunSql($\"SELECT {id}\");", &[PART, "sqlserver \"SELECT \\u{fdd0}\" [2]"]),
             ("", "DbHelper.RunSql(Names.Get());", &[DYNAMIC]),
             ("", "DbHelper.RunSql(sql: \"SELECT 1\");", &[NO_TEXT]),
             ("", "DbHelper.RunSql();", &[NO_TEXT]),
@@ -1920,4 +1917,175 @@ fn declared_sql_keeps_its_lines_and_nothing_changes_without_a_declaration() {
         ]
     );
     assert_eq!(results[0].fragments[0].parameters, "@name");
+}
+
+/// Runs each body as `void M(bool b, string p)` in a project of its own.
+fn sql_of(cases: &[(&str, &[&str])]) {
+    let code: Vec<_> = cases.iter().map(|c| with_connection(c.0)).collect();
+    let paths: Vec<_> = (0..cases.len())
+        .map(|i| (format!("s{i}/A.cs"), format!("s{i}/Shop.csproj")))
+        .collect();
+    let files = paths.iter().zip(&code).flat_map(|((file, project), code)| {
+        [(file.as_str(), code.as_str()), (project.as_str(), SHOP.1)]
+    });
+    let results = analyze(&files.collect::<Vec<_>>());
+    for (i, (body, expected)) in cases.iter().enumerate() {
+        let owner = "Shop/A.M(System.Boolean,System.String) ";
+        let found: Vec<_> = describe(&results[2 * i])
+            .iter()
+            .map(|line| line.replace(owner, "").replace("\\u{fdd0}", "?"))
+            .collect();
+        assert_eq!(found, *expected, "{body}");
+    }
+}
+
+const PARTS: &str = "? dynamic_sql: only parts of the text of SqlCommand are constant";
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn sql_that_a_method_puts_together() {
+    let parts = |line: u32| format!("{line} {PARTS}");
+    let (three, four, five) = (parts(3), parts(4), parts(5));
+    sql_of(&[
+        (
+            "var sql = \"SELECT Id FROM dbo.Orders\";
+sql += \" WHERE Status = 1\";
+new SqlCommand(sql, c);",
+            &["3 sqlserver \"SELECT Id FROM dbo.Orders\\nWHERE Status = 1\" [3, 4]"],
+        ),
+        (
+            "var call = \"EXEC dbo.SaveOrder '\" + p + \"'\";
+new SqlCommand(call, c);",
+            &["3 sqlserver \"EXEC dbo.SaveOrder '?'\" [3]", &four],
+        ),
+        (
+            "var query = string.Format(\"SELECT Id FROM dbo.Orders WHERE Id = {0} AND X = '{{{1}}}'\", p, 5);
+new SqlCommand(query, c);",
+            &["3 sqlserver \"SELECT Id FROM dbo.Orders WHERE Id = ? AND X = '{5}'\" [3]", &four],
+        ),
+        (
+            "new SqlCommand($\"SELECT * FROM dbo.Orders_{p}\", c);",
+            &[&three, "3 sqlserver \"SELECT * FROM dbo.Orders_?\" [3]"],
+        ),
+        // Only what was written before the command.
+        (
+            "string sql; sql = \"SELECT 1\"; new SqlCommand(sql, c); sql = \"SELECT 2\"; new SqlCommand(sql, c);",
+            &["3 sqlserver \"SELECT 1\" [3]", "3 sqlserver \"SELECT 2\" [3]"],
+        ),
+        // Each way through a branch.
+        (
+            "var s = \"SELECT * FROM dbo.a\";
+if (b) s = \"SELECT * FROM dbo.b\";
+new SqlCommand(s, c);",
+            &["3 sqlserver \"SELECT * FROM dbo.a\" [3]", "4 sqlserver \"SELECT * FROM dbo.b\" [4]"],
+        ),
+        (
+            "new SqlCommand(b ? \"dbo.a\" : \"dbo.b\", c);",
+            &["3 sqlserver \"dbo.a\" [3]", "3 sqlserver \"dbo.b\" [3]"],
+        ),
+        (
+            "string s = \"SELECT 1\"; try { s = \"SELECT 2\"; c.Open(); s = \"SELECT 3\"; } catch { new SqlCommand(s, c); }",
+            &[ "3 sqlserver \"SELECT 1\" [3]", "3 sqlserver \"SELECT 2\" [3]", "3 sqlserver \"SELECT 3\" [3]"],
+        ),
+        // What others can change is not known.
+        (
+            "var s = \"SELECT 1\"; Some.Change(ref s); s += \" FROM dbo.a\"; new SqlCommand(s, c);",
+            &["3 ? dynamic_sql: the text of SqlCommand is not constant"],
+        ),
+        (
+            "var s = \"SELECT 1\"; System.Action f = () => s = p; f(); new SqlCommand(s, c);",
+            &["3 ? dynamic_sql: the text of SqlCommand is not constant"],
+        ),
+        (
+            "p += \" FROM dbo.a\"; new SqlCommand(\"SELECT 1\" + p, c);",
+            &[&three, "3 sqlserver \"SELECT 1? FROM dbo.a\" [3]"],
+        ),
+        // Several statements, with the line of each.
+        (
+            "var s = \"DELETE FROM dbo.a; \" +
+  \"DELETE FROM dbo.b WHERE x = \" + p;
+new SqlCommand(s, c);",
+            &["3 sqlserver \"DELETE FROM dbo.a;\\nDELETE FROM dbo.b WHERE x = ?\" [3, 4]", &five],
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn sql_with_too_many_forms_is_a_gap() {
+    let bodies = [
+        "var s = \"SELECT * FROM dbo.a WHERE 1 = 1\"; while (b) s += \" OR x = 1\"; new SqlCommand(s, c);".to_owned(),
+        format!(
+            "var s = \"SELECT * FROM dbo.a WHERE 1 = 1\"; {} new SqlCommand(s, c);",
+            (0..6).map(|i| format!("if (b) s += \" AND x{i} = 1\";")).collect::<String>(),
+        ),
+    ];
+    for body in bodies {
+        let result = &analyze(&[("s/A.cs", &with_connection(&body)), SHOP])[0];
+        assert_eq!(result.fragments.len(), 16, "{body}");
+        let findings: Vec<_> = result
+            .findings
+            .iter()
+            .map(|f| (&*f.code, &*f.detail))
+            .collect();
+        let detail = "the text of SqlCommand has too many forms; only some are analyzed";
+        assert_eq!(findings, [("dynamic_sql", detail)], "{body}");
+    }
+}
+
+/// Every kind of code that can hold a command, also code with names that are unknown.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn sql_is_put_together_in_every_kind_of_code() {
+    let code = "using System; using System.Collections.Generic; using System.Data.SqlClient; using System.Threading.Tasks;
+class B { public B(object o) { } }
+class P(string x) : B(new SqlCommand(\"SELECT 3\" + x)) { }
+class A : B {
+  string x; SqlConnection c;
+  SqlCommand field = new SqlCommand(\"SELECT 6 \" + Get());
+  SqlCommand Auto { get; } = new SqlCommand(\"SELECT 7 \" + Get());
+  SqlCommand Short => new SqlCommand(\"SELECT 8 \" + x, c);
+  SqlCommand Full { get { var s = \"SELECT 9 \"; s += x; return new SqlCommand(s, c); } set { } }
+  Func<string, SqlCommand> lambda = y => { var s = \"SELECT 10 \"; s += y; return new SqlCommand(s); };
+  A(string y) : base(new SqlCommand(\"SELECT 11 \" + y)) { }
+  ~A() { var s = \"SELECT 12 \"; s += x; new SqlCommand(s); }
+  static string Get() => null;
+  public static SqlCommand operator +(A a, A b) => new SqlCommand(\"SELECT 14 \" + a.x);
+  async Task T(int k) { var s = \"SELECT 15 \"; await Task.Yield(); s += k; new SqlCommand(s); }
+  IEnumerable<int> I() { var s = \"SELECT 16 \"; s += x; yield return 1; new SqlCommand(s); }
+  void Local() { void L(string z) { var s = \"SELECT 17 \"; s += z; new SqlCommand(s); } L(x); }
+  void Nested() { Action a = () => { Action b = () => { var s = \"SELECT 18 \"; s += x; new SqlCommand(s); }; }; }
+  void Switch(int k) { string s; switch (k) { case 1: s = \"SELECT 19\"; break; default: s = \"SELECT 190\"; break; } new SqlCommand(s); }
+  void Goto() { var s = \"SELECT 20 \"; if (x == null) goto end; s += x; end: new SqlCommand(s); }
+  void Using() { var s = \"SELECT 21 \"; s += x; using (var d = new SqlCommand(s, c)) { } lock (c) { } }
+  void Broken() { var s = \"SELECT 22 \"; s += Missing.Thing(); s += new Nothing(); new SqlCommand(s); }
+  void Out() { string s; if (Try(out s)) new SqlCommand(\"SELECT 23 \" + s); }
+  bool Try(out string s) { s = \"\"; return new SqlCommand(\"SELECT 24 \" + x) != null; }
+  void Pattern(object o) { if (o is string s) { new SqlCommand(\"SELECT 25 \" + s); } }
+  void Each() { foreach (var s in new[] { x }) { new SqlCommand(\"SELECT 26 \" + s); } }
+  void Default(string s = \"SELECT 27\") { new SqlCommand(s); }
+}
+";
+    let top = "using System.Data.SqlClient;
+var s = \"SELECT 2 \"; s += args[0]; new SqlCommand(s);
+void F(string z) { var t = \"SELECT 3 \"; t += z; new SqlCommand(t); }
+";
+    let results = analyze(&[
+        ("s/A.cs", code),
+        SHOP,
+        ("t/P.cs", top),
+        ("t/T.csproj", SHOP.1),
+    ]);
+    let found = |result: &Analysis| -> Vec<u32> {
+        assert!(result.findings.iter().all(|f| f.code != "analysis_failed"));
+        let mut lines: Vec<_> = result.fragments.iter().map(|f| f.lines[0]).collect();
+        lines.sort_unstable();
+        lines.dedup();
+        lines
+    };
+    let expected = [
+        3, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+    ];
+    assert_eq!(found(&results[0]), expected, "{:?}", results[0].findings);
+    assert_eq!(found(&results[2]), [2, 3]);
 }

@@ -881,3 +881,35 @@ fn given_one_of_several_jobs_fails_then_the_worker_never_finishes() {
     let output = String::from_utf8(out.stdout).unwrap();
     assert!(!output.contains(r#""type":"end""#), "{output}");
 }
+
+/// U+FDD0 stands for a part of the text that the program does not show.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn text_with_unknown_parts_keeps_the_names_that_are_written() {
+    expect(&[
+        // Values, conditions, numbers and whole clauses.
+        ("SELECT * FROM Orders WHERE Id = \u{fdd0} AND Name LIKE '%\u{fdd0}%'", &["1 - READS Orders"]),
+        ("SELECT TOP \u{fdd0} * FROM Orders WHERE \u{fdd0}", &["1 - READS Orders"]),
+        ("SELECT * FROM Orders WHERE 1 = 1 \u{fdd0}", &["1 - READS Orders"]),
+        ("SELECT \u{fdd0} FROM dbo.a WHERE x IN (\u{fdd0}) ORDER BY \u{fdd0}", &["1 - READS dbo.a"]),
+        ("EXEC dbo.SaveOrder '\u{fdd0}', \u{fdd0}", &["1 - EXECUTES dbo.SaveOrder"]),
+        ("INSERT dbo.a VALUES (\u{fdd0});\nDELETE dbo.b WHERE i = \u{fdd0}", &["1 - WRITES dbo.a", "2 - WRITES dbo.b"]),
+        // Names with such a part are no names.
+        ("SELECT * FROM dbo.Orders_\u{fdd0}", &[]),
+        ("SELECT * FROM dbo.Orders\u{fdd0}", &[]),
+        ("SELECT * FROM [dbo].[\u{fdd0}Orders] JOIN dbo.b ON 1 = 1", &["1 - READS dbo.b"]),
+        ("SELECT * FROM \u{fdd0}.Orders", &[]),
+        ("SELECT * FROM \u{fdd0}.dbo.Orders", &[]),
+        ("EXEC \u{fdd0} 1", &[]),
+        ("CREATE TABLE dbo.\u{fdd0} (i int REFERENCES dbo.b(i))", &["1 - REFERENCES dbo.b"]),
+        // The other clause can say what `o` is, and the first part what `c` is.
+        ("UPDATE o SET x = 1 \u{fdd0}", &["1 - maybe WRITES o"]),
+        ("UPDATE dbo.o SET x = 1 \u{fdd0}", &["1 - WRITES dbo.o"]),
+        ("\u{fdd0} SELECT * FROM c JOIN dbo.d ON 1 = 1", &["1 - READS dbo.d", "1 - maybe READS c"]),
+        // The current database is not the one of the source.
+        ("USE \u{fdd0}; SELECT * FROM dbo.a", &["1 - ? unknown_database: the current database is unknown after a skipped batch with USE"]),
+        // No form makes this valid.
+        ("SELECT * FROM dbo.a\nWHERE ) \u{fdd0}", &["2 - ? parse_error: syntax error 46010; this SQL input is not analyzed"]),
+        ("\u{fdd0} dbo.a SET x = 1", &["1 - ? parse_error: syntax error 46010; this SQL input is not analyzed"]),
+    ]);
+}
