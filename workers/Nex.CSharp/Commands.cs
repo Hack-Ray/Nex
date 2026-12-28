@@ -402,6 +402,26 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
         return true;
     }
 
+    /// <summary>
+    /// Whether a method that is neither here nor declared gets a text that looks like SQL. It
+    /// may also only log the text, so the report says no more than that.
+    /// </summary>
+    /// <param name="canBeScanned">Whether the call can mean a method of the sources.</param>
+    public bool GetsSql(InvocationExpressionSyntax node, IMethodSymbol? method, SymbolInfo info, bool canBeScanned, int? owner, int line)
+    {
+        bool IsKnown(ISymbol symbol) => Members.IsPlatform(symbol.ContainingAssembly) || IsScanned(symbol);
+        if (method is not null ? IsKnown(method) : canBeScanned || info.CandidateSymbols.Any(IsKnown))
+            return false;
+        if (!node.ArgumentList.Arguments.Any(a => (IsString(a.Expression) || IsUnknown(a.Expression)) && IsSql(a.Expression)))
+            return false;
+        result.Report(owner, "unsupported_database_call", $"{method?.Name ?? NameOf(node.Expression) ?? "a method"} gets SQL, but its code is not analyzed", line);
+        return true;
+    }
+
+    private bool IsSql(ExpressionSyntax expression) => TextValue.Of(expression, model, file, solution) is { } value
+        ? SqlText.Is(value.Text)
+        : _flow.Of(expression).All.Any(t => SqlText.Is(t.Text));
+
     private void Unsupported(string name, int? owner, int line) =>
         result.Report(owner, "unsupported_database_call", $"{name} runs SQL in code that is not analyzed", line);
 

@@ -103,9 +103,9 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "nex_gaps",
-        description: "List unresolved references in the snapshot",
+        description: "List unresolved references in the snapshot. Filters: file (path or its end), code (such as dynamic_sql), object (what the reference may mean); all given ones must match",
         required: &[],
-        optional: &[],
+        optional: &["file", "code", "object"],
     },
 ];
 
@@ -192,15 +192,20 @@ fn graph_query(
                 })
                 .collect()
         }
-        "nex_gaps" => graph
-            .gaps
-            .iter()
-            .map(|gap| {
+        "nex_gaps" => {
+            let filter = query::GapFilter {
+                file: args["file"].as_str(),
+                code: args["code"].as_str(),
+                object: args["object"].as_str(),
+            };
+            let gaps = filter.gaps(graph, &workspace.config()?)?;
+            let row = |gap: &nex_core::Gap| {
                 json!({
                     "from": gap.from, "reference": gap.reference, "file": gap.file, "line": gap.line
                 })
-            })
-            .collect(),
+            };
+            gaps.into_iter().map(row).collect()
+        }
         _ => {
             let (names, default) = match name {
                 "nex_deps" | "nex_refs" => (vec![text("object")], 1),

@@ -380,3 +380,96 @@ fn given_a_new_nested_source_then_published_impact_does_not_claim_a_deletion() {
     assert_eq!(stale["stale"], true);
     assert_eq!(&stale["data"], impact);
 }
+
+#[test]
+fn gaps_are_filtered_by_file_code_and_object() {
+    let p = Project::new("gaps");
+    let submit = Object::code("local", "cs", "method", "Submit");
+    let save = Object::code("local", "cs", "method", "Save");
+    let file = |name: &str| Object::code("local", "cs", "file", name);
+    let gap = |reference: &str, file: &str, line, candidates: Vec<String>| Gap {
+        from: submit.id(),
+        reference: reference.into(),
+        file: file.into(),
+        line,
+        candidates,
+    };
+    let graph = Graph {
+        gaps: vec![
+            gap("ambiguous: Save", "Web/Order.cs", 1, vec![save.id()]),
+            gap("dynamic_sql: Save", "Web/Order.cs", 2, vec![]),
+            gap("ambiguous: Save", "Web/Report.cs", 3, vec![save.id()]),
+            gap("ambiguous: Load", "Old/Report.cs", 4, vec![submit.id()]),
+        ],
+        edges: vec![],
+        objects: vec![
+            submit.clone(),
+            save.clone(),
+            file("Web/Empty.cs"),
+            file("Web/Order.cs"),
+        ],
+    };
+    publish(&p.0, &graph, || false).unwrap().unwrap();
+    let cases = [
+        (json!({}), vec![1, 2, 3, 4]),
+        (json!({"file":"Web/Order.cs"}), vec![1, 2]),
+        (json!({"file":"Report.cs"}), vec![3, 4]),
+        (json!({"file":"Web\\Report.cs"}), vec![3]),
+        (json!({"file":"local::Order.cs"}), vec![1, 2]),
+        (json!({"code":"dynamic_sql"}), vec![2]),
+        (json!({"object":"Save"}), vec![1, 3]),
+        (json!({"object":save.id()}), vec![1, 3]),
+        (
+            json!({"object":"Save","file":"Web/Report.cs","code":"ambiguous"}),
+            vec![3],
+        ),
+        // Everything exists, but no gap has all of it.
+        (json!({"object":"Save","code":"dynamic_sql"}), vec![]),
+        (json!({"file":"Web/Empty.cs"}), vec![]),
+    ];
+    let calls: Vec<_> = cases
+        .iter()
+        .map(|(args, _)| ("nex_gaps", args.clone()))
+        .collect();
+    let replies = p.calls(&calls);
+    for ((args, expected), reply) in cases.iter().zip(&replies) {
+        let rows = reply["result"]["structuredContent"]["data"]
+            .as_array()
+            .unwrap();
+        let mut lines: Vec<_> = rows
+            .iter()
+            .map(|row| row["line"].as_u64().unwrap())
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, *expected, "{args}");
+        assert!(rows.iter().all(|row| row.as_object().unwrap().len() == 4));
+    }
+
+    let unknown = [
+        (json!({"file":"rder.cs"}), "unknown file"),
+        (json!({"file":"other::Order.cs"}), "unknown file"),
+        (json!({"code":"dynamic"}), "codes: ambiguous, dynamic_sql"),
+        (json!({"object":"Missing"}), "unknown object"),
+        (
+            json!({"object":"Missing","file":"Web/Order.cs"}),
+            "unknown object",
+        ),
+    ];
+    let calls: Vec<_> = unknown
+        .iter()
+        .map(|(args, _)| ("nex_gaps", args.clone()))
+        .collect();
+    for ((args, message), reply) in unknown.iter().zip(p.calls(&calls)) {
+        assert_eq!(reply["result"]["isError"], true, "{args}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(message), "{args}: {text}");
+    }
+    let wrong = [json!({"file":""}), json!({"code":7}), json!({"line":7})];
+    let calls: Vec<_> = wrong
+        .iter()
+        .map(|args| ("nex_gaps", args.clone()))
+        .collect();
+    for reply in p.calls(&calls) {
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+}

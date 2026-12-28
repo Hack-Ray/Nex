@@ -1230,7 +1230,7 @@ fn sql_that_packages_run_is_a_gap() {
     ];
     let own = [
         // Names that are used for other things, and commands with no text.
-        "SqlParser.FromSql(\"SELECT 1\"); SqlParser x = null; x.FromSql(\"SELECT 1\"); x.SqlQuery(p);",
+        "SqlParser.FromSql(\"a\"); SqlParser x = null; x.FromSql(\"a\"); x.SqlQuery(p);",
         "var x = Some.Thing(); x.ExecuteNonQuery(); x.ExecuteReader(CommandBehavior.CloseConnection); x.FromSqlRaw();",
         "var x = Some.Thing(); x.ExecuteReaderAsync(Some.Token);",
         "Order o = null; o.FromSql(\"a\"); \"a\".ExecuteSql(\"b\"); var x = nameof(db.Database.ExecuteSqlRaw);",
@@ -1725,6 +1725,9 @@ fn declared(more: &str, calls: &[SqlCall], cases: &[(&str, &str, &[&str])]) {
     }
 }
 
+/// Not declared, but the text shows that it is SQL.
+const UNDECLARED: &str =
+    "? unsupported_database_call: RunSql gets SQL, but its code is not analyzed";
 const SELECT: &str = "sqlserver \"SELECT 1\" [2]";
 const NO_TEXT: &str = "? dynamic_sql: nothing shows the text that RunSql gets";
 const DYNAMIC: &str = "? dynamic_sql: the text of RunSql is not constant";
@@ -1763,9 +1766,10 @@ fn declared_methods_of_a_missing_library_run_sql() {
             ),
             // Other classes, other methods and other values with that name.
             ("", "Other.RunSql(\"SELECT 1\");", &["CALLS Shop/Other.RunSql(System.String)"]),
-            ("", "Unknown.RunSql(\"SELECT 1\");", &[]),
+            ("", "Unknown.RunSql(\"SELECT 1\");", &[UNDECLARED]),
+            // `Other` has that method too, so this one is an `unresolved_call`.
             ("", "Unknown.DbHelper2.RunSql(\"SELECT 1\");", &[]),
-            ("", "DbHelper.Other(\"SELECT 1\"); DbHelper.runsql(\"SELECT 1\");", &[]),
+            ("", "DbHelper.Other(p); DbHelper.runsql(p);", &[]),
             ("", "void RunSql(string s) { } RunSql(\"SELECT 1\");", &[]),
         ],
     );
@@ -1799,13 +1803,21 @@ fn declared_namespaces_tell_equal_names_apart() {
                 "B.RunSql(\"SELECT 1\");",
                 &[SELECT],
             ),
-            ("using Other.Data;", "DbHelper.RunSql(\"SELECT 1\");", &[]),
-            ("", "DbHelper.RunSql(\"SELECT 1\");", &[]),
-            ("", "Other.Data.DbHelper.RunSql(\"SELECT 1\");", &[]),
+            (
+                "using Other.Data;",
+                "DbHelper.RunSql(\"SELECT 1\");",
+                &[UNDECLARED],
+            ),
+            ("", "DbHelper.RunSql(\"SELECT 1\");", &[UNDECLARED]),
+            (
+                "",
+                "Other.Data.DbHelper.RunSql(\"SELECT 1\");",
+                &[UNDECLARED],
+            ),
             (
                 "using Shop;",
                 "global::Data.DbHelper.RunSql(\"SELECT 1\");",
-                &[],
+                &[UNDECLARED],
             ),
         ],
     );
@@ -1904,9 +1916,11 @@ fn declared_sql_keeps_its_lines_and_nothing_changes_without_a_declaration() {
         SHOP,
     ];
     let builtin = "6 Shop/A.M ? unsupported_database_call: ExecuteScalar runs SQL in code that is not analyzed";
-    assert_eq!(describe(&analyze(&files)[0]), [builtin]);
+    let gap =
+        "2 Shop/A.M ? unsupported_database_call: RunSql gets SQL, but its code is not analyzed";
+    assert_eq!(describe(&analyze(&files)[0]), [gap, builtin]);
     let other = [declare("Other", &["RunSql", "ExecuteScalar"], 0)];
-    assert_eq!(describe(&analyze_with(&files, &other)[0]), [builtin]);
+    assert_eq!(describe(&analyze_with(&files, &other)[0]), [gap, builtin]);
     let calls = [declare("DbHelper", &["RunSql", "ExecuteScalar"], 0)];
     let results = analyze_with(&files, &calls);
     assert_eq!(
@@ -2088,4 +2102,116 @@ void F(string z) { var t = \"SELECT 3 \"; t += z; new SqlCommand(t); }
     ];
     assert_eq!(found(&results[0]), expected, "{:?}", results[0].findings);
     assert_eq!(found(&results[2]), [2, 3]);
+}
+
+/// `Lib` is not in the sources.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn sql_for_a_method_that_is_not_here_is_a_gap() {
+    let gap = "3 Shop/A.M(System.Boolean,System.String) ? unsupported_database_call: Run gets SQL, but its code is not analyzed";
+    let sql = [
+        "SELECT Id FROM dbo.Orders",
+        "select id from orders",
+        "Select Id From Orders",
+        "Select * from Orders",
+        "SELECT a FROM dbo.x a WHERE a.i = 1",
+        "SELECT 1",
+        "SELECT @@VERSION",
+        "SELECT dbo.Total(1)",
+        " /* why */ -- how\\n (SELECT TOP 5 Id FROM Orders)",
+        "SELECT Id FROM Orders WHERE Name = 'select the item'",
+        "INSERT INTO Orders (Id) VALUES (1)",
+        "INSERT Orders SELECT 1",
+        "UPDATE Orders SET Id = 1",
+        "DELETE FROM Orders",
+        "DELETE o FROM dbo.Orders o",
+        "DELETE Orders WHERE Id = 1",
+        "MERGE INTO Orders o USING x ON o.i = x.i WHEN MATCHED THEN DELETE;",
+        "WITH c AS (SELECT 1 x) SELECT * FROM c",
+        "EXEC SaveOrder 1",
+        "EXEC (@sql)",
+        "CREATE TABLE #t (i int)",
+        "DROP PROCEDURE dbo.SaveOrder",
+        "TRUNCATE TABLE Orders",
+        "DECLARE @i int = 1; SELECT @i",
+        "SET NOCOUNT ON; DELETE FROM Orders",
+        "IF EXISTS (SELECT 1) SELECT 2",
+    ];
+    let text = [
+        "Select a file",
+        "Select a file from the list",
+        "Select an order from the list",
+        "select a file from the list",
+        "Select file from list",
+        "Select (optional)",
+        "Update failed",
+        "Update the set of files = done",
+        "Update settings",
+        "Delete failed",
+        "Delete file from server",
+        "Insert card (required)",
+        "Insert into slot",
+        "Create table failed",
+        "Drop table failed",
+        "Execute failed",
+        "With as much as possible",
+        "Set value = 1",
+        "Merge failed",
+        "Begin",
+        "If exists",
+        "SELECT",
+        "selected from dbo.Orders",
+        "Please SELECT Id FROM dbo.Orders",
+        "dbo.SaveOrder",
+        "",
+    ];
+    let quoted = |text: &str| format!("Lib.Run(\"{text}\");");
+    let calls = sql.iter().map(|t| (quoted(t), true));
+    let calls = calls.chain(text.iter().map(|t| (quoted(t), false)));
+    let one = "SELECT Id FROM dbo.Orders";
+    let others = [
+        (format!("Lib.Run(1, name: \"{one}\");"), true),
+        (
+            format!("var s = \"{one}\"; s += \" WHERE Id = \" + p; Lib.Run(s);"),
+            true,
+        ),
+        (format!("Lib.Run($\"{one}{{p}}\");"), true),
+        (format!("Some.Factory.Create().Run(\"{one}\");"), true),
+        (format!("Lib.Instance?.Run(\"{one}\");"), true),
+        ("Lib.Run(p);".into(), false),
+        (format!("System.Console.WriteLine(\"{one}\");"), false),
+        (format!("string.Format(\"{one} {{0}}\", p).Trim();"), false),
+        (
+            format!("System.Console.WriteLine(\"{one}\", new Missing());"),
+            false,
+        ),
+        (format!("Own(\"{one}\");"), false),
+        (format!("Own(\"{one}\", new Missing());"), false),
+        (
+            format!("System.Action<string> f = null; f(\"{one}\");"),
+            false,
+        ),
+        (format!("_ = nameof(System.String) + \"{one}\";"), false),
+    ];
+    let cases: Vec<_> = calls.chain(others).collect();
+    let code = |body: &str| {
+        with_connection(body).replace(
+            "SqlConnection c;",
+            "SqlConnection c; void Own(string s, int i = 0) { }",
+        )
+    };
+    let code: Vec<_> = cases.iter().map(|(body, _)| code(body)).collect();
+    let paths: Vec<_> = (0..cases.len())
+        .map(|i| (format!("s{i}/A.cs"), format!("s{i}/Shop.csproj")))
+        .collect();
+    let files = paths.iter().zip(&code).flat_map(|((file, project), code)| {
+        [(file.as_str(), code.as_str()), (project.as_str(), SHOP.1)]
+    });
+    let results = analyze(&files.collect::<Vec<_>>());
+    for (i, (body, is_gap)) in cases.iter().enumerate() {
+        let mut found = describe(&results[2 * i]);
+        found.retain(|line| line.contains("unsupported_database_call"));
+        let expected: &[&str] = if *is_gap { &[gap] } else { &[] };
+        assert_eq!(found, expected, "{body}");
+    }
 }
