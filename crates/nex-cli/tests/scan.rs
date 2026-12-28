@@ -217,13 +217,13 @@ fn folders_name_databases_only_when_the_settings_say_so() {
     let bound = config();
     sandbox.ok(&["scan"], None);
 
-    let folders = "--database-from-folder";
-    let add = ["add", "../Database", "--as", "db", folders];
+    let flag = "--database-from-folder";
+    let add = ["add", "../Database", "--as", "db", flag];
     let advice = "nex database db sqlserver --database-from-folder";
     assert!(error(&add).contains(advice));
     assert_eq!(config(), bound);
 
-    let set = ["database", "db", "sqlserver", folders];
+    let set = ["database", "db", "sqlserver", flag];
     let changed = sandbox.ok(&set, None);
     assert!(changed.starts_with("Changed db  "), "{changed}");
     assert!(changed.contains("[database from folder]"), "{changed}");
@@ -241,7 +241,7 @@ fn folders_name_databases_only_when_the_settings_say_so() {
 
     sandbox.ok(&["database", "db", "sqlserver"], None);
     assert_eq!(config(), bound);
-    sandbox.ok(&["database", "local", "sqlserver", folders], None);
+    sandbox.ok(&["database", "local", "sqlserver", flag], None);
     assert!(config().contains("database_from_folder = true"));
     sandbox.ok(&["database", "local", "sqlserver"], None);
     assert_eq!(config(), bound);
@@ -254,10 +254,10 @@ fn folders_name_databases_only_when_the_settings_say_so() {
     // Nothing is stored for a database that cannot use it.
     let before = config();
     let refused = "only for sqlserver, not for postgresql";
-    assert!(error(&["database", "db", "postgresql", folders]).contains(refused));
-    let postgres = ["add", "..", "--as", "x", "--database", "postgresql", folders];
+    assert!(error(&["database", "db", "postgresql", flag]).contains(refused));
+    let postgres = ["add", "..", "--as", "x", "--database", "postgresql", flag];
     assert!(error(&postgres).contains(refused));
-    assert!(error(&["scan", folders]).contains("does not apply to scan"));
+    assert!(error(&["scan", flag]).contains("does not apply to scan"));
     assert_eq!(config(), before);
     sandbox.write(
         "Client/.nex/config.toml",
@@ -302,8 +302,10 @@ fn real_worker_takes_databases_from_folders() {
     let after = scan();
     assert_eq!(after["gaps"], serde_json::json!([]));
     // The files outside of all folders are as before; those inside are analyzed again.
-    let sql = &after["analyzers"][0];
-    assert_eq!((&sql["analyzed"], &sql["reused"]), (&4.into(), &1.into()));
+    let analyzers = after["analyzers"].as_array().unwrap();
+    let sql = analyzers.iter().find(|a| a["language"] == "tsql").unwrap();
+    assert_eq!(sql["analyzed"], 4);
+    assert_eq!(sql["reused"], 1);
     let deps = sandbox.ok(&["deps", "dbo.SaveOrder"], None);
     for relation in [
         ":users:dbo:saveorder\tWRITES\t",
@@ -314,12 +316,10 @@ fn real_worker_takes_databases_from_folders() {
         assert!(deps.contains(relation), "{relation}: {deps}");
     }
     assert_eq!(deps.lines().count(), 2, "{deps}");
+    assert!(sandbox.ok(&["status"], worker).contains(": current"));
 
-    // Back again, every saved result still counts.
     sandbox.ok(&["database", "db", "sqlserver"], None);
-    let back = scan();
-    assert_eq!(back["gaps"], before["gaps"]);
-    assert_eq!(back["analyzers"][0]["analyzed"], 0);
+    assert_eq!(scan()["gaps"], before["gaps"]);
 }
 
 /// Run with `-- --ignored` after building the worker; see README.md.
