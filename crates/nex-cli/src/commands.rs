@@ -15,12 +15,12 @@ use std::path::Path;
 
 const USAGE: &str = "Usage:
   nex init [--json]
-  nex add <path> --as <alias> [--database <kind>] [--allow-external] [--json]
+  nex add <path> --as <alias> [--database <kind>] [--database-from-folder] [--allow-external] [--json]
   nex sources [--json]
   nex relocate <source> <new-path> [--allow-external] [--json]
   nex remove <source> [--json]
   nex bind <source> <database> [--json]
-  nex database <source> <sqlserver|postgresql> [--json]
+  nex database <source> <sqlserver|postgresql> [--database-from-folder] [--json]
   nex doctor [--json]
   nex scan [--full] [--jobs <n>] [--json]
   nex status [--json]
@@ -54,6 +54,7 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
     let given = [
         (options.alias.is_some(), &["add"][..]),
         (options.database.is_some(), &["add"]),
+        (options.database_from_folder, &["add", "database"]),
         (options.allow_external, &["add", "relocate"]),
         (options.full || options.jobs.is_some(), &["scan"]),
         (
@@ -77,7 +78,9 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
                 .as_deref()
                 .ok_or_else(|| usage("add needs --as <alias>"))?;
             let kind = options.database.as_deref();
-            let change = open()?.add_database(Path::new(path), alias, kind, &mut approve)?;
+            let from_folder = options.database_from_folder;
+            let path = Path::new(path);
+            let change = open()?.add_database(path, alias, kind, from_folder, &mut approve)?;
             let text = describe(change.status, &change.source);
             report(json(&change), text)
         }
@@ -123,7 +126,8 @@ pub fn run(args: &[OsString], cwd: &Path) -> Result<Report> {
             report(json(&change), text)
         }
         ("database", [source, kind]) => {
-            let change = open()?.set_database_kind(text(source)?, text(kind)?)?;
+            let from_folder = options.database_from_folder;
+            let change = open()?.set_database(text(source)?, text(kind)?, from_folder)?;
             let text = describe(change.status, &change.source);
             report(json(&change), text)
         }
@@ -177,6 +181,7 @@ struct Options {
     values: Vec<OsString>,
     alias: Option<String>,
     database: Option<String>,
+    database_from_folder: bool,
     allow_external: bool,
     json: bool,
     full: bool,
@@ -228,6 +233,8 @@ impl Options {
                 if options.database.replace(kind.to_owned()).is_some() {
                     return Err(usage("--database can be used only once"));
                 }
+            } else if arg == "--database-from-folder" {
+                options.database_from_folder = true;
             } else if arg == "--full" {
                 options.full = true;
             } else if arg == "--base" {
@@ -293,6 +300,9 @@ fn line(source: &SourceInfo) -> String {
         line += &format!("  -> {}", printable(database));
     }
     line += &kind_text(&source.database_kind);
+    if source.database_from_folder {
+        line += "  [database from folder]";
+    }
     if source.external {
         line += "  [external]";
     }

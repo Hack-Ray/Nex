@@ -19,6 +19,8 @@
 //! workers at once, so this limits the whole scan. `process` is the ID of nex. A worker that
 //! outlives it stops, because nobody would read its results.
 //!
+//! `"database"` is the database that a script starts in. It is left out when nobody knows it.
+//!
 //! An analyzer that needs all files at once also gets `"source"`, an ID, and `"path"`, the
 //! place of the file. For a binary file `text` is empty; the worker may read it there.
 //!
@@ -69,6 +71,8 @@ enum Request<'a> {
         id: usize,
         language: &'a str,
         database_kind: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        database: Option<&'a str>,
         #[serde(skip_serializing_if = "str::is_empty")]
         source: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -264,6 +268,7 @@ impl Worker {
                 id,
                 language: self.language,
                 database_kind: self.database_kind(),
+                database: unit.database.as_deref(),
                 source: &unit.source,
                 path: unit.path.as_deref().and_then(|p| p.to_str()),
                 file: &unit.file,

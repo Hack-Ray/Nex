@@ -39,6 +39,8 @@ pub struct SourceInfo {
     pub database: Option<String>,
     /// Which SQL its `.sql` files have.
     pub database_kind: String,
+    /// The first folder in the path of a `.sql` file names its database.
+    pub database_from_folder: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -145,28 +147,37 @@ impl Workspace {
     }
 
     pub fn add(&self, path: &Path, alias: &str, approve: Approver) -> Result<SourceChange> {
-        self.add_database(path, alias, None, approve)
+        self.add_database(path, alias, None, false, approve)
     }
 
-    /// Like [`Self::add`], with the kind of the database that its `.sql` files are for.
+    /// Like [`Self::add`], with the kind of the database that its `.sql` files are for, and
+    /// whether their first folder names it.
     pub fn add_database(
         &self,
         path: &Path,
         alias: &str,
         kind: Option<&str>,
+        from_folder: bool,
         approve: Approver,
     ) -> Result<SourceChange> {
         let kind = kind.map(database_kind).transpose()?;
+        let wanted = kind.unwrap_or(DEFAULT_KIND);
+        check_from_folder(wanted, from_folder)?;
         check_alias(alias).map_err(|e| Error::new("invalid_alias", e))?;
         let path = source_folder(path)?;
         let (config, (status, id)) = self.change(Some((&path, approve)), |config| {
             if let Some(id) = self.id_at(config, &path, None) {
                 if config.id_of(alias) == Some(&id) {
                     let known = config.database_kind(&id);
-                    if let Some(kind) = kind.filter(|kind| *kind != known) {
+                    let other_kind = kind.is_some_and(|kind| kind != known);
+                    if other_kind || (from_folder && !config.database_from_folder(&id)) {
+                        let option = match from_folder {
+                            true => " --database-from-folder",
+                            false => "",
+                        };
                         return Err(Error::new(
                             "other_database_kind",
-                            format!("{alias} is a source for {known}; use `nex database {alias} {kind}` to change that"),
+                            format!("{alias} is a source for {known}; use `nex database {alias} {wanted}{option}` to change that"),
                         ));
                     }
                     return Ok((Status::Unchanged, id));
@@ -186,7 +197,8 @@ impl Workspace {
                 id: id.clone(),
                 alias: alias.to_owned(),
                 path: self.stored(&path)?,
-                database_kind: stored_kind(kind.unwrap_or(DEFAULT_KIND)),
+                database_kind: stored_kind(wanted),
+                database_from_folder: from_folder,
             });
             Ok((Status::Added, id))
         })?;
@@ -222,18 +234,23 @@ impl Workspace {
         })
     }
 
-    /// Tell which SQL the `.sql` files of a source have.
-    pub fn set_database_kind(&self, key: &str, kind: &str) -> Result<SourceChange> {
+    /// Tell which SQL the `.sql` files of a source have, and whether their first folder names
+    /// the database.
+    pub fn set_database(&self, key: &str, kind: &str, from_folder: bool) -> Result<SourceChange> {
         let kind = database_kind(kind)?;
+        check_from_folder(kind, from_folder)?;
         let (config, (status, id)) = self.change(None, |config| {
             let id = config.require(key)?;
-            if config.database_kind(&id) == kind {
+            let known = (config.database_kind(&id), config.database_from_folder(&id));
+            if known == (kind, from_folder) {
                 return Ok((Status::Unchanged, id));
             }
-            match config.sources.iter_mut().find(|s| s.id == id) {
-                Some(source) => source.database_kind = stored_kind(kind),
-                None => config.database_kind = stored_kind(kind),
-            }
+            let (own_kind, own_from_folder) = match config.sources.iter_mut().find(|s| s.id == id) {
+                Some(source) => (&mut source.database_kind, &mut source.database_from_folder),
+                None => (&mut config.database_kind, &mut config.database_from_folder),
+            };
+            *own_kind = stored_kind(kind);
+            *own_from_folder = from_folder;
             Ok((Status::Changed, id))
         })?;
         Ok(SourceChange {
@@ -439,6 +456,7 @@ impl Workspace {
                 .database_of(id)
                 .map(|database| config.name(database).to_owned()),
             database_kind: config.database_kind(id).to_owned(),
+            database_from_folder: config.database_from_folder(id),
         }
     }
 
@@ -583,6 +601,16 @@ fn explain(error: io::Error) -> Error {
         }
         _ => error.into(),
     }
+}
+
+fn check_from_folder(kind: &str, from_folder: bool) -> Result<()> {
+    if from_folder && kind != DEFAULT_KIND {
+        return Err(Error::new(
+            "unsupported_database_option",
+            format!("--database-from-folder is only for {DEFAULT_KIND}, not for {kind}"),
+        ));
+    }
+    Ok(())
 }
 
 /// The usual kind is left out, so older versions of nex can still read the settings.
