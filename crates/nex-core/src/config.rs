@@ -250,12 +250,18 @@ fn is_unsupported((kind, from_folder): (&Option<String>, bool)) -> bool {
 fn set_from_folder(table: &mut Table, value: bool) {
     const KEY: &str = "database_from_folder";
     let known = table.get(KEY).and_then(Item::as_bool);
-    if known.unwrap_or_default() != value {
-        match value {
-            true => table[KEY] = Item::Value(true.into()),
-            false => drop(table.remove(KEY)),
-        }
+    if known.unwrap_or_default() == value {
+        return;
     }
+    if !value {
+        table.remove(KEY);
+        return;
+    }
+    let mut new = Value::from(true);
+    if let Some(old) = table.get(KEY).and_then(Item::as_value) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    table[KEY] = Item::Value(new);
 }
 
 fn set_kind(table: &mut Table, kind: &Option<String>) {

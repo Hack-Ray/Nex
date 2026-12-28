@@ -276,7 +276,10 @@ fn real_worker_takes_databases_from_folders() {
         fs::create_dir_all(sandbox.0.join("Database").join(folder)).unwrap();
     }
     sandbox.write("Database/procs/SaveOrder.sql", "");
-    sandbox.write("Database/tables.sql", "CREATE TABLE dbo.Loose (Id int)");
+    sandbox.write(
+        "Database/tables.sql",
+        "CREATE PROCEDURE dbo.Loose AS\nSELECT Id FROM Sales.dbo.Orders\nSELECT Id FROM dbo.Log",
+    );
     sandbox.write(
         "Database/Sales/tables.sql",
         "CREATE TABLE dbo.Orders (Id int)\nGO\nCREATE TABLE dbo.Log (Id int)",
@@ -294,13 +297,24 @@ fn real_worker_takes_databases_from_folders() {
         serde_json::from_str(&report).unwrap()
     };
     let before = scan();
-    assert_eq!(before["gaps"].as_array().unwrap().len(), 1);
-    assert_eq!(before["gaps"][0]["code"], "cross_database");
+    let codes = |report: &Value| -> Vec<String> {
+        let gaps = report["gaps"].as_array().unwrap().iter();
+        gaps.map(|g| format!("{}:{} {}", g["file"], g["line"], g["code"]))
+            .collect()
+    };
+    assert_eq!(
+        codes(&before),
+        [
+            r#""Users/save.sql":4 "cross_database""#,
+            r#""tables.sql":2 "cross_database""#,
+        ]
+    );
 
     let folders = ["database", "db", "sqlserver", "--database-from-folder"];
     sandbox.ok(&folders, None);
     let after = scan();
-    assert_eq!(after["gaps"], serde_json::json!([]));
+    // Outside of the folders, a name without a database can mean any of them.
+    assert_eq!(codes(&after), [r#""tables.sql":3 "ambiguous""#]);
     // The files outside of all folders are as before; those inside are analyzed again.
     let analyzers = after["analyzers"].as_array().unwrap();
     let sql = analyzers.iter().find(|a| a["language"] == "tsql").unwrap();
@@ -319,7 +333,7 @@ fn real_worker_takes_databases_from_folders() {
     assert!(sandbox.ok(&["status"], worker).contains(": current"));
 
     sandbox.ok(&["database", "db", "sqlserver"], None);
-    assert_eq!(scan()["gaps"], before["gaps"]);
+    assert_eq!(codes(&scan()), codes(&before));
 }
 
 /// Run with `-- --ignored` after building the worker; see README.md.
