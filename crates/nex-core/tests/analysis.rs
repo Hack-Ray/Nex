@@ -49,6 +49,7 @@ impl Analyzer for Example {
                 reference: "dynamic".into(),
                 file: self.file.into(),
                 line: 9,
+                candidates: vec![],
             }],
         })
     }

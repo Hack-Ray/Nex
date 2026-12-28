@@ -300,18 +300,29 @@ TABLE u;
             "b.sql:7 ambiguous: u may be db::app.u or db::public.u",
         ]
     );
-    for (name, line) in [
-        ("public.f(integer,integer)", "b.sql:2"),
-        ("app.g", "b.sql:9"),
-        ("app.t", "b.sql:10"),
-        ("app.u", "b.sql:11"),
+    for (name, line, unclear) in [
+        ("public.f(integer,integer)", "b.sql:2", [].as_slice()),
+        ("app.g", "b.sql:9", &["b.sql:4\t2"]),
+        ("app.t", "b.sql:10", &["b.sql:6\t2"]),
+        ("app.u", "b.sql:11", &["b.sql:7\t2"]),
     ] {
         let text = sandbox.ok(&["refs", name]);
-        assert!(text.trim_end().ends_with(line), "{name}: {text}");
+        let (confirmed, possible) = split(&text);
+        assert!(confirmed.last().unwrap().ends_with(line), "{name}: {text}");
+        assert_eq!(possible, unclear, "{name}");
     }
-    assert!(sandbox.ok(&["refs", "db::\"Weird Name\".t"]).is_empty());
+    let text = sandbox.ok(&["refs", "db::\"Weird Name\".t"]);
+    assert_eq!(split(&text), (vec![], vec!["b.sql:6\t2"]));
     let error = sandbox.error(&["refs", "f"]);
     assert!(error.contains("ambiguous object") && error.contains("f(integer,integer)"));
+}
+
+/// Splits what `nex refs` prints into the confirmed lines and the places of possible users.
+fn split(text: &str) -> (Vec<&str>, Vec<&str>) {
+    let (possible, confirmed): (Vec<_>, _) = text.lines().partition(|l| l.starts_with("?\t"));
+    let place = |line: &'_ str| -> usize { line.match_indices('\t').nth(3).unwrap().0 + 1 };
+    let places = possible.into_iter().map(|line| &line[place(line)..]);
+    (confirmed, places.collect())
 }
 
 #[test]
@@ -327,12 +338,10 @@ fn a_table_is_no_temporary_one_after_the_transaction() {
         gaps,
         ["a.sql:8 ambiguous: orders may be db::public.orders or no object"]
     );
-    let writers: Vec<_> = sandbox
-        .ok(&["refs", "db::orders"])
-        .lines()
-        .filter(|l| l.contains("a.sql"))
-        .map(str::to_owned)
-        .collect();
+    let text = sandbox.ok(&["refs", "db::orders"]);
+    let (mut writers, possible) = split(&text);
+    assert_eq!(possible, ["a.sql:8\t1"]);
+    writers.retain(|l| l.contains("a.sql"));
     assert!(
         writers.len() == 1 && writers[0].contains("a.sql:5"),
         "{writers:?}"
@@ -393,11 +402,13 @@ fn set_local_without_begin_is_a_gap_only_if_it_matters() {
     );
     assert_eq!(of("f.sql"), [customers.replace(":3", ":2")]);
 
-    let places = |name: &str| -> Vec<_> {
+    let users = |name: &str, is_possible: bool| -> Vec<_> {
         let all = sandbox.relations(&["refs", name]).into_iter();
+        let all = all.filter(|l| l.contains(" POSSIBLE ") == is_possible);
         all.map(|l| l.rsplit(' ').next().unwrap().to_owned())
             .collect()
     };
+    assert_eq!(users("db::orders", true), ["b.sql:2"]);
     for (name, expected) in [
         (
             "db::orders",
@@ -411,7 +422,7 @@ fn set_local_without_begin_is_a_gap_only_if_it_matters() {
         ),
         ("db::app.made", &["e.sql:3"]),
     ] {
-        let found = places(name);
+        let found = users(name, false);
         for place in expected {
             assert!(found.contains(&(*place).to_owned()), "{name}: {found:?}");
         }
@@ -423,6 +434,8 @@ fn set_local_without_begin_is_a_gap_only_if_it_matters() {
             !expected.is_empty() || found.is_empty(),
             "{name}: {found:?}"
         );
+        let confirmed = |place: &String| found.contains(place);
+        assert!(!users(name, true).iter().any(confirmed), "{name}");
     }
 }
 
@@ -547,7 +560,8 @@ fn set_local_compares_candidates_in_the_connected_database() {
         sandbox.gaps(),
         ["shop.sql:4 ambiguous: shop..cc may be db::app.cc in shop or db::public.cc in shop"]
     );
-    assert!(sandbox.ok(&["refs", "db::app.cc"]).is_empty());
+    let text = sandbox.ok(&["refs", "db::app.cc"]);
+    assert_eq!(split(&text), (vec![], vec!["shop.sql:4\t2"]));
 }
 
 #[test]

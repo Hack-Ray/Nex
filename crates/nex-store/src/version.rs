@@ -4,7 +4,7 @@
 //! wrote, simply has no version; its graph stays readable.
 
 use crate::config_file::Lock;
-use crate::snapshot::{connect, load};
+use crate::snapshot::{connect, has_table, load};
 use crate::{Graph, STATE_DIR};
 use rusqlite::{params, Connection, Error, ErrorCode, OpenFlags, OptionalExtension, Result};
 use std::collections::BTreeMap;
@@ -132,12 +132,13 @@ const TABLES: &str = "
     ) WITHOUT ROWID;";
 
 /// Children first: each parent row would otherwise search all rows that refer to it.
-const PER_SNAPSHOT: [(&str, &str); 10] = [
+const PER_SNAPSHOT: [(&str, &str); 11] = [
     ("version_analyzers", "snapshot"),
     ("version_sources", "snapshot"),
     ("version_files", "snapshot"),
     ("version_definitions", "snapshot"),
     ("versions", "snapshot"),
+    ("gap_candidates", "snapshot"),
     ("gaps", "snapshot"),
     ("edges", "snapshot"),
     ("lookup_rules", "snapshot"),
@@ -236,11 +237,7 @@ fn remove(db: &Connection, id: i64) -> Result<()> {
 }
 
 fn has_versions(db: &Connection) -> Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='versions')",
-        [],
-        |row| row.get(0),
-    )
+    has_table(db, "versions")
 }
 
 fn read_only(root: &Path) -> Result<Option<Connection>> {

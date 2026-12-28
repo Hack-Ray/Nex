@@ -462,7 +462,13 @@ namespace Other { class SqlCommand { public SqlCommand(string s) { } } class A {
             unterminated.clone(),
         ]
     );
-    assert_eq!(trace(&sandbox), TRACE);
+    let found = trace(&sandbox);
+    let (possible, confirmed) = found.split_last().unwrap();
+    assert_eq!(confirmed, TRACE);
+    assert_eq!(
+        possible,
+        "? Data/Orders.Text POSSIBLE dbo/orders Data/Orders.cs:6"
+    );
 
     sandbox.ok(&["bind", "local", "db"]);
     assert_eq!(

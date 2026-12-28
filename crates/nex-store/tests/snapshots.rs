@@ -24,6 +24,7 @@ fn readers_only_observe_complete_snapshots() {
             reference: "unknown'".into(),
             file: "Demo.cs".into(),
             line: 3,
+            candidates: vec![a.id(), b.id()],
         }],
         objects: vec![a, b],
     };

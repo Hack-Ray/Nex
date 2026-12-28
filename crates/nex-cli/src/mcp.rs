@@ -79,7 +79,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "nex_refs",
-        description: "Users of an object (default depth 1)",
+        description: "Users of an object (default depth 1); possible_users has unconfirmed ones",
         required: &["object"],
         optional: &["depth"],
     },
@@ -112,6 +112,7 @@ const TOOLS: &[Tool] = &[
 fn call(workspace: &Workspace, name: &str, args: &Value) -> Result<Value> {
     let registry = nex_analyzers::registry(nex_analyzers::Jobs::default())?;
     let depth = args["depth"].as_u64().map(|n| n as usize);
+    let mut possible = Vec::new();
     let (report, data) = if name == "nex_impact" {
         let (report, impact) = published_impact(
             workspace,
@@ -130,11 +131,37 @@ fn call(workspace: &Workspace, name: &str, args: &Value) -> Result<Value> {
                 .as_ref()
                 .ok_or_else(|| Error::new("not_scanned", "run nex scan first"))?;
             let graph = workspace.graph_at(snapshot.id)?;
+            if name == "nex_refs" {
+                possible = possible_users(workspace, &graph, args, depth)?;
+            }
             graph_query(workspace, &graph, name, args, depth)?
         };
         (report, data)
     };
-    Ok(json!({"snapshot":report.snapshot,"stale":report.index!=State::Current,"data":data}))
+    let mut result =
+        json!({"snapshot":report.snapshot,"stale":report.index!=State::Current,"data":data});
+    if !possible.is_empty() {
+        result["possible_users"] = Value::Array(possible);
+    }
+    Ok(result)
+}
+
+fn possible_users(
+    workspace: &Workspace,
+    graph: &nex_core::Graph,
+    args: &Value,
+    depth: Option<usize>,
+) -> Result<Vec<Value>> {
+    let object = args["object"].as_str().expect("validated string");
+    let config = workspace.config()?;
+    let (_, gaps) = query::possible_users(graph, &config, object, depth.unwrap_or(1))?;
+    let row = |gap: &nex_core::Gap| {
+        json!({
+            "from": gap.from, "reference": gap.reference, "file": gap.file, "line": gap.line,
+            "candidates": gap.candidates.len()
+        })
+    };
+    Ok(gaps.into_iter().map(row).collect())
 }
 
 // Argument names and types have already been checked against the tool schema.

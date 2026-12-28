@@ -315,6 +315,22 @@ fn gaps(report: &ScanReport) -> Vec<String> {
     report.gaps.iter().map(one).collect()
 }
 
+/// `from may use candidates` with short names, for each gap that has them.
+fn possible(graph: &Graph) -> Vec<String> {
+    let name = |id: &String| {
+        let object = graph.objects.iter().find(|o| o.id() == *id).unwrap();
+        format!("{}/{}/{}", object.source, object.database, object.name)
+    };
+    let gaps = graph.gaps.iter().filter(|gap| !gap.candidates.is_empty());
+    let gaps = gaps.map(|gap| {
+        let all: Vec<_> = gap.candidates.iter().map(name).collect();
+        format!("{} may use {}", name(&gap.from), all.join(", "))
+    });
+    let mut gaps: Vec<_> = gaps.collect();
+    gaps.sort();
+    gaps
+}
+
 /// `from EDGE to file:line` with short names.
 fn edges(graph: &Graph) -> Vec<String> {
     let name = |id: &str| {
@@ -614,6 +630,31 @@ fn given_bound_source_with_several_databases_then_do_not_pick_the_only_match() {
         ]
     );
     assert_eq!(edges(&sandbox.graph()), ["a READS shop/orders a.fcode:2"]);
+    let db = &sandbox
+        .open()
+        .config()
+        .unwrap()
+        .id_of("db")
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        possible(&sandbox.graph()),
+        [
+            format!("local//a may use {db}/shop/orders"),
+            format!("local//b may use {db}/shop/orders"),
+        ]
+    );
+
+    // Several candidates are all kept, and a reference that names its database has none.
+    sandbox.write("db/2.fsql", "use Audit\ndefine table orders");
+    sandbox.scan(&registry());
+    assert_eq!(
+        possible(&sandbox.graph()),
+        [
+            format!("local//a may use {db}/audit/orders, {db}/shop/orders"),
+            format!("local//b may use {db}/audit/orders, {db}/shop/orders"),
+        ]
+    );
 }
 
 #[test]
@@ -659,6 +700,13 @@ fn given_uncertain_reference_then_gap_only_if_the_object_exists() {
         [
             "local 2.fsql:1 ambiguous: x.value may be local::x.value or no object",
             "local 2.fsql:4 ambiguous: value may be local::main.value or local::x.value",
+        ]
+    );
+    assert_eq!(
+        possible(&sandbox.graph()),
+        [
+            "local//2.fsql may use local//value",
+            "local//2.fsql may use local//value, local//value",
         ]
     );
     assert!(sandbox.graph().edges.is_empty());
@@ -991,7 +1039,19 @@ fn given_code_in_another_source_then_only_its_package_connects_them() {
     let report = sandbox.scan(&registry());
     let expected = "local a.fcode:2 ambiguous: save in Shop may be from copy or server";
     assert_eq!(gaps(&report)[0], expected);
-    assert!(sandbox.graph().edges.is_empty());
+    let graph = sandbox.graph();
+    assert!(graph.edges.is_empty());
+    let server = sandbox
+        .open()
+        .config()
+        .unwrap()
+        .id_of("server")
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        possible(&graph),
+        [format!("local//submit may use {server}//save")]
+    );
 }
 
 #[test]

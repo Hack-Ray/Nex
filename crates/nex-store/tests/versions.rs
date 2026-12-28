@@ -1,6 +1,6 @@
 use nex_store::{
     history, initialize, is_damaged, is_temporary, latest, latest_version, publish,
-    publish_version, read, set_aside, snapshot, Analyses, DefinedAt, Edge, FileVersion, Graph,
+    publish_version, read, set_aside, snapshot, Analyses, DefinedAt, Edge, FileVersion, Gap, Graph,
     Object, Publication, Saved, SourceVersion, Version, KEPT,
 };
 use rusqlite::Connection;
@@ -228,6 +228,32 @@ fn an_index_of_an_older_nex_is_readable_and_grows() {
         save(root, &format!("n{i}"), &[], &[]);
     }
     assert!(read(root, 1).is_err());
+}
+
+/// An older nex cleans up every table that it knows, with foreign keys on.
+#[test]
+fn an_older_nex_can_remove_snapshots_with_candidates() {
+    let folder = folder("candidates");
+    let root = &folder.0;
+    let mut graph = graph("a");
+    let id = graph.objects[0].id();
+    graph.gaps.push(Gap {
+        from: id.clone(),
+        reference: "ambiguous: a".into(),
+        file: "a.demo".into(),
+        line: 1,
+        candidates: vec![id],
+    });
+    publish(root, &graph, || false).unwrap();
+    let db = Connection::open(root.join(".nex/index.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys = ON; DELETE FROM gaps; DELETE FROM edges;
+         DELETE FROM lookup_rules; DELETE FROM objects; DELETE FROM snapshots;",
+    )
+    .unwrap();
+    let left = "SELECT count(*) FROM gap_candidates";
+    let left: i64 = db.query_row(left, [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
 }
 
 #[test]
