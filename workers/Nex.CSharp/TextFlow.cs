@@ -136,6 +136,9 @@ internal sealed class TextFlow(Solution solution, SourceFile file, SemanticModel
             };
         if (symbol is IFieldSymbol { Name: "Empty", ContainingType.SpecialType: SpecialType.System_String })
             return Texts.Of(TextValue.Of("", line));
+        // It differs between systems, but not for SQL.
+        if (symbol is IPropertySymbol { Name: "NewLine", ContainingType: { Name: "Environment", ContainingNamespace.Name: "System" } } && Members.IsPlatform(symbol.ContainingAssembly))
+            return Texts.Of(TextValue.Of("\n", line));
         if (symbol is not (IFieldSymbol or IPropertySymbol) || TextValue.FixedValue(symbol) is not { } value || solution.File(value.SyntaxTree) is not { } other)
             return unknown;
         // The text is elsewhere, maybe in another file. What counts is where it is used.
@@ -159,6 +162,9 @@ internal sealed class TextFlow(Solution solution, SourceFile file, SemanticModel
     /// <summary>`string.Format`, also with a culture as the first argument.</summary>
     private Texts? Format(List<ExpressionSyntax> arguments, Func<ExpressionSyntax, Texts> read)
     {
+        // What is not here can be the format as well as a culture.
+        if (arguments.Count > 0 && !arguments[0].IsKind(SyntaxKind.NullLiteralExpression) && model.GetTypeInfo(arguments[0]).Type is null or { TypeKind: TypeKind.Error or TypeKind.Dynamic })
+            return null;
         if (arguments.Count > 1 && !IsText(model.GetTypeInfo(arguments[0]).Type) && IsText(model.GetTypeInfo(arguments[1]).Type))
             arguments.RemoveAt(0);
         if (arguments.Count == 0)
