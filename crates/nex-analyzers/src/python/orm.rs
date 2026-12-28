@@ -17,6 +17,7 @@ pub enum Target {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Orm {
     Metadata(Option<Rc<str>>),
+    Base(Option<Rc<str>>),
     Table(Rc<str>),
     Manager(Id),
     Query(Target, Dialect),
@@ -144,24 +145,41 @@ impl<'a> Walker<'_, 'a> {
         }
         let name = self.field(id, "__tablename__")?;
         let name = self.constant(&name)?;
-        let Some(args) = self.field(id, "__table_args__") else {
-            return identifier(&name);
-        };
-        let options = match single(&args)? {
-            Ty::Tuple(parts) => single(parts.last()?)?,
-            other => other,
-        };
-        let Ty::Map(options) = options else {
-            return None;
-        };
-        if !options.rest.is_empty() {
-            return None;
+        if let Some(args) = self.field(id, "__table_args__") {
+            let options = match single(&args)? {
+                Ty::Tuple(parts) => single(parts.last()?)?,
+                other => other,
+            };
+            let Ty::Map(options) = options else {
+                return None;
+            };
+            if !options.rest.is_empty() {
+                return None;
+            }
+            if let Some(schema) = options.named.get("schema") {
+                if single(schema) != Some(&Ty::None) {
+                    return table(&name, Some(&self.constant(schema)?));
+                }
+            }
         }
-        let schema = match options.named.get("schema") {
-            Some(value) => Some(self.constant(value)?),
-            None => None,
-        };
-        table(&name, schema.as_deref())
+        let order = self.state.order(id);
+        for &class in &order.classes {
+            if let Some(metadata) = self.field(class, "metadata") {
+                let Ty::Orm(Orm::Metadata(schema)) = single(&metadata)? else {
+                    return None;
+                };
+                return table(&name, schema.as_deref());
+            }
+        }
+        let mut default = None;
+        for base in &order.foreign {
+            match base {
+                Ty::Orm(Orm::Base(schema)) if default.is_none() => default = Some(schema),
+                Ty::Orm(Orm::Base(_)) | Ty::Unknown | Ty::Anything => return None,
+                _ => {}
+            }
+        }
+        table(&name, default.and_then(|schema| schema.as_deref()))
     }
 
     fn orm_access(
@@ -182,6 +200,15 @@ impl<'a> Walker<'_, 'a> {
                 let django = order.foreign.iter().any(|ty| matches!(ty,
                     Ty::External(path) if matches!(&**path, "django.db.models.Model" | "django.db.models.base.Model")
                 ));
+                // A child table alone cannot describe a multi-table operation.
+                // Keep the known child and flag the unresolved parent access.
+                if order.classes.iter().skip(1).any(|&parent| {
+                    django
+                        || self.field(parent, "__tablename__").is_some()
+                        || self.field(parent, "__table__").is_some()
+                }) {
+                    self.mapped(name, line);
+                }
                 if django {
                     self.django_table(*id)
                 } else {
@@ -220,6 +247,17 @@ impl<'a> Walker<'_, 'a> {
         let name = suffix.rsplit('.').next()?;
         let args = &call.arguments;
         match name {
+            "declarative_base" => {
+                if args.is_open {
+                    return Some(Value::unknown());
+                }
+                let schema = match args.get(("metadata", usize::MAX)).map(|(v, _)| single(v)) {
+                    Some(Some(Ty::Orm(Orm::Metadata(schema)))) => schema.clone(),
+                    None | Some(Some(Ty::None)) => None,
+                    _ => return Some(Value::unknown()),
+                };
+                Some(Orm::Base(schema).value())
+            }
             "MetaData" | "Table" => {
                 if args.is_open {
                     return None;
@@ -313,7 +351,7 @@ impl<'a> Walker<'_, 'a> {
             Orm::Table(table) if matches!(name, "select" | "insert" | "update" | "delete") => {
                 return Orm::Statement(Target::Table(table.clone()), name != "select").value();
             }
-            Orm::Table(_) | Orm::Metadata(_) => return Value::unknown(),
+            Orm::Table(_) | Orm::Metadata(_) | Orm::Base(_) => return Value::unknown(),
             Orm::Statement(_, _) => {
                 if !matches!(
                     name,

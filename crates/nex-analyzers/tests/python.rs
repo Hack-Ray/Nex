@@ -1444,3 +1444,68 @@ def edit():
         ],
     )]);
 }
+
+#[test]
+fn declarative_models_inherit_metadata_and_reject_unknown_defaults() {
+    cases(&[(
+        r#"from sqlalchemy import MetaData, select
+from sqlalchemy.orm import DeclarativeBase, declarative_base, Session
+class Base(DeclarativeBase):
+    metadata = MetaData(schema="sales")
+class Order(Base):
+    __tablename__ = "orders"
+Legacy = declarative_base(metadata=MetaData(schema="legacy"))
+class Item(Legacy):
+    __tablename__ = "items"
+class Event(Base):
+    __tablename__ = "events"
+    __table_args__ = {"schema": "audit"}
+class Dynamic(DeclarativeBase):
+    metadata = MetaData(schema=unknown)
+class Missing(Dynamic):
+    __tablename__ = "missing"
+def lookup(s: Session):
+    s.scalars(select(Order)).all()
+    s.add(Item())
+    s.add(Event())
+    s.add(Missing())
+"#,
+        &[
+            "18 lookup bound: SELECT * FROM \"sales\".\"orders\"",
+            "19 lookup bound: INSERT INTO \"legacy\".\"items\" DEFAULT VALUES",
+            "20 lookup bound: INSERT INTO \"audit\".\"events\" DEFAULT VALUES",
+            "21 lookup ? unsupported_database_call",
+        ],
+    )]);
+}
+
+#[test]
+fn multi_table_inheritance_keeps_the_child_and_reports_the_parent_gap() {
+    cases(&[(
+        r#"from sqlalchemy.orm import DeclarativeBase, Session
+from django.db import models
+class Employee(DeclarativeBase):
+    __tablename__ = "employee"
+class Manager(Employee):
+    __tablename__ = "manager"
+class Parent(models.Model): pass
+class Child(Parent):
+    class Meta:
+        app_label = "shop"
+def promote(s: Session):
+    s.add(Manager())
+def store():
+    Child().save()
+def read():
+    Child.objects.all()
+"#,
+        &[
+            "12 promote ? unsupported_database_call",
+            "12 promote bound: INSERT INTO \"manager\" DEFAULT VALUES",
+            "14 store ? unsupported_database_call",
+            "14 store bound: INSERT INTO \"shop_child\" DEFAULT VALUES",
+            "16 read ? unsupported_database_call",
+            "16 read bound: SELECT * FROM \"shop_child\"",
+        ],
+    )]);
+}
