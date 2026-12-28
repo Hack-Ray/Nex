@@ -215,11 +215,13 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
         });
     }
 
+    private bool CanBeScanned(string name, string? type) =>
+        (type == name || _solution.MethodNames.Contains(name)) && (type is null || _solution.TypeNames.Contains(type));
+
     private bool Unresolved(string name, string? type, int line)
     {
         // Packages explain most unknown names. Only what the sources also define can be meant.
-        var isGap = _isIncomplete
-            || ((type == name || _solution.MethodNames.Contains(name)) && (type is null || _solution.TypeNames.Contains(type)));
+        var isGap = _isIncomplete || CanBeScanned(name, type);
         if (isGap)
             _unresolved.Add((_owner, type is null || type == name ? name : $"{type}.{name}", line));
         return isGap;
@@ -280,7 +282,9 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
     private void Called(InvocationExpressionSyntax node, IMethodSymbol? method, SymbolInfo info, string? name, int line)
     {
         var isDeclared = _commands.IsDeclared(node, method, info, _owner, line);
-        if (!isDeclared && _commands.IsUnknownCall(node, method, info, _owner, line))
+        var type = UnknownReceiver(node.Expression);
+        if (!isDeclared && (_commands.IsUnknownCall(node, method, info, _owner, line)
+                || _commands.GetsSql(node, method, info, name is not null && CanBeScanned(name, type), _owner, line)))
             return;
         if (method is not null)
         {
@@ -291,7 +295,7 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
         {
             _result.Report(_owner, "ambiguous", $"{name} has {info.CandidateSymbols.Length} forms; some types are unknown here", line);
         }
-        else if (name is not null && !Unresolved(name, UnknownReceiver(node.Expression), line) && !isDeclared)
+        else if (name is not null && !Unresolved(name, type, line) && !isDeclared)
         {
             _commands.IsUnknownCall(node, method, info, _owner, line, isLast: true);
         }

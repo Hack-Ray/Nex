@@ -2,7 +2,12 @@ use nex_core::resolve::{split_alias, WrittenName};
 use nex_core::{
     config::Config, latest_graph, printable, workspace::Workspace, Gap, Graph, Object, Query,
 };
-use std::{env, ffi::OsString, io};
+use std::{
+    collections::{BTreeSet, HashMap},
+    env,
+    ffi::OsString,
+    io,
+};
 
 fn usage() -> io::Error {
     io::Error::new(
@@ -138,6 +143,80 @@ pub fn possible_users<'a>(
     let gaps = graph.gaps.iter().filter(|_| depth > 0);
     let users = gaps.filter(|gap| gap.candidates.contains(&id)).collect();
     Ok((id, users))
+}
+
+/// Which gaps are wanted. Every given value must match.
+pub struct GapFilter<'a> {
+    /// A path in a source or the end of one, also with `alias::` in front.
+    pub file: Option<&'a str>,
+    pub code: Option<&'a str>,
+    /// What the gap may mean.
+    pub object: Option<&'a str>,
+}
+
+impl GapFilter<'_> {
+    /// A value that the snapshot does not know is an error. No gap would look like good news.
+    /// `files` tells the source and path of each scanned file.
+    pub fn gaps<'g, E: From<io::Error>>(
+        &self,
+        graph: &'g Graph,
+        config: &Config,
+        files: impl FnOnce() -> Result<Vec<(String, String)>, E>,
+    ) -> Result<Vec<&'g Gap>, E> {
+        let mut gaps: Vec<_> = graph.gaps.iter().collect();
+        if let Some(file) = self.file {
+            gaps = in_file(graph, config, file, gaps, files)?;
+        }
+        if let Some(code) = self.code {
+            let codes: BTreeSet<_> = graph.gaps.iter().map(code_of).collect();
+            if !codes.contains(code) {
+                let known: Vec<_> = codes.into_iter().collect();
+                let message = format!(
+                    "no gap in the snapshot has the code {code:?}; codes: {}",
+                    known.join(", ")
+                );
+                return Err(io::Error::new(io::ErrorKind::NotFound, message).into());
+            }
+            gaps.retain(|gap| code_of(gap) == code);
+        }
+        if let Some(object) = self.object {
+            let id = resolve(graph, config, object)?;
+            gaps.retain(|gap| gap.candidates.contains(&id));
+        }
+        Ok(gaps)
+    }
+}
+
+fn in_file<'g, E: From<io::Error>>(
+    graph: &'g Graph,
+    config: &Config,
+    value: &str,
+    gaps: Vec<&'g Gap>,
+    files: impl FnOnce() -> Result<Vec<(String, String)>, E>,
+) -> Result<Vec<&'g Gap>, E> {
+    let sources: HashMap<_, _> = graph.objects.iter().map(|o| (o.id(), &*o.source)).collect();
+    let (source, name) = match split_alias(value) {
+        Ok((alias, name)) => (alias.map(|a| config.id_of(a).unwrap_or(a)), name),
+        Err(_) => (None, value),
+    };
+    let name = name.replace('\\', "/");
+    let name = name.strip_prefix("./").unwrap_or(&name);
+    let is_meant = |of: Option<&str>, file: &str| {
+        let rest = file.strip_suffix(name);
+        rest.is_some_and(|rest| rest.is_empty() || rest.ends_with('/'))
+            && source.is_none_or(|source| of == Some(source))
+    };
+    let of = |gap: &&Gap| is_meant(sources.get(&gap.from).copied(), &gap.file);
+    let gaps: Vec<_> = gaps.into_iter().filter(of).collect();
+    if gaps.is_empty() && !files()?.iter().any(|(of, file)| is_meant(Some(of), file)) {
+        let message = format!("unknown file {value:?}; use [alias::]path or the end of a path");
+        return Err(io::Error::new(io::ErrorKind::NotFound, message).into());
+    }
+    Ok(gaps)
+}
+
+fn code_of(gap: &Gap) -> &str {
+    gap.reference.split(':').next().unwrap_or_default()
 }
 
 /// The terminal and MCP share name resolution, traversal and error handling.

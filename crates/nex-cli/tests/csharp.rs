@@ -683,7 +683,12 @@ fn declared_helpers_lead_to_their_callers() {
         lines
     };
     let before = sandbox.scan();
-    assert_eq!(of_orders(before.clone()), [""; 0]);
+    // Nothing shows that the name of a procedure is SQL.
+    let gap = "unsupported_database_call: LoadTable gets SQL, but its code is not analyzed";
+    assert_eq!(
+        of_orders(before.clone()),
+        [format!("local Data/Orders.cs:3 {gap}")]
+    );
     let confirmed = sandbox.refs(&["db::dbo.Orders", "--depth", "9"]);
 
     let config = "Client/.nex/config.toml";

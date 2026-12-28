@@ -172,8 +172,9 @@ Unconfirmed:
 - **看不到內容的 SQL 呼叫** 無法確認實際執行內容時，以下呼叫列為 `unsupported_database_call`。能對應到掃描來源的方法仍建立 `CALLS`，不論是否有它的 DLL。
   - 在已辨識的連線上執行 SQL 的擴充方法與 Dapper 的 `CommandDefinition`。有 `using Dapper;` 但未還原提供者時，若連線型別未寫命名空間且以 `Connection` 結尾（例如 `FbConnection`），即使其他類別也定義了 `Execute`，仍會標示這個缺口。寫明命名空間時，除內建提供者外也辨識 `FirebirdSql.Data.FirebirdClient.FbConnection`，其他未知型別不單憑名稱結尾判定。
   - Enterprise Library 的 `GetStoredProcCommand`（含以 `var` 接收命令）、LINQ to SQL 的 `ExecuteCommand` 與 `ExecuteQuery`（含在衍生類別中省略 `this` 的呼叫）、NHibernate 的 `CreateSQLQuery`。未還原套件時，依接收物件的型別（例如 `Database`、`DataContext`、`ISession`）判斷。若型別明確指定其他命名空間（例如 `Other.ISession`），不列為缺口。型別名稱不可得時參考匯入的命名空間與建立物件的工廠，無從辨識時可能漏報。
-  - Entity Framework 直接執行 SQL 的方法（`ExecuteSqlRaw`、`ExecuteSqlInterpolated`、`ExecuteSql`、`ExecuteSqlCommand`、`FromSqlRaw`、`FromSqlInterpolated`、`FromSql`、`SqlQuery`、`SqlQueryRaw` 等，含 `Async`）。`FromSql` 與 `SqlQuery` 也是其他套件常用的名稱，因此呼叫對象的型別名稱明顯無關時不列出。
+  - Entity Framework 直接執行 SQL 的方法（`ExecuteSqlRaw`、`ExecuteSqlInterpolated`、`ExecuteSql`、`ExecuteSqlCommand`、`FromSqlRaw`、`FromSqlInterpolated`、`FromSql`、`SqlQuery`、`SqlQueryRaw` 等，含 `Async`）。`FromSql` 與 `SqlQuery` 也是其他套件常用的名稱，因此呼叫對象的型別名稱明顯無關時，只有引數像 SQL 才列出。
   - 名為 `ExecuteNonQuery`、`ExecuteScalar`、`ExecuteDataset` 等並收到文字的 helper。
+  - 其他沒有掃描、也沒有宣告的方法，只要有引數可還原成像 SQL 的文字，說明為 `… gets SQL, but its code is not analyzed`。判斷依據是陳述式的開頭與結構，`"Select a file"` 與 `"Update failed"` 不算。只寫程序名稱的文字、關鍵字本身不固定的文字（例如 `"SELECT " + p`）、省略 `FROM` 又沒有條件的 `DELETE Orders`、少見的開頭（例如 `GRANT`、`BACKUP`），以及只有字首大寫而讀起來像句子的 SQL（例如 `"Delete from Orders"`）也不算。反過來，`"select file from list"` 這類與 SQL 結構相同的句子會列入。方法可能只是記錄文字，確定會執行時請用 `[[sql_calls]]` 宣告。.NET 本身的方法、建構子與委派不列入。
 - **自訂的 SQL helper** 專案用自己的方法執行 SQL，而方法來自沒有掃描的 DLL，或 nex 看不出參數會被執行時，在 `.nex/config.toml` 宣告：
 
   ```toml
@@ -185,7 +186,7 @@ Unconfirmed:
 
   - 該引數與 `SqlCommand` 的文字以相同方式分析（T-SQL），只有名稱的文字視為執行該程序，內容不固定時列為 `dynamic_sql`。方法在掃描的來源中時，`CALLS` 照常建立。
   - `sql_argument` 依方法宣告的順序計算，擴充方法的 `this` 參數也算一個。具名引數在看得到方法宣告時會對應到正確的參數，看不到時列為 `dynamic_sql`。`params` 只看指定的那一個引數。
-  - 能解析型別時以型別比對，繼承或覆寫宣告類別的方法，以及實作所宣告介面的方法也算。缺少 DLL 時以程式寫出的型別名稱比對，`type` 是完整名稱時，寫出該名稱的檔案還要有對應的 `using`、別名或命名空間。欄位、回傳型別或基底類別寫在其他檔案時，看的是那個檔案。型別名稱沒有出現在掃描的來源中時無法比對，例如 `Create()` 在 DLL 中的 `Factory.Create().RunSql(…)`。外層類別也在缺少的 DLL 中時，巢狀類別要以完整名稱呼叫，或另外宣告外層類別。基底類別在缺少的 DLL 中，而衍生類別自己也有同名方法（覆寫除外）時，不推測呼叫的是哪一個：能確定是衍生類別的方法就不套用宣告，否則列為 `unresolved_call`。
+  - 能解析型別時以型別比對，繼承或覆寫宣告類別的方法，以及實作所宣告介面的方法也算。缺少 DLL 時以程式寫出的型別名稱比對，`type` 是完整名稱時，寫出該名稱的檔案還要有對應的 `using`、別名或命名空間。欄位、回傳型別或基底類別寫在其他檔案時，看的是那個檔案。型別名稱沒有出現在掃描的來源中時無法比對，例如 `Create()` 在 DLL 中的 `Factory.Create().RunSql(…)`。外層類別也在缺少的 DLL 中時，巢狀類別要以完整名稱呼叫，或另外宣告外層類別。基底類別在缺少的 DLL 中，而衍生類別自己也有同名方法（覆寫除外）時，不推測呼叫的是哪一個：能確定是衍生類別的方法就不套用宣告，否則列為 `unresolved_call`。自己的類別實作缺少的介面時也一樣：以介面型別呼叫（`IDb db`）會套用宣告，以類別型別呼叫（`Repo repo`）則視為 `Repo` 自己的方法，不套用也不列缺口。需要時另外宣告該類別，例如 `type = "Shop.Repo"`。
   - 多載的 SQL 位置不同時，可以為同一個方法寫多筆宣告。每一筆都套用到所有多載，因此其他文字參數落在宣告的位置時也會視為 SQL。看得出是連線、交易等型別的引數會略過，收到命令時以命令的文字為準。有文字但不在宣告的位置時列為 `unsupported_database_call`。
   - 改變宣告後 `nex status` 顯示索引過期，下次掃描重新分析 C#。沒有宣告時，設定檔與結果都和以前相同。不認識這個欄位的舊版 nex 會停止並回報設定無效，不會改寫檔案。
 - **資料庫** 支援 `System.Data.SqlClient` 與 `Microsoft.Data.SqlClient`，沒有還原套件也能辨識。其他類別即使叫做 `SqlCommand` 也不算。來源要先用 `nex bind` 綁定資料庫，否則列為候選。
@@ -371,7 +372,7 @@ added  db::dbo.archiveorder  procs/ArchiveOrder.sql:1
 | `nex_deps`、`nex_refs` | `object` 指定物件，可加 `depth`，預設 1。有可能的使用者時，`nex_refs` 在 `data` 之外多回傳 `possible_users`，`candidates` 是已知的候選數 |
 | `nex_path`、`nex_explain` | `from` 與 `to` 指定起終點，可加 `depth`，預設不限 |
 | `nex_impact` | 可選 `base` 快照編號及 `depth`。比對基準與最近一次發布的快照，預設以前一份為基準，只有一份時與自身比較。要包含未掃描修改請在終端機執行 `nex impact` |
-| `nex_gaps` | 無參數。列出快照中的分析缺口與位置 |
+| `nex_gaps` | 列出快照中的分析缺口與位置。可用 `file`（路徑或路徑結尾，可加 `alias::`）、`code`（例如 `dynamic_sql`）與 `object`（引用可能指向的物件）篩選，同時使用時都要符合。快照中沒有這個檔案、代碼或物件時回報錯誤。`object` 只比對候選 ID，沒有候選的缺口不會列出 |
 
 每次查詢都會比對來源檔案雜湊，回傳 `snapshot`、`stale` 與 `data`。過期、離線或尚未掃描時 `stale` 為 `true`。工具不會啟動分析器、發布快照、接受 SQL 或讀取指定路徑。若 SQLite 回報 `readonly_index`，請工作區管理者允許 SQLite 在 `.nex/` 建立 WAL 和 SHM 輔助檔，或用 SQLite 備份功能提供一致的副本，放在可寫入的 `.nex/`。不可只複製使用中的 `index.db`。
 

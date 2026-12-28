@@ -1230,7 +1230,7 @@ fn sql_that_packages_run_is_a_gap() {
     ];
     let own = [
         // Names that are used for other things, and commands with no text.
-        "SqlParser.FromSql(\"SELECT 1\"); SqlParser x = null; x.FromSql(\"SELECT 1\"); x.SqlQuery(p);",
+        "SqlParser.FromSql(\"a\"); SqlParser x = null; x.FromSql(\"a\"); x.SqlQuery(p);",
         "var x = Some.Thing(); x.ExecuteNonQuery(); x.ExecuteReader(CommandBehavior.CloseConnection); x.FromSqlRaw();",
         "var x = Some.Thing(); x.ExecuteReaderAsync(Some.Token);",
         "Order o = null; o.FromSql(\"a\"); \"a\".ExecuteSql(\"b\"); var x = nameof(db.Database.ExecuteSqlRaw);",
@@ -1726,6 +1726,9 @@ fn declared(more: &str, calls: &[SqlCall], cases: &[(&str, &str, &[&str])]) {
     }
 }
 
+/// Not declared, but the text shows that it is SQL.
+const UNDECLARED: &str =
+    "? unsupported_database_call: RunSql gets SQL, but its code is not analyzed";
 const SELECT: &str = "sqlserver \"SELECT 1\" [2]";
 const NO_TEXT: &str = "? dynamic_sql: nothing shows the text that RunSql gets";
 const DYNAMIC: &str = "? dynamic_sql: the text of RunSql is not constant";
@@ -1775,11 +1778,12 @@ fn declared_methods_of_a_missing_library_run_sql() {
             ("", "List<DbHelper> h = null; h[0].RunSql(\"SELECT 1\");", &[SELECT]),
             ("", "((DbHelper)p).RunSql(\"SELECT 1\");", &[SELECT]),
             // Other classes, other methods and other values with that name.
-            ("using DbHelper = Other.Tool;", "DbHelper.RunSql(\"SELECT 1\");", &[]),
+            ("using DbHelper = Other.Tool;", "DbHelper.RunSql(\"SELECT 1\");", &[UNDECLARED]),
             ("", "Other.RunSql(\"SELECT 1\");", &["CALLS Shop/Other.RunSql(System.String)"]),
-            ("", "Unknown.RunSql(\"SELECT 1\");", &[]),
+            ("", "Unknown.RunSql(\"SELECT 1\");", &[UNDECLARED]),
+            // `Other` has that method too, so this one is an `unresolved_call`.
             ("", "Unknown.DbHelper2.RunSql(\"SELECT 1\");", &[]),
-            ("", "DbHelper.Other(\"SELECT 1\"); DbHelper.runsql(\"SELECT 1\");", &[]),
+            ("", "DbHelper.Other(p); DbHelper.runsql(p);", &[]),
             ("", "void RunSql(string s) { } RunSql(\"SELECT 1\");", &[]),
         ],
     );
@@ -1841,21 +1845,33 @@ fn declared_namespaces_tell_equal_names_apart() {
             (
                 "using Shop.Data; using DbHelper = Other.DbHelper;",
                 "DbHelper.RunSql(\"SELECT 1\"); DbHelper h = null; h.RunSql(\"SELECT 1\");",
-                &[],
+                &[UNDECLARED],
             ),
             (
                 "using D = Other.Data;",
                 "D.DbHelper.RunSql(\"SELECT 1\");",
-                &[],
+                &[UNDECLARED],
             ),
-            ("using Other.Data;", "DbHelper.RunSql(\"SELECT 1\");", &[]),
-            ("", "DbHelper.RunSql(\"SELECT 1\");", &[]),
-            ("", "Other.Data.DbHelper.RunSql(\"SELECT 1\");", &[]),
-            ("using Shop;", "Data.DbHelper.RunSql(\"SELECT 1\");", &[]),
+            (
+                "using Other.Data;",
+                "DbHelper.RunSql(\"SELECT 1\");",
+                &[UNDECLARED],
+            ),
+            ("", "DbHelper.RunSql(\"SELECT 1\");", &[UNDECLARED]),
+            (
+                "",
+                "Other.Data.DbHelper.RunSql(\"SELECT 1\");",
+                &[UNDECLARED],
+            ),
+            (
+                "using Shop;",
+                "Data.DbHelper.RunSql(\"SELECT 1\");",
+                &[UNDECLARED],
+            ),
             (
                 "using Shop;",
                 "global::Data.DbHelper.RunSql(\"SELECT 1\");",
-                &[],
+                &[UNDECLARED],
             ),
         ],
     );
@@ -1959,9 +1975,11 @@ fn declared_sql_keeps_its_lines_and_nothing_changes_without_a_declaration() {
         SHOP,
     ];
     let builtin = "6 Shop/A.M ? unsupported_database_call: ExecuteScalar runs SQL in code that is not analyzed";
-    assert_eq!(describe(&analyze(&files)[0]), [builtin]);
+    let gap =
+        "2 Shop/A.M ? unsupported_database_call: RunSql gets SQL, but its code is not analyzed";
+    assert_eq!(describe(&analyze(&files)[0]), [gap, builtin]);
     let other = [declare("Other", &["RunSql", "ExecuteScalar"], 0)];
-    assert_eq!(describe(&analyze_with(&files, &other)[0]), [builtin]);
+    assert_eq!(describe(&analyze_with(&files, &other)[0]), [gap, builtin]);
     let calls = [declare("DbHelper", &["RunSql", "ExecuteScalar"], 0)];
     let results = analyze_with(&files, &calls);
     assert_eq!(
@@ -2317,6 +2335,180 @@ interface IWorker { void Do(string s); } class Worker<T> : IWorker { public virt
             ("", "Worker<int> w = null; w.Do(\"SELECT 1\");", &["CALLS Shop/Worker`1.Do(System.String)", SELECT]),
         ],
     );
+}
+
+/// `Lib` is not in the sources.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn sql_for_a_method_that_is_not_here_is_a_gap() {
+    let gap = "3 Shop/A.M(System.Boolean,System.String) ? unsupported_database_call: Run gets SQL, but its code is not analyzed";
+    let sql = [
+        "SELECT Id FROM dbo.Orders",
+        "select id from orders",
+        "Select Id From Orders",
+        "Select * from Orders",
+        "SELECT a FROM dbo.x a WHERE a.i = 1",
+        "SELECT 1",
+        "SELECT @@VERSION",
+        "SELECT dbo.Total(1)",
+        " /* why */ -- how\\n (SELECT TOP 5 Id FROM Orders)",
+        "SELECT Id FROM Orders WHERE Name = 'select the item'",
+        "INSERT INTO Orders (Id) VALUES (1)",
+        "INSERT Orders SELECT 1",
+        "UPDATE Orders SET Id = 1",
+        "DELETE FROM Orders",
+        "DELETE o FROM dbo.Orders o",
+        "DELETE Orders WHERE Id = 1",
+        "MERGE INTO Orders o USING x ON o.i = x.i WHEN MATCHED THEN DELETE;",
+        "WITH c AS (SELECT 1 x) SELECT * FROM c",
+        "EXEC SaveOrder 1",
+        "EXEC (@sql)",
+        "CREATE TABLE #t (i int)",
+        "DROP PROCEDURE dbo.SaveOrder",
+        "TRUNCATE TABLE Orders",
+        "DECLARE @i int = 1; SELECT @i",
+        "SET NOCOUNT ON; DELETE FROM Orders",
+        "IF EXISTS (SELECT 1) SELECT 2",
+        "IF OBJECT_ID('dbo.T') IS NOT NULL DROP TABLE dbo.T",
+        "IF @x = 1 DELETE FROM Orders",
+        "SET IDENTITY_INSERT dbo.Orders ON; INSERT INTO Orders (Id) VALUES (1)",
+        "BEGIN UPDATE Orders SET Id = 1 END",
+        "USE Shop; DELETE FROM Orders",
+        "Insert into Orders (Id) values (1)",
+        "Select Id, Name from Orders order by Name",
+        "INSERT INTO Orders WITH (TABLOCK) (Id) SELECT 1",
+        "INSERT INTO Orders (Id) -- cols\\n VALUES (1)",
+        "UPDATE dbo.Orders -- only one\\nSET Id = 1",
+        "SELECT Id FROM /* t */ dbo.Orders",
+        "DELETE -- all\\n FROM Orders",
+        "EXEC /* x */ dbo.SaveOrder",
+        "WITH c AS -- first\\n (SELECT 1 x) SELECT * FROM c",
+        "CREATE VIEW dbo.V (Id) AS SELECT 1 x",
+        "USE Shop\\nGO\\nSELECT Id FROM Orders",
+        "WHILE 1=1 DELETE TOP (100) FROM Orders",
+        "IF (SELECT COUNT(*) FROM Orders) > 0 SELECT 1",
+        "SET ROWCOUNT 10; DELETE FROM Orders",
+        "INSERT INTO a (Id) (SELECT 1)",
+        "INSERT INTO a SELECT 1",
+        "BULK INSERT Orders FROM 'f'",
+        "DECLARE c CURSOR FOR SELECT Id FROM Orders",
+        "WITH XMLNAMESPACES ('x' AS a) SELECT Id FROM Orders",
+        "{call dbo.SaveOrder(?)}",
+        "exec dbo.SaveOrder :id",
+        "DELETE Orders WITH (ROWLOCK) WHERE Id = 1",
+        "IF (NOT EXISTS (SELECT 1 FROM Orders)) SELECT 1",
+        "USE Shop\\nDELETE FROM Orders",
+        "EXEC dbo.SaveOrder :id, :name",
+        "Select count(1) from Orders",
+    ];
+    let text = [
+        "Select a file",
+        "Select a file from the list",
+        "Select an order from the list",
+        "select a file from the list",
+        "Select file from list",
+        "Select (optional)",
+        "Update failed",
+        "Update the set of files = done",
+        "Update settings",
+        "Delete failed",
+        "Delete file from server",
+        "Insert card (required)",
+        "Insert into slot",
+        "Create table failed",
+        "Drop table failed",
+        "Execute failed",
+        "Execute failed: System.Exception",
+        "While 5 files remain",
+        "If (needed) select more",
+        "Declare your cursor",
+        "Bulk insert failed",
+        "Executing Shop.Import",
+        "Executing batch = 1",
+        "Execution finished; 5 rows",
+        "executing order",
+        "Executor.Run",
+        "Delete fromage.x",
+        "Create view model for Shop.Web",
+        "Begin update of dbo.Orders",
+        "Use Shop.Web; then restart",
+        "With as much as possible",
+        "Set value = 1",
+        "Merge failed",
+        "Begin",
+        "If exists",
+        "SELECT",
+        "selected from dbo.Orders",
+        "Please SELECT Id FROM dbo.Orders",
+        "dbo.SaveOrder",
+        "",
+    ];
+    let quoted = |text: &str| format!("Lib.Run(\"{text}\");");
+    let calls = sql.iter().map(|t| (quoted(t), true));
+    let calls = calls.chain(text.iter().map(|t| (quoted(t), false)));
+    let one = "SELECT Id FROM dbo.Orders";
+    let others = [
+        (format!("Lib.Run(1, name: \"{one}\");"), true),
+        (
+            format!("var s = \"{one}\"; s += \" WHERE Id = \" + p; Lib.Run(s);"),
+            true,
+        ),
+        (format!("Lib.Run($\"{one}{{p}}\");"), true),
+        (format!("Some.Factory.Create().Run(\"{one}\");"), true),
+        (format!("Lib.Instance?.Run(\"{one}\");"), true),
+        (format!("\"{one}\".Run();"), true),
+        (format!("var s = \"{one}\"; s?.Run();"), true),
+        (
+            "Lib.Run(\"INSERT INTO Orders (Id) VALUES \" + p);".into(),
+            true,
+        ),
+        ("Lib.Run($\"INSERT INTO Orders VALUES {p}\");".into(), true),
+        ("Lib.Run(\"UPDATE Orders SET \" + p);".into(), true),
+        ("Lib.Run(\"INSERT INTO Orders (Id) \" + p);".into(), true),
+        ("Lib.Run(\"SELECT \" + p);".into(), false),
+        ("Lib.Run(\"Insert into slot \" + p);".into(), false),
+        (
+            "Lib.Run(\"UPDATE Orders SET \" + p + \" WHERE Id IN (1, 2)\");".into(),
+            true,
+        ),
+        ("Lib.Run(\"Update failed \" + p);".into(), false),
+        ("Lib.Run(\"Insert failed, values \" + p);".into(), false),
+        ("Lib.Run(p);".into(), false),
+        (format!("System.Console.WriteLine(\"{one}\");"), false),
+        (format!("string.Format(\"{one} {{0}}\", p).Trim();"), false),
+        (
+            format!("System.Console.WriteLine(\"{one}\", new Missing());"),
+            false,
+        ),
+        (format!("Own(\"{one}\");"), false),
+        (format!("Own(\"{one}\", new Missing());"), false),
+        (
+            format!("System.Action<string> f = null; f(\"{one}\");"),
+            false,
+        ),
+        (format!("_ = nameof(System.String) + \"{one}\";"), false),
+    ];
+    let cases: Vec<_> = calls.chain(others).collect();
+    let code = |body: &str| {
+        with_connection(body).replace(
+            "SqlConnection c;",
+            "SqlConnection c; void Own(string s, int i = 0) { }",
+        )
+    };
+    let code: Vec<_> = cases.iter().map(|(body, _)| code(body)).collect();
+    let paths: Vec<_> = (0..cases.len())
+        .map(|i| (format!("s{i}/A.cs"), format!("s{i}/Shop.csproj")))
+        .collect();
+    let files = paths.iter().zip(&code).flat_map(|((file, project), code)| {
+        [(file.as_str(), code.as_str()), (project.as_str(), SHOP.1)]
+    });
+    let results = analyze(&files.collect::<Vec<_>>());
+    for (i, (body, is_gap)) in cases.iter().enumerate() {
+        let mut found = describe(&results[2 * i]);
+        found.retain(|line| line.contains("unsupported_database_call"));
+        let expected: &[&str] = if *is_gap { &[gap] } else { &[] };
+        assert_eq!(found, expected, "{body}");
+    }
 }
 
 #[test]
