@@ -11,7 +11,8 @@ internal sealed partial class Commands
     /// Whether the settings explain the SQL of a call. The call itself is still a relation
     /// when the sources have the method.
     /// </summary>
-    public bool IsDeclared(InvocationExpressionSyntax node, IMethodSymbol? method, SymbolInfo info, int? owner, int line)
+    /// <param name="hasRival">Whether the call becomes a gap anyway.</param>
+    public bool IsDeclared(InvocationExpressionSyntax node, IMethodSymbol? method, SymbolInfo info, bool hasRival, int? owner, int line)
     {
         if (solution.SqlCalls.Count == 0 || (method?.Name ?? NameOf(node.Expression)) is not { } name)
             return false;
@@ -25,7 +26,8 @@ internal sealed partial class Commands
             // Without the missing base the compiler takes one that is here. It is no gap then.
             if (method is null || !found.Exists(f => f.IsOf is null))
                 return false;
-            result.Report(owner, "unresolved_call", $"nothing shows which {name} is meant; a base class is missing", line);
+            if (!hasRival)
+                result.Report(owner, "unresolved_call", $"nothing shows which {name} is meant; a base class is missing", line);
             return true;
         }
         // The declared method comes before an extension method that is only named alike.
@@ -209,21 +211,19 @@ internal sealed partial class Commands
         return method.ReducedFrom is null && users.Any(user => Bases(user).Any(t => SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner))
             && Bases(user).TakeWhile(t => !SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner))
                 // The one before it can also be another constraint.
-                .Any(t => IsNamed(t, declared) && Bases(t).Any(b => SymbolEqualityComparer.Default.Equals(b.OriginalDefinition, owner))));
+                .Any(t => IsNamed(t, declared) && WithInterfaces(t).Any(b => SymbolEqualityComparer.Default.Equals(b.OriginalDefinition, owner))));
     }
 
     /// <summary>
     /// Whether a type that is not here stands beside the one with the method, as in
-    /// `where T : IKnown, IMissing`, and can have a form of it that fits the arguments better.
+    /// `where T : IKnown, IMissing`, and can have the method that is meant.
     /// </summary>
     public bool HasMissingRival(InvocationExpressionSyntax node, IMethodSymbol method)
     {
-        if (method.ReducedFrom is not null || Receiver(node.Expression) is not { } receiver || model.GetTypeInfo(receiver).Type is not { } user)
-            return false;
-        var arguments = node.ArgumentList.Arguments;
-        // Nothing fits better than a parameter for each argument, of the very same type.
-        if (!method.IsGenericMethod && arguments.Count == method.Parameters.Length && !method.Parameters.Any(p => p.IsParams)
-            && arguments.All(a => a.Expression is not InterpolatedStringExpressionSyntax && !IsUnknown(a.Expression) && model.GetConversion(a.Expression).IsIdentity))
+        // Without a receiver, only an interface can get methods from several types.
+        var user = Receiver(node.Expression) is { } receiver ? model.GetTypeInfo(receiver).Type
+            : model.GetEnclosingSymbol(node.SpanStart)?.ContainingType is { TypeKind: TypeKind.Interface } around ? around : null;
+        if (method.ReducedFrom is not null || user is null)
             return false;
         var seen = new HashSet<ISymbol>(SymbolEqualityComparer.Default) { method.ContainingType.OriginalDefinition };
         var open = new Stack<ITypeSymbol>([user]);
@@ -237,7 +237,8 @@ internal sealed partial class Commands
                 continue;
             // The compiler drops a constraint like `IMissing?`, so it is taken as it is written.
             IEnumerable<ITypeSymbol?> parents = one is ITypeParameterSymbol parameter
-                ? parameter.ConstraintTypes.Concat(parameter.DeclaringSyntaxReferences.SelectMany(r => Parents(r.GetSyntax()))
+                ? parameter.DeclaringMethod?.OverriddenMethod is { } overridden ? [overridden.OriginalDefinition.TypeParameters[parameter.Ordinal]]
+                : parameter.ConstraintTypes.Concat(parameter.DeclaringSyntaxReferences.SelectMany(r => Parents(r.GetSyntax()))
                     .Select(t => solution.Model(t.SyntaxTree).GetTypeInfo(t).Type))
                 : one.TypeKind == TypeKind.Interface ? one.Interfaces : new[] { one.BaseType };
             foreach (var parent in parents.OfType<ITypeSymbol>())

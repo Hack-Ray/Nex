@@ -199,7 +199,7 @@ Unconfirmed:
 - **語法錯誤** 只略過該檔案，列為 `parse_error`。超過 4 MiB、巢狀超過 100 層或變數展開過大的專案檔列為 `analysis_failed`，不影響其他檔案。
 - **未涵蓋** `.razor`、`.cshtml`、`.xaml`、VB、F#、產生的原始碼、反射、相依性注入的設定，以及委派最後呼叫哪個方法。Entity Framework 的 LINQ、model 對應與 migration 執行的 SQL 不分析，也不列缺口。`.vbproj` 與 `.fsproj` 不讀取，它們引用共用 DLL 時不會列為建置候選，也沒有提示，更換 DLL 時請另外確認。
 - **.NET 的型別** 所有專案都沿用舊版分析程式的宣告，與執行分析程式的 .NET 版本無關。除了 `System.Collections.Immutable` 與 `System.Reflection.Metadata` 沿用 Roslyn 相依的 9.0.0 版，其餘使用 .NET 8 參考組件。專案自己的方法即使與較新 .NET 的方法同名，仍會列入。
-- **外部套件** 除了上述資料庫呼叫，對 .NET 與未掃描套件的呼叫不列入圖，也不算缺口。看不出型別的呼叫只有在掃描的來源中有同名成員時才列為 `unresolved_call`。泛型條件或介面繼承了數個型別，其中有缺少的型別時（例如 `where T : IKnown, IMissing`），同名方法可能在缺少的那一個。只有引數與 `IKnown` 方法的參數個數、型別完全相同時才建立 `CALLS`，否則也列為 `unresolved_call`。
+- **外部套件** 除了上述資料庫呼叫，對 .NET 與未掃描套件的呼叫不列入圖，也不算缺口。看不出型別的呼叫只有在掃描的來源中有同名成員時才列為 `unresolved_call`。泛型條件或介面繼承了數個型別，其中有缺少的型別時（例如 `where T : IKnown, IMissing`），同名方法可能在缺少的那一個。因此呼叫也列為 `unresolved_call`，不從引數推測。`IKnown` 自己繼承 `IMissing` 時不受影響。
 
 ##### 更換共用 DLL
 
