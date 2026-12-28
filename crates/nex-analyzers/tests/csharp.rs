@@ -1759,7 +1759,7 @@ fn declared_methods_of_a_missing_library_run_sql() {
             ("", "var s = \"SELECT \" + 1; DbHelper.RunSql(s);", &[SELECT]),
             // What cannot be known is never silent.
             ("", "DbHelper.RunSql(p);", &[DYNAMIC]),
-            ("", "DbHelper.RunSql($\"SELECT {id}\");", &[PART, "sqlserver \"SELECT \\u{fdd0}\" [2]"]),
+            ("", "DbHelper.RunSql($\"SELECT {id}\");", &[PART, "sqlserver \"SELECT \\u{fdd1}\" [2]"]),
             ("", "DbHelper.RunSql(Names.Get());", &[DYNAMIC]),
             ("", "DbHelper.RunSql(sql: \"SELECT 1\");", &[NO_TEXT]),
             ("", "DbHelper.RunSql();", &[NO_TEXT]),
@@ -2006,7 +2006,11 @@ fn sql_of(cases: &[(&str, &[&str])]) {
         let owner = "Shop/A.M(System.Boolean,System.String) ";
         let found: Vec<_> = describe(&results[2 * i])
             .iter()
-            .map(|line| line.replace(owner, "").replace("\\u{fdd0}", "?"))
+            .map(|line| {
+                line.replace(owner, "")
+                    .replace("\\u{fdd0}", "?")
+                    .replace("\\u{fdd1}", "#")
+            })
             .collect();
         assert_eq!(found, *expected, "{body}");
     }
@@ -2163,6 +2167,15 @@ new SqlCommand(p, c);",
         (
             "var s = \"SELECT 1\"; string.Concat(s += \", 2\", new SqlCommand(s, c));",
             &["3 sqlserver \"SELECT 1, 2\" [3]"],
+        ),
+        // A number brings no clause, also as text. A format can.
+        (
+            "int n = p.Length; long? m = n; new SqlCommand(\"UPDATE a SET x = @x\" + n + \" WHERE i = @i\" + m + n.ToString(), c);",
+            &[&three, "3 sqlserver \"UPDATE a SET x = @x# WHERE i = @i##\" [3]"],
+        ),
+        (
+            "new SqlCommand($\"SELECT {p.Length} {p.Length:N0} {p.Length.ToString(p)} {System.DayOfWeek.Monday} {b}\", c);",
+            &[&three, "3 sqlserver \"SELECT # ? ? ? ?\" [3]"],
         ),
         // The left side is read before the right one runs.
         (

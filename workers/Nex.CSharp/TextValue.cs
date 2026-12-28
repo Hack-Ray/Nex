@@ -18,6 +18,9 @@ internal sealed class TextValue
     /// <summary>Stands for a part that is not known. No text has it: Unicode reserves it for use inside of programs.</summary>
     private const char Hole = '\uFDD0';
 
+    /// <summary>Stands for a number that is not known. It brings no names or clauses.</summary>
+    private const char Number = '\uFDD1';
+
     private readonly List<Part> _parts;
 
     private TextValue(List<Part> parts) => _parts = parts;
@@ -26,9 +29,11 @@ internal sealed class TextValue
 
     public static TextValue Unknown(int line) => Of(Hole.ToString(), line);
 
+    public static TextValue UnknownNumber(int line) => Of(Number.ToString(), line);
+
     public static TextValue Literal(SyntaxToken token, string text, SourceFile file) => new([LiteralPart(token, text, file)]);
 
-    public bool IsWhole => !Text.Contains(Hole);
+    public bool IsWhole => !Text.AsSpan().ContainsAny(Hole, Number);
 
     /// <summary>Whether anything of it is known that can matter.</summary>
     public bool IsKnown => Text.Any(char.IsLetter);
@@ -117,7 +122,7 @@ internal sealed class TextValue
                 if (last == '\n' || (last == '\r' && now != '\n'))
                     (row, hasWord) = (line, false);
                 // The part has no line of its own before this, so it still is at its first one.
-                if (line != row && end == "" && hasWord && now is not (Hole or '\r' or '\n')
+                if (line != row && end == "" && hasWord && now is not (Hole or Number or '\r' or '\n')
                     && (last == ' ' || now == ' ' || Alone.Contains(last) || Alone.Contains(now)))
                 {
                     (row, hasWord) = (line, false);

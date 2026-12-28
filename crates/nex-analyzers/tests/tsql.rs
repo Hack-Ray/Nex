@@ -960,6 +960,21 @@ fn text_with_unknown_parts_keeps_the_names_that_are_written() {
         ("DELETE o FROM dbo.a a JOIN dbo.b b ON a.x = 5\u{fdd0}", &["1 - READS dbo.a", "1 - READS dbo.b", "1 - maybe WRITES o"]),
         ("UPDATE o SET x = 1 FROM dbo.a a JOIN dbo.b b ON a.x = @v\u{fdd0}", &["1 - READS dbo.a", "1 - READS dbo.b", "1 - maybe WRITES o"]),
         // The current database is not the one of the source.
+        // Nothing after a WHERE can say what the target is.
+        ("DELETE FROM o WHERE 1 = 1 \u{fdd0}", &["1 - WRITES o"]),
+        ("DELETE o WHERE 1 = 1 \u{fdd0} AND \u{fdd0}", &["1 - WRITES o"]),
+        ("UPDATE o SET x = 1 WHERE i = 1 \u{fdd0}", &["1 - WRITES o"]),
+        ("UPDATE o SET x = 1 WHERE i = 1\u{fdd0}", &["1 - WRITES o"]),
+        ("UPDATE o SET x = 1 WHERE i = 1 \u{fdd0}; UPDATE o SET x = 1 \u{fdd0}", &["1 - WRITES o", "1 - maybe WRITES o"]),
+        ("DELETE FROM o \u{fdd0}", &["1 - maybe WRITES o"]),
+        ("DELETE o FROM dbo.a a WHERE 1 = 1 \u{fdd0}", &["1 - READS dbo.a", "1 - WRITES o"]),
+        // U+FDD1 is a number.
+        ("UPDATE o SET x = @x\u{fdd1} WHERE i = @i\u{fdd1}", &["1 - WRITES o"]),
+        ("UPDATE o SET x = 5\u{fdd1}", &["1 - WRITES o"]),
+        ("UPDATE o SET x = @x\u{fdd1}\u{fdd0} WHERE i = 1", &["1 - maybe WRITES o"]),
+        ("DELETE TOP (\u{fdd1}) o WHERE i IN (\u{fdd1}, -\u{fdd1})", &["1 - WRITES o"]),
+        ("SELECT * FROM dbo.a\u{fdd1} JOIN [dbo].[b\u{fdd1}] ON 1 = \u{fdd1} JOIN \u{fdd1}.c ON 1 = 1", &["1 - ? parse_error: syntax error 46010; this SQL input is not analyzed"]),
+        ("SELECT * FROM dbo.a\u{fdd1}, [dbo].[b\u{fdd1}], dbo.c", &["1 - READS dbo.c"]),
         ("USE \u{fdd0}; SELECT * FROM dbo.a", &["1 - ? unknown_database: the current database is unknown after a skipped batch with USE"]),
         // No form makes this valid.
         ("SELECT * FROM dbo.a\nWHERE ) \u{fdd0}", &["2 - ? parse_error: syntax error 46010; this SQL input is not analyzed"]),
