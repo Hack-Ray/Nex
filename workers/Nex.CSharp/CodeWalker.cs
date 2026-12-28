@@ -288,7 +288,10 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
             return;
         if (method is not null)
         {
-            Refer(method, line);
+            if (_solution.Members.Find(method, _unit) is not null && _commands.HasMissingRival(node, method))
+                _result.Report(_owner, "unresolved_call", $"nothing shows which {name} is meant; a constraint or base interface is missing", line);
+            else
+                Refer(method, line);
         }
         else if (info.CandidateReason == CandidateReason.OverloadResolutionFailure
             && info.CandidateSymbols.Length > 1 && info.CandidateSymbols.Any(s => _solution.Members.Find(s, _unit) is not null))

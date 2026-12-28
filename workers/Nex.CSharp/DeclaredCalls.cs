@@ -207,7 +207,43 @@ internal sealed partial class Commands
         // A class can also inherit the method: `OrderHelper.RunSql` of `OrderHelper : DbHelper`.
         var owner = method.ContainingType.OriginalDefinition;
         return method.ReducedFrom is null && users.Any(user => Bases(user).Any(t => SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner))
-            && Bases(user).TakeWhile(t => !SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner)).Any(t => IsNamed(t, declared)));
+            && Bases(user).TakeWhile(t => !SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner))
+                // The one before it can also be another constraint.
+                .Any(t => IsNamed(t, declared) && Bases(t).Any(b => SymbolEqualityComparer.Default.Equals(b.OriginalDefinition, owner))));
+    }
+
+    /// <summary>
+    /// Whether a type that is not here stands beside the one with the method, as in
+    /// `where T : IKnown, IMissing`, and can have a form of it that fits the arguments better.
+    /// </summary>
+    public bool HasMissingRival(InvocationExpressionSyntax node, IMethodSymbol method)
+    {
+        if (method.ReducedFrom is not null || Receiver(node.Expression) is not { } receiver || model.GetTypeInfo(receiver).Type is not { } user)
+            return false;
+        var arguments = node.ArgumentList.Arguments;
+        // Nothing fits better than a parameter for each argument, of the very same type.
+        if (!method.IsGenericMethod && arguments.Count == method.Parameters.Length && !method.Parameters.Any(p => p.IsParams)
+            && arguments.All(a => a.Expression is not InterpolatedStringExpressionSyntax && !IsUnknown(a.Expression) && model.GetConversion(a.Expression).IsIdentity))
+            return false;
+        var seen = new HashSet<ISymbol>(SymbolEqualityComparer.Default) { method.ContainingType.OriginalDefinition };
+        var open = new Stack<ITypeSymbol>([user]);
+        while (open.TryPop(out var one))
+        {
+            one = NotNull(one);
+            if (one.TypeKind == TypeKind.Error)
+                return true;
+            // What the type with the method inherits itself is hidden by it.
+            if (!seen.Add(one.OriginalDefinition))
+                continue;
+            // The compiler drops a constraint like `IMissing?`, so it is taken as it is written.
+            IEnumerable<ITypeSymbol?> parents = one is ITypeParameterSymbol parameter
+                ? parameter.ConstraintTypes.Concat(parameter.DeclaringSyntaxReferences.SelectMany(r => Parents(r.GetSyntax()))
+                    .Select(t => solution.Model(t.SyntaxTree).GetTypeInfo(t).Type))
+                : one.TypeKind == TypeKind.Interface ? one.Interfaces : new[] { one.BaseType };
+            foreach (var parent in parents.OfType<ITypeSymbol>())
+                open.Push(parent);
+        }
+        return false;
     }
 
     /// <summary>

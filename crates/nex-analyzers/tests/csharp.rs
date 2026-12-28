@@ -2824,6 +2824,113 @@ fn declared_interfaces_and_derived_classes_with_their_own_forms() {
     }
 }
 
+/// The compiler takes the method that is here. A type that is not may have one that fits better.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn a_missing_constraint_can_have_the_method_that_is_called() {
+    let known = "interface IKnown { void Run(object o); void Run(string s, object o); void Exact(string s); void Exact(); void Any<T>(T t); void Many(params string[] s); void Rest(string s, int i = 0); } interface ILeft { void Run(object o); } interface IRight { } interface IBoth : ILeft, Vendor.IDb { } interface IOwn : Vendor.IDb { void Run(object o); } class Known { public void Run(object o) { } } class Child : Vendor.Base { public void Run(object o) { } }";
+    let of = |constraints: &str, call: &str| {
+        format!("void M<T>(T t) where T : {constraints} {{ t.{call}; }}")
+    };
+    let mut cases = Vec::new();
+    for constraints in [
+        "IKnown, Vendor.IDb",
+        "Vendor.IDb, IKnown",
+        "class, IKnown, Vendor.IDb<int>, new()",
+        "IRight, Vendor.IDb, IKnown",
+        "IKnown, Vendor.IDb?",
+    ] {
+        for (call, is_sure) in [
+            ("Run(\"a\")", false),
+            ("Run(\"a\", 1)", false),
+            ("Run(Vendor.Lib.Get())", false),
+            ("Any(\"a\")", false),
+            ("Many(\"a\")", false),
+            ("Rest(\"a\")", false),
+            ("Run(new object())", true),
+            ("Exact(\"a\")", true),
+            ("Exact()", true),
+        ] {
+            cases.push((of(constraints, call), is_sure));
+        }
+    }
+    let run = "Run(\"a\")";
+    cases.extend([
+        (of("Known, Vendor.IDb", run), false),
+        (of("IBoth", run), false),
+        (format!("void M(IBoth t) {{ t.{run}; }}"), false),
+        (
+            format!("void M<T, U>(U t) where T : IKnown, Vendor.IDb where U : T {{ t.{run}; }}"),
+            false,
+        ),
+        (
+            format!("void M<T>(T t) where T : IKnown, Vendor.IDb {{ t?.{run}; }}"),
+            false,
+        ),
+        // Nothing is missing next to the method.
+        (of("IKnown", run), true),
+        (of("IKnown, IRight", run), true),
+        (of("class, IKnown, new()", run), true),
+        (of("IOwn", run), true),
+        (of("Child", run), true),
+        (format!("void M(IOwn t) {{ t.{run}; }}"), true),
+        (format!("void M(Child t) {{ t.{run}; }}"), true),
+    ]);
+    let files: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (body, _))| {
+            [
+                (
+                    format!("s{i}/A.cs"),
+                    format!("{known} class A {{ {body} }}"),
+                ),
+                (format!("s{i}/Shop.csproj"), SHOP.1.to_owned()),
+            ]
+        })
+        .collect();
+    let files: Vec<_> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let results = analyze_with(&files, &[]);
+    let mut wrong = Vec::new();
+    for (i, (body, is_sure)) in cases.iter().enumerate() {
+        let one = &results[2 * i];
+        let calls = one.references.iter().filter(|r| r.kind == "CALLS").count();
+        let gaps = one
+            .findings
+            .iter()
+            .filter(|f| f.code == "unresolved_call")
+            .count();
+        if (calls == 1, gaps == 1) != (*is_sure, !is_sure) {
+            wrong.push(format!("{body}: {calls} calls, {:?}", one.findings));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The order of the constraints means nothing.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_interfaces_next_to_others_in_any_order() {
+    let known = "interface IKnown { void RunSql(TYPE value); }";
+    for name in ["IDb", "Shop.Data.IDb"] {
+        let calls = [declare(name, &["RunSql"], 0)];
+        for (kind, count) in [("object", 0), ("int", 0), ("string", 0)] {
+            for constraints in ["IKnown, IDb", "IDb, IKnown"] {
+                let code = format!("using Shop.Data; {} class A {{ void M<T>(T t) where T : {constraints} {{ t.RunSql(\"SELECT 1\"); }} }}", known.replace("TYPE", kind));
+                let results = analyze_with(&[("s/A.cs", &code), SHOP], &calls);
+                let gaps = results[0]
+                    .findings
+                    .iter()
+                    .filter(|f| f.code == "unresolved_call");
+                let what = format!("{name} {constraints} {kind}: {:?}", results[0].findings);
+                assert_eq!(results[0].fragments.len(), count, "{what}");
+                // A form for the very same text is the one that is called.
+                assert_eq!(gaps.count(), usize::from(kind != "string"), "{what}");
+            }
+        }
+    }
+}
+
 /// Each code is a project with `using Shop.Data`. `Vendor` is missing too.
 fn declared_in(calls: &[SqlCall], cases: &[(&str, usize)]) {
     let files: Vec<_> = cases
