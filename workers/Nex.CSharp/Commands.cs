@@ -414,7 +414,7 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
             return false;
         // An extension method gets the text before the dot.
         var texts = node.ArgumentList.Arguments.Select(a => a.Expression)
-            .Concat(node.Expression is MemberAccessExpressionSyntax { Expression: var receiver } && IsString(receiver) ? [receiver] : []);
+            .Concat(Receiver(node.Expression) is { } receiver && IsString(receiver) ? [receiver] : []);
         if (!texts.Any(t => (IsString(t) || IsUnknown(t)) && IsSql(t)))
             return false;
         result.Report(owner, "unsupported_database_call", $"{method?.Name ?? NameOf(node.Expression) ?? "a method"} gets SQL, but its code is not analyzed", line);
