@@ -120,13 +120,22 @@ internal sealed partial class Commands
         var info = types.GetSymbolInfo(node);
         if (info.Symbol is IMethodSymbol method)
             return IsOf(declared, method, users) || (method.ReducedFrom is not null && users.Any(t => Inherits(t, declared)));
+        // With arguments of unknown types several forms can be meant.
+        var methods = info.CandidateSymbols.OfType<IMethodSymbol>().ToList();
+        if (methods.Count > 0 && methods.TrueForAll(m => IsOf(declared, m, users)))
+            return true;
         // The methods of a missing type are unknown. They come before extension methods, and
-        // fit when those of a derived class do not.
+        // are only meant when no method of a derived class can be.
+        var own = methods.Where(m => m.ReducedFrom is null).ToList();
+        if (own.Exists(m => m.MethodKind == MethodKind.LocalFunction || CanFit(m, node, types)))
+            return false;
+        // The closest class around the call that has a method of that name hides all others.
+        if (receiver is null && own.Count > 0)
+            users = users.Where(u => own.Exists(m => Bases(u).Any(t => SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, m.ContainingType.OriginalDefinition)))).Take(1);
         if (users.Any(t => Inherits(t, declared)))
             return true;
-        // With arguments of unknown types several forms can be meant.
-        if (info.CandidateSymbols.OfType<IMethodSymbol>().ToList() is [_, ..] methods)
-            return methods.TrueForAll(m => IsOf(declared, m, users));
+        if (methods.Count > 0)
+            return false;
         if (receiver is null)
         {
             return UsingsAt(node).Any(u => u.StaticKeyword != default
@@ -137,13 +146,46 @@ internal sealed partial class Commands
             && (types.GetAliasInfo(receiver)?.Target.Name ?? (IsName(receiver) ? NameOf(receiver) : null)) == declared;
     }
 
+    /// <summary>Whether the arguments leave a method possible. One of an unknown type fits everywhere.</summary>
+    private static bool CanFit(IMethodSymbol method, InvocationExpressionSyntax node, SemanticModel types)
+    {
+        var arguments = node.ArgumentList.Arguments;
+        var parameters = method.OriginalDefinition.Parameters;
+        var hasList = parameters is [.., { IsParams: true }];
+        if ((arguments.Count > parameters.Length && !hasList) || arguments.Count < parameters.Count(p => !p.IsOptional && !p.IsParams))
+            return false;
+        for (var i = 0; i < arguments.Count; i++)
+        {
+            var parameter = arguments[i].NameColon is { Name.Identifier.ValueText: var name }
+                ? parameters.FirstOrDefault(p => p.Name == name)
+                : i < parameters.Length ? parameters[i] : parameters[^1];
+            if (parameter is null)
+                return false;
+            var value = arguments[i].Expression;
+            if (types.GetTypeInfo(value).Type is not { } type || HasUnknown(type) || HasUnknown(parameter.Type))
+                continue;
+            if (!types.ClassifyConversion(value, parameter.Type).IsImplicit
+                && !(parameter.IsParams && types.ClassifyConversion(value, TypeOfOne(parameter)!).IsImplicit))
+                return false;
+        }
+        return true;
+
+        static bool HasUnknown(ITypeSymbol type) => type switch
+        {
+            { TypeKind: TypeKind.Error or TypeKind.TypeParameter or TypeKind.Dynamic } => true,
+            IArrayTypeSymbol list => HasUnknown(list.ElementType),
+            INamedTypeSymbol one => one.TypeArguments.Any(HasUnknown),
+            _ => false,
+        };
+    }
+
     /// <summary>A type parameter can also be what is left of a call whose types are missing.</summary>
     private static bool IsKnown(ITypeSymbol type) => type.TypeKind is not (TypeKind.Error or TypeKind.TypeParameter);
 
     /// <summary>The first model that knows a type decides. Both are for the file with the name.</summary>
     private static ITypeSymbol? Resolve(TypeSyntax name, SemanticModel usual, SemanticModel declared) =>
-        usual.GetSymbolInfo(name).Symbol is ITypeSymbol known && IsKnown(known) ? known
-            : declared.GetSymbolInfo(name).Symbol as ITypeSymbol ?? declared.GetTypeInfo(name).Type;
+        usual.GetSymbolInfo(name).Symbol is ITypeSymbol known && IsKnown(NotNull(known)) ? NotNull(known)
+            : (declared.GetSymbolInfo(name).Symbol as ITypeSymbol ?? declared.GetTypeInfo(name).Type) is { } type ? NotNull(type) : null;
 
     private static bool IsOf(string declared, IMethodSymbol method, IEnumerable<ITypeSymbol> users)
     {
@@ -180,9 +222,13 @@ internal sealed partial class Commands
             var written = one.DeclaringSyntaxReferences.Where(r => solution.File(r.SyntaxTree) is not null)
                 .SelectMany(r => Parents(r.GetSyntax())).ToList();
             var parents = written.Select(t => Resolve(t, solution.Model(t.SyntaxTree), solution.DeclaredModel(t.SyntaxTree)));
-            // From a library, or an overriding method, which does not repeat the constraints.
+            // An overriding method does not repeat the constraints.
             if (written.Count == 0)
-                parents = one is ITypeParameterSymbol parameter ? parameter.ConstraintTypes : one.Interfaces.Append(one.BaseType);
+            {
+                parents = one is not ITypeParameterSymbol parameter ? one.Interfaces.Append(one.BaseType)
+                    : parameter.DeclaringMethod?.OverriddenMethod is { } overridden ? [overridden.OriginalDefinition.TypeParameters[parameter.Ordinal]]
+                    : parameter.ConstraintTypes;
+            }
             foreach (var parent in parents)
             {
                 if (parent is not null)
