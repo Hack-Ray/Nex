@@ -38,18 +38,19 @@ internal static partial class SqlText
     private static partial Regex Space();
 
     /// <summary>What can come before the statement that tells.</summary>
-    [GeneratedRegex(@"\A(?:[\s;('\uFEFF]+|use\s+" + Part + @"(?:\s*;|\s+go\s)|begin\s+(?=(?:select|insert|update|delete|merge|exec|execute|declare|set|if|begin)\b))+", Options)]
+    [GeneratedRegex(@"\A(?:[\s;('\uFEFF]+|use\s+" + Part + @"(?:\s*;|\s+go\s|[ \t]*[\r\n])|begin\s+(?=(?:select|insert|update|delete|merge|exec|execute|declare|set|if|begin)\b))+", Options)]
     private static partial Regex Start();
 
     [GeneratedRegex(@"\A(?:"
         + @"select\b ?(?:.*?\bfrom\b ?(?:\(|" + Part + @")|(?:distinct )?" + Top + @"(?:[\d@*'(-]|(?:case|null)\b|next value for\b|" + Name + @"\())"
-        + @"|insert " + Top + @"(?:into )?" + Name + Lists + @" ?(?:output\b.*?)?(?:values ?\(|\(? ?select\b|exec\b|execute\b|default values\b)"
-        + @"|update " + Top + Name + @" (?:with ?\([^)]*\) ?)?set [^=]*="
-        + @"|delete " + Top + @"(?:from\b ?" + Name + @"|" + Name + @" (?:from|where)\b ?" + Part + @")"
-        + @"|merge " + Top + @"(?:into )?" + Name + @".*?\busing\b.*?\bon\b"
+        + @"|insert " + Top + @"(?:into )?" + Name + Lists + @" ?(?:output\b.*?)?(?:values ?[(\uFDD0]|\(? ?select\b|exec\b|execute\b|default values\b)"
+        + @"|insert into " + Name + Lists + @" ?\uFDD0"
+        + @"|update " + Top + Name + @" (?:with ?\([^)]*\) ?)?set (?:[^=]*=|\uFDD0)"
+        + @"|delete " + Top + @"(?:from\b ?" + Name + @"|" + Name + @" (?:with ?\([^)]*\) ?)?(?:from|where)\b ?" + Part + @")"
+        + @"|merge " + Top + @"(?:into )?" + Name + @"(?>.*?\busing\b).*?\bon\b"
         + @"|with xmlnamespaces ?\("
         + @"|with " + Part + @" ?(?:\([^)]*\) ?)?as ?\("
-        + @"|exec(?:ute)?\b ?(?:\(|" + Name + @"(?! ?:))"
+        + @"|exec(?:ute)?\b ?(?:\(|" + Name + @"(?! ?:(?!\w)))"
         + @"|(?:create|alter|create or alter|drop) (?:(?:unique|clustered|nonclustered) )*" + Kinds + @" (?:if exists )?" + Name
         + @"|(?:create|alter|create or alter) view " + Name + @" ?(?:\([^)]*\) ?)?(?:with|as)\b"
         + @"|drop view (?:if exists )?" + Name
@@ -58,7 +59,7 @@ internal static partial class SqlText
         + @"|\{ ?(?:\? ?= ?)?call " + Name
         + @"|declare (?:@\w+ |" + Part + @" (?:\w+ )*cursor\b)"
         + @"|set (?:@\w+ ?=|" + Switches + @" (?:on|off)\b|(?:rowcount|lock_timeout) [\d@-]|dateformat \w|transaction isolation\b)"
-        + @"|(?:if|while) (?:not )?(?:exists ?\(|object_id ?\(|col_length ?\(|\( ?select\b|\(? ?@|\d+ ?[=<>])"
+        + @"|(?:if|while) (?:\( ?)?(?:not )?(?:exists ?\(|object_id ?\(|col_length ?\(|\( ?select\b|\(? ?@|\d+ ?[=<>])"
         + @"|begin (?:tran|transaction|try)\b"
         + @")", Options)]
     private static partial Regex Statement();
