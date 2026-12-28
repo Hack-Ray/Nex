@@ -332,8 +332,7 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
         if (info.CandidateReason != CandidateReason.OverloadResolutionFailure)
             return null;
         var count = arguments?.Arguments.Count ?? 0;
-        var fitting = info.CandidateSymbols.OfType<IMethodSymbol>().Where(m => count <= m.Parameters.Length || m.Parameters.Any(p => p.IsParams))
-            .Where(m => count >= m.Parameters.Count(p => !p.IsOptional && !p.IsParams)).ToList();
+        var fitting = info.CandidateSymbols.OfType<IMethodSymbol>().Where(m => Takes(m, count)).ToList();
         if (fitting is not [var one])
             return null;
         var isUnknown = one.Parameters.Any(p => HasUnknown(p.Type))
@@ -346,6 +345,10 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
         }
         return isUnknown ? one : null;
     }
+
+    /// <summary>Whether a call of the method can have that many arguments.</summary>
+    public static bool Takes(IMethodSymbol method, int count) => (count <= method.Parameters.Length || method.Parameters.Any(p => p.IsParams))
+        && count >= method.Parameters.Count(p => !p.IsOptional && !p.IsParams);
 
     private bool IsUnknown(ExpressionSyntax expression) => expression is AnonymousFunctionExpressionSyntax
         ? expression.DescendantNodes().OfType<ExpressionSyntax>().Any(e => e is not AnonymousFunctionExpressionSyntax && IsUnknown(e))
