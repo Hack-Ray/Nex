@@ -38,6 +38,7 @@ pub enum Ty {
     /// Something of a library by the way to it: `flask.request.args.get()`
     External(Rc<str>),
     Db(Db),
+    Orm(super::orm::Orm),
     Module(Module),
     /// The import can mean any of these files, or a library with this name.
     Import(Rc<[Module]>, Rc<str>),
@@ -153,7 +154,10 @@ impl Ty {
 
     /// Of the project or a database.
     pub fn is_object(&self) -> bool {
-        matches!(self, Self::Db(_) | Self::Instance(..) | Self::Class(..))
+        matches!(
+            self,
+            Self::Db(_) | Self::Orm(_) | Self::Instance(..) | Self::Class(..)
+        )
     }
 }
 

@@ -3,6 +3,7 @@
 use super::annotations::generic;
 use super::libraries::{self, Db, Does};
 use super::modules::Module;
+use super::orm::{Orm, Target};
 use super::solve::{Key, Stage};
 use super::strings;
 use super::text::Text;
@@ -23,6 +24,13 @@ impl<'a> Walker<'_, 'a> {
     pub fn eval(&mut self, expr: &'a Expr) -> Value {
         let value = self.callee(expr);
         let value = self.settle(value);
+        if let Expr::Call(call) = expr {
+            let line = match &*call.func {
+                Expr::Attribute(attribute) => self.line(&attribute.attr),
+                _ => self.line(expr),
+            };
+            self.read_query(&value, line);
+        }
         if matches!(expr, Expr::Name(_) | Expr::Attribute(_)) {
             let line = match expr {
                 Expr::Attribute(attribute) => self.line(&attribute.attr),
@@ -43,7 +51,14 @@ impl<'a> Walker<'_, 'a> {
         match expr {
             Expr::Name(name) => self.load(&name.id),
             Expr::Attribute(node) => {
-                let object = self.eval(&node.value);
+                // Only the final operation of a chain decides whether a QuerySet reads
+                // or writes. Keep intermediate calls lazy, e.g. filter(...).delete().
+                let object = if node.value.is_call_expr() {
+                    let value = self.callee(&node.value);
+                    self.settle(value)
+                } else {
+                    self.eval(&node.value)
+                };
                 let object = self
                     .member_of_enum(&node.value, &node.attr)
                     .unwrap_or(object);
@@ -373,6 +388,8 @@ impl<'a> Walker<'_, 'a> {
         let name = self.constant(&key);
         let object = self.present(&object);
         object.each(|ty| match ty {
+            Ty::Orm(Orm::Query(..)) if node.slice.is_slice_expr() => ty.clone().into(),
+            Ty::Orm(Orm::Query(..)) => self.items(&ty.clone().into()),
             Ty::Tuple(_) | Ty::Many(_) if node.slice.is_slice_expr() => {
                 self.items(&ty.clone().into()).many()
             }
@@ -421,6 +438,7 @@ impl<'a> Walker<'_, 'a> {
         let items = value.each(|ty| match ty {
             Ty::Tuple(all) => all.iter().cloned().fold(Value::default(), Value::or),
             Ty::Many(all) => (**all).clone(),
+            Ty::Orm(Orm::Query(Target::Model(id), _)) => Ty::Instance(*id, Own::Exact).into(),
             Ty::Db(Db::Result) => Value::unknown(),
             Ty::Text(_) | Ty::Other | Ty::Db(_) | Ty::Int(_) => Value::other(),
             Ty::External(path) => external(path, "[]"),
@@ -483,7 +501,7 @@ impl<'a> Walker<'_, 'a> {
 
     // ---- Names and attributes ------------------------------------------------------------
 
-    fn load(&mut self, name: &'a str) -> Value {
+    pub(super) fn load(&mut self, name: &'a str) -> Value {
         if let Some(value) = self.name(name).cloned() {
             return value;
         }
@@ -589,6 +607,7 @@ impl<'a> Walker<'_, 'a> {
                 ) => external("sqlalchemy", &format!(".{name}")),
                 _ => external(path, &format!(".{name}")),
             },
+            Ty::Orm(_) => Ty::Bound(Rc::new(ty.clone()), name.into()).into(),
             Ty::Db(db) => match (db.attribute(name), db.method(name)) {
                 (Some(db), _) => db.into(),
                 (_, Does::Nothing) => Value::other(),

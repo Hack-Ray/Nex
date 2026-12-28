@@ -11,8 +11,7 @@
 //!   run. `parameters` writes it in the way of the database.
 //! - `report` turns all of that into results.
 //!
-//! Queries of a mapper, such as the ones of SQLAlchemy ORM and Django, are only findings yet.
-//! They start in [`libraries::Does::Maps`] and [`libraries::is_mapper`].
+//! - `orm` resolves Django and SQLAlchemy models to the tables their queries use.
 
 mod annotations;
 mod attributes;
@@ -22,6 +21,7 @@ mod eval;
 mod index;
 mod libraries;
 mod modules;
+mod orm;
 mod parameters;
 mod report;
 mod solve;
@@ -43,7 +43,7 @@ const LANGUAGE: &str = "python";
 const STACK: usize = 512 * 1024 * 1024;
 
 /// Results of another build of this analyzer are not used again.
-const BUILD: [&str; 19] = [
+const BUILD: [&str; 20] = [
     include_str!("mod.rs"),
     include_str!("annotations.rs"),
     include_str!("attributes.rs"),
@@ -54,6 +54,7 @@ const BUILD: [&str; 19] = [
     include_str!("known.txt"),
     include_str!("libraries.rs"),
     include_str!("modules.rs"),
+    include_str!("orm.rs"),
     include_str!("parameters.rs"),
     include_str!("report.rs"),
     include_str!("solve.rs"),

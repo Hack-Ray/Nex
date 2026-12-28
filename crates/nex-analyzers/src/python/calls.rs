@@ -77,6 +77,8 @@ impl<'a> Arguments<'a> {
 }
 
 pub struct Call<'a> {
+    /// Preserve predicate syntax because a comparison evaluates to a plain value.
+    pub syntax: Option<&'a ast::Arguments>,
     pub arguments: Arguments<'a>,
     /// The last name in front of the method, as in `self.cursor.execute()`.
     pub receiver: Option<&'a str>,
@@ -166,6 +168,7 @@ impl<'a> Walker<'_, 'a> {
             }
         }
         let call = Call {
+            syntax: Some(&node.arguments),
             arguments,
             receiver,
             line,
@@ -318,6 +321,7 @@ impl<'a> Walker<'_, 'a> {
     /// Without arguments.
     pub fn call_plain(&mut self, callee: &Value, line: u32) -> Value {
         let call = Call {
+            syntax: None,
             arguments: Arguments::default(),
             receiver: None,
             line,
@@ -537,6 +541,7 @@ impl<'a> Walker<'_, 'a> {
             return Value::unknown();
         }
         match object {
+            Ty::Orm(orm) => self.orm_method(orm, name, call),
             Ty::Db(db) => self.run_method(db, name, db.method(name), call),
             Ty::Text(text) => match name {
                 "format" | "format_map" => {
@@ -685,6 +690,9 @@ impl<'a> Walker<'_, 'a> {
     }
 
     fn call_external(&mut self, path: &str, call: &Call<'a>) -> Value {
+        if let Some(builder) = self.orm_builder(path, call) {
+            return builder;
+        }
         if let Some(item) = libraries::item(path) {
             return self.call_item(path, item, call);
         }
