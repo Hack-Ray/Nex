@@ -246,6 +246,11 @@ pub(crate) fn collect(
         registry,
         saved,
         identities: identities(registry),
+        calls: registry
+            .entries
+            .iter()
+            .map(|entry| calls(config, entry))
+            .collect(),
         pending: BTreeMap::new(),
         parsed: Vec::new(),
         graph: Collected::default(),
@@ -285,10 +290,9 @@ pub(crate) fn collect(
         objects: scan.graph.objects.into_values().collect(),
         edges: scan.graph.edges.into_iter().collect(),
     };
-    let languages = registry.entries.iter().map(|e| e.language.clone());
     let mut version = Version {
         fingerprint: String::new(),
-        analyzers: languages.zip(scan.identities.iter().map(shown)).collect(),
+        analyzers: analyzers(config, registry, &scan.identities),
         sources: versions,
         files: scan.files,
         definitions: scan.definitions,
@@ -324,12 +328,51 @@ fn shown(identity: &Identity) -> String {
     }
 }
 
-/// The identity of every analyzer by its language, as a snapshot stores it.
-pub(crate) fn analyzers(registry: &Registry) -> BTreeMap<String, String> {
-    let languages = registry.entries.iter().map(|e| e.language.clone());
-    languages
-        .zip(identities(registry).iter().map(shown))
+/// Between the identity of an analyzer and the hash of the declared calls that it used.
+const CALLS: &str = "+sql_calls:";
+
+/// The identity in a snapshot without the declared calls, and these.
+pub(crate) fn split_calls(shown: &str) -> (&str, Option<&str>) {
+    match shown.split_once(CALLS) {
+        Some((identity, calls)) => (identity, Some(calls)),
+        None => (shown, None),
+    }
+}
+
+/// `None` when nothing is declared, or when the analyzer does not read it.
+fn calls(config: &Config, entry: &crate::analysis::Entry) -> Option<String> {
+    let reads = entry.analyzer.as_ref().is_ok_and(|a| a.reads_sql_calls());
+    (reads && !config.sql_calls.is_empty()).then(|| {
+        let mut all = Fingerprint::new("sql_calls");
+        for call in &config.sql_calls {
+            all.add(&call.r#type);
+            all.add([call.sql_argument]);
+            all.add(call.methods.join(" "));
+        }
+        all.finish()
+    })
+}
+
+/// The identity of every analyzer by its language, as a snapshot stores it. The declared calls
+/// change its results like another analyzer would.
+fn analyzers(
+    config: &Config,
+    registry: &Registry,
+    identities: &[Identity],
+) -> BTreeMap<String, String> {
+    let entries = registry.entries.iter().zip(identities);
+    entries
+        .map(|(entry, identity)| {
+            let calls = calls(config, entry).map(|calls| format!("{CALLS}{calls}"));
+            let shown = shown(identity) + &calls.unwrap_or_default();
+            (entry.language.clone(), shown)
+        })
         .collect()
+}
+
+/// What a scan would store now.
+pub(crate) fn current_analyzers(config: &Config, registry: &Registry) -> BTreeMap<String, String> {
+    analyzers(config, registry, &identities(registry))
 }
 
 pub(crate) fn source_version(
@@ -536,6 +579,8 @@ struct Scan<'a> {
     saved: &'a Analyses,
     /// By index in the registry.
     identities: Vec<Identity>,
+    /// Hash of the declared calls for those that read them, by index in the registry.
+    calls: Vec<Option<String>>,
     pending: BTreeMap<usize, Batch>,
     parsed: Vec<Parsed>,
     graph: Collected,
@@ -665,7 +710,11 @@ impl Scan<'_> {
         let entry = &self.registry.entries[index];
         let identity = self.identities[index].as_ref()?.as_ref()?;
         let key = Fingerprint::new(SAVED_FORMAT).with(identity);
-        Some(key.with(&entry.language).with(&entry.database_kind))
+        let mut key = key.with(&entry.language).with(&entry.database_kind);
+        if let Some(calls) = &self.calls[index] {
+            key.add(calls);
+        }
+        Some(key)
     }
 
     /// The key of a unit whose result depends on nothing else. `text` is the hash of its text.
@@ -815,7 +864,7 @@ impl Scan<'_> {
                 }
             }
         }
-        let results = analyzer.analyze(&units)?;
+        let results = analyzer.analyze_with(&units, &self.config.sql_calls)?;
         validate(analyzer.as_ref(), &units, &results)?;
         // An update or removal of nex can take parts away from an analyzer that runs. What it
         // found is then not certain, even when it did not notice.

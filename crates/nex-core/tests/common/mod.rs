@@ -162,6 +162,9 @@ impl SourceAnalyzer for Code {
     fn needs_all_files(&self) -> bool {
         true
     }
+    fn reads_sql_calls(&self) -> bool {
+        true
+    }
     fn database(&self) -> Option<&dyn DatabaseRules> {
         None
     }

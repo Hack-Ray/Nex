@@ -1,5 +1,6 @@
 //! The contents of `.nex/config.toml`: validation and edits that keep user formatting.
 
+use crate::analysis::SqlCall;
 use crate::error::{Error, Result};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -45,6 +46,9 @@ pub struct Config {
     pub(crate) sources: Vec<Source>,
     #[serde(default)]
     pub(crate) bindings: Vec<Binding>,
+    /// Only people write them. An older nex refuses the file then.
+    #[serde(default)]
+    pub(crate) sql_calls: Vec<SqlCall>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -136,6 +140,26 @@ impl Config {
                 return Err(invalid(format!(
                     "{} is bound more than once",
                     self.name(&binding.source)
+                )));
+            }
+        }
+        for call in &self.sql_calls {
+            if !call.r#type.split('.').all(is_identifier) {
+                return Err(invalid(format!(
+                    "type {:?} in [[sql_calls]] is not the name of a class; write it like \"DbHelper\" or \"Shop.Data.DbHelper\", without type arguments",
+                    call.r#type
+                )));
+            }
+            if call.methods.is_empty() {
+                return Err(invalid(format!(
+                    "methods of {} in [[sql_calls]] is empty",
+                    call.r#type
+                )));
+            }
+            if let Some(method) = call.methods.iter().find(|m| !is_identifier(m)) {
+                return Err(invalid(format!(
+                    "method {method:?} of {} in [[sql_calls]] is not a name",
+                    call.r#type
                 )));
             }
         }
@@ -320,6 +344,11 @@ fn tables(items: impl IntoIterator<Item = Table>) -> Item {
         list.push(item);
     }
     Item::ArrayOfTables(list)
+}
+
+fn is_identifier(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && text.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
 fn is_id(text: &str) -> bool {

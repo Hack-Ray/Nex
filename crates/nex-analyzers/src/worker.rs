@@ -19,6 +19,9 @@
 //! workers at once, so this limits the whole scan. `process` is the ID of nex. A worker that
 //! outlives it stops, because nobody would read its results.
 //!
+//! The hello of nex has `"sql_calls":[{"type":"DbHelper","methods":["RunSql"],"sql_argument":0}]`
+//! when the settings declare such methods and the analyzer reads them.
+//!
 //! `"database"` is the database that a script starts in. It is left out when nobody knows it.
 //!
 //! An analyzer that needs all files at once also gets `"source"`, an ID, and `"path"`, the
@@ -38,7 +41,7 @@
 //! `Cargo.toml` as nex when it is built. nex only accepts its own version.
 
 use crate::Jobs;
-use nex_core::analysis::{Analysis, SourceAnalyzer, Unit};
+use nex_core::analysis::{Analysis, SourceAnalyzer, SqlCall, Unit};
 use nex_core::error::{Error, Result};
 use nex_core::fingerprint::{self, Fingerprint};
 use nex_core::DatabaseRules;
@@ -66,6 +69,8 @@ enum Request<'a> {
         protocol: u32,
         jobs: usize,
         process: u32,
+        #[serde(skip_serializing_if = "<[SqlCall]>::is_empty")]
+        sql_calls: &'a [SqlCall],
     },
     Analyze {
         id: usize,
@@ -125,6 +130,7 @@ pub struct Worker {
     projects: Option<&'static [&'static str]>,
     environment: Vec<(OsString, OsString)>,
     release: Option<&'static str>,
+    reads_sql_calls: bool,
     jobs: Jobs,
     /// Tells `scripts/nex/install.sh` and `uninstall.sh` not to delete an installed worker as
     /// long as this process may start it. They lock the same file exclusively. Windows keeps
@@ -194,6 +200,7 @@ impl Worker {
             projects: None,
             environment: Vec::new(),
             release: None,
+            reads_sql_calls: false,
             jobs: Jobs::default(),
         }
     }
@@ -201,6 +208,12 @@ impl Worker {
     /// The worker needs the files of all sources at once, and opens `binaries` itself.
     pub fn projects(mut self, binaries: &'static [&'static str]) -> Self {
         self.projects = Some(binaries);
+        self
+    }
+
+    /// Tell the worker which methods people declared to run SQL.
+    pub fn sql_calls(mut self) -> Self {
+        self.reads_sql_calls = true;
         self
     }
 
@@ -251,7 +264,7 @@ impl Worker {
             .map_err(|e| self.failed(format!("could not start: {e}")))
     }
 
-    fn requests(&self, units: &[Unit]) -> Result<Vec<u8>> {
+    fn requests(&self, units: &[Unit], sql_calls: &[SqlCall]) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         let mut push = |request: &Request| -> Result<()> {
             serde_json::to_writer(&mut bytes, request).map_err(io::Error::from)?;
@@ -262,6 +275,7 @@ impl Worker {
             protocol: PROTOCOL,
             jobs: self.jobs.0,
             process: std::process::id(),
+            sql_calls,
         })?;
         for (id, unit) in units.iter().enumerate() {
             push(&Request::Analyze {
@@ -421,13 +435,21 @@ impl SourceAnalyzer for Worker {
         Some(all.finish())
     }
 
-    /// Starts one process per batch, so nothing remains between scans.
     fn analyze(&self, units: &[Unit]) -> Result<Vec<Analysis>> {
+        self.analyze_with(units, &[])
+    }
+
+    fn reads_sql_calls(&self) -> bool {
+        self.reads_sql_calls
+    }
+
+    /// Starts one process per batch, so nothing remains between scans.
+    fn analyze_with(&self, units: &[Unit], calls: &[SqlCall]) -> Result<Vec<Analysis>> {
         if units.is_empty() {
             return Ok(Vec::new());
         }
         let begin = Instant::now();
-        let requests = self.requests(units)?;
+        let requests = self.requests(units, if self.reads_sql_calls { calls } else { &[] })?;
         let timing = Timing {
             begin,
             encode: begin.elapsed(),

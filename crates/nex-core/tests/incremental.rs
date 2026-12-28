@@ -551,3 +551,39 @@ fn saved_analyses_of_another_format_are_removed() {
     let is_left = file.windows(13).any(|part| part == b"hunter2secret");
     assert!(!is_left, "removed values stay in the file");
 }
+
+#[test]
+fn declared_calls_outdate_the_snapshot_and_the_code_but_no_script() {
+    let sandbox = Sandbox::shop("sql-calls");
+    let config = sandbox.root().join(".nex/config.toml");
+    let usual = fs::read_to_string(&config).unwrap();
+    let reasons = |sandbox: &Sandbox| {
+        let report = status(&sandbox.open(), &sandbox.registry()).unwrap();
+        (report.index, report.reasons)
+    };
+    let current = (State::Current, vec![]);
+    let outdated = (State::Outdated, vec!["settings_changed"]);
+    check(&sandbox, "first scan");
+    let plain = last(&sandbox).version.unwrap();
+
+    let declare = |method: &str, position: u8| {
+        let call = format!("\n# Our helper\n[[sql_calls]]\ntype = \"DbHelper\"\nmethods = [{method:?}]\nsql_argument = {position}\n");
+        fs::write(&config, format!("{usual}{call}")).unwrap();
+    };
+    for (method, position) in [("RunSql", 0), ("RunSql", 1), ("Load", 1)] {
+        declare(method, position);
+        assert_eq!(reasons(&sandbox), outdated, "{method} {position}");
+        assert_eq!(check(&sandbox, method), CODE);
+        assert_eq!(reasons(&sandbox), current);
+        assert_eq!(check(&sandbox, "nothing"), [""; 0]);
+    }
+    // Commands that edit the settings keep the declaration and its comment.
+    sandbox.open().bind("local", "db").unwrap();
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(text.contains("# Our helper\n[[sql_calls]]"), "{text}");
+    fs::write(&config, &usual).unwrap();
+    assert_eq!(reasons(&sandbox), outdated);
+    check(&sandbox, "removed");
+    // Without a declaration nothing remains of it.
+    assert!(last(&sandbox).version.unwrap() == plain);
+}

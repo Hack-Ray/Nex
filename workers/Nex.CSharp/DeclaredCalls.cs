@@ -1,0 +1,192 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+
+namespace Nex.CSharp;
+
+/// <summary>Methods that the settings declare to run SQL, with `[[sql_calls]]`.</summary>
+internal sealed partial class Commands
+{
+    /// <summary>
+    /// Whether the settings explain the SQL of a call. The call itself is still a relation
+    /// when the sources have the method.
+    /// </summary>
+    public bool IsDeclared(InvocationExpressionSyntax node, IMethodSymbol? method, SymbolInfo info, int? owner, int line)
+    {
+        if (solution.SqlCalls.Count == 0 || (method?.Name ?? NameOf(node.Expression)) is not { } name)
+            return false;
+        // With arguments of unknown types several forms can be meant.
+        var methods = method is not null ? [method] : info.CandidateSymbols.OfType<IMethodSymbol>().ToList();
+        var positions = solution.SqlCalls.Where(c => c.Methods.Contains(name) && IsOf(c.Type, node, methods))
+            .Select(c => c.SqlArgument).Distinct().ToList();
+        if (positions.Count == 0)
+            return false;
+
+        var isExplained = false;
+        foreach (var position in positions)
+        {
+            var forms = methods.Select(m => ParameterAt(m, position)).ToList();
+            if (forms.Count > 0 && forms.TrueForAll(p => p is null))
+                continue;
+            if (ArgumentAt(node, methods, forms, position) is not { } text)
+            {
+                result.Report(owner, "dynamic_sql", $"nothing shows the text that {name} gets", line);
+                isExplained = true;
+                continue;
+            }
+            var types = forms.OfType<IParameterSymbol>().Select(TypeOfOne).Append(model.GetTypeInfo(text).Type).ToList();
+            // The text of a command is found where the command gets it.
+            var isCommand = types.Exists(IsCommand);
+            if (!isCommand && types.Exists(IsNoText))
+                continue;
+            isExplained = true;
+            if (!isCommand)
+                Run(text, new Holder(node, ""), node, SqlServer, name, owner);
+        }
+        // Another form of the method, or a wrong position in the settings.
+        if (!isExplained && node.ArgumentList.Arguments.Any(a => IsString(a.Expression)))
+        {
+            result.Report(owner, "unsupported_database_call", $"{name} is declared to run SQL, but the declared argument is no text here", line);
+            isExplained = true;
+        }
+        return isExplained;
+    }
+
+    /// <summary>The settings do not tell the database. Without a declaration it is this one too.</summary>
+    private const string SqlServer = "sqlserver";
+
+    // ---- Arguments -----------------------------------------------------------------------
+
+    /// <summary>Counted like in the declaration, so `this` of an extension method is the first one.</summary>
+    private static IParameterSymbol? ParameterAt(IMethodSymbol method, int position)
+    {
+        var all = (method.ReducedFrom ?? method).Parameters;
+        return position < all.Length ? all[position] : all is [.., { IsParams: true } rest] ? rest : null;
+    }
+
+    private static ITypeSymbol? TypeOfOne(IParameterSymbol parameter) =>
+        parameter is { IsParams: true, Type: IArrayTypeSymbol list } ? list.ElementType : parameter.Type;
+
+    /// <returns>Null when the call leaves it out, or when nothing tells which one it is.</returns>
+    private static ExpressionSyntax? ArgumentAt(InvocationExpressionSyntax node, List<IMethodSymbol> methods, List<IParameterSymbol?> forms, int position)
+    {
+        if (methods.Exists(m => m.ReducedFrom is not null))
+        {
+            if (position == 0)
+                return Receiver(node.Expression);
+            position--;
+        }
+        var arguments = node.ArgumentList.Arguments;
+        if (forms.OfType<IParameterSymbol>().Select(p => p.Name).Distinct().ToList() is [var name]
+            && arguments.FirstOrDefault(a => a.NameColon?.Name.Identifier.ValueText == name) is { } named)
+            return named.Expression;
+        // An argument without a name is always in its place, also behind one with a name.
+        return position < arguments.Count && arguments[position].NameColon is null ? arguments[position].Expression : null;
+    }
+
+    /// <summary>For example the connection that another form of the method gets first.</summary>
+    private static bool IsNoText(ITypeSymbol? type) => type is not null
+        && (Is(type, "Connection") || Is(type, "Transaction") || type.TypeKind == TypeKind.Delegate
+            || (type.IsValueType && !type.Name.EndsWith("InterpolatedStringHandler", StringComparison.Ordinal)));
+
+    // ---- Types ---------------------------------------------------------------------------
+
+    private bool IsOf(string declared, InvocationExpressionSyntax node, List<IMethodSymbol> methods)
+    {
+        var receiver = Receiver(node.Expression);
+        // What a method without a receiver belongs to: this class, or one around it.
+        IEnumerable<ITypeSymbol> Around()
+        {
+            for (var type = model.GetEnclosingSymbol(node.SpanStart)?.ContainingType; type is not null; type = type.ContainingType)
+                yield return type;
+        }
+        var users = receiver is null ? Around() : model.GetTypeInfo(receiver).Type is { } known ? [known] : [];
+        if (methods.Count > 0)
+            return methods.TrueForAll(m => IsOf(declared, m, users, node));
+        if (users.SelectMany(Bases).Any(t => IsNamed(t, declared, node)))
+            return true;
+        return receiver is null
+            ? _scope.Value.Statics.Any(type => IsWritten(type, declared, node))
+            : IsUnknownName(receiver) && IsWritten(receiver.ToString(), declared, node);
+    }
+
+    private bool IsOf(string declared, IMethodSymbol method, IEnumerable<ITypeSymbol> users, SyntaxNode at)
+    {
+        if (method.MethodKind == MethodKind.LocalFunction)
+            return false;
+        for (var one = method.ReducedFrom ?? method; one is not null; one = one.OverriddenMethod)
+        {
+            if (IsNamed(one.ContainingType, declared, at))
+                return true;
+        }
+        // A class can also inherit the method: `OrderHelper.RunSql` of `OrderHelper : DbHelper`.
+        var owner = method.ContainingType.OriginalDefinition;
+        return method.ReducedFrom is null && users.Any(user => Bases(user).Any(t => SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner))
+            && Bases(user).TakeWhile(t => !SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner)).Any(t => IsNamed(t, declared, at)));
+    }
+
+    private static IEnumerable<ITypeSymbol> Bases(ITypeSymbol type)
+    {
+        for (var one = type; one is not null; one = one.BaseType)
+            yield return one;
+    }
+
+    private bool IsNamed(ITypeSymbol type, string declared, SyntaxNode at)
+    {
+        if (type.Name.Length == 0)
+            return false;
+        var name = Qualifier(type) is { } prefix ? $"{prefix}.{type.Name}" : type.Name;
+        return type.TypeKind == TypeKind.Error ? IsWritten(name, declared, at)
+            : declared.Contains('.') ? WithoutArguments(name) == declared : type.Name == declared;
+    }
+
+    /// <summary>Whether a name in the code can mean the declared type, which is not here.</summary>
+    private bool IsWritten(string written, string declared, SyntaxNode at)
+    {
+        written = WithoutArguments(written);
+        var isWhole = written.StartsWith("global::", StringComparison.Ordinal);
+        if (isWhole)
+            written = written["global::".Length..];
+        if (!declared.Contains('.'))
+            return written[(written.LastIndexOf('.') + 1)..] == declared;
+        if (written == declared)
+            return true;
+        if (isWhole || !declared.EndsWith("." + written, StringComparison.Ordinal))
+            return false;
+        var space = declared[..^(written.Length + 1)];
+        return _scope.Value.Namespaces.Contains(space) || at.Ancestors().OfType<BaseNamespaceDeclarationSyntax>()
+            .Any(n => model.GetDeclaredSymbol(n)?.ToDisplayString() is { } around && (around == space || around.StartsWith(space + ".", StringComparison.Ordinal)));
+    }
+
+    /// <summary>`Shop.Repository&lt;int&gt;` becomes `Shop.Repository`.</summary>
+    private static string WithoutArguments(string name)
+    {
+        var depth = 0;
+        return string.Concat(name.Where(c =>
+        {
+            depth += c == '<' ? 1 : 0;
+            var isPart = depth == 0 && !char.IsWhiteSpace(c);
+            depth -= c == '>' ? 1 : 0;
+            return isPart;
+        }));
+    }
+
+    /// <summary>A name such as `Data.DbHelper` that starts with nothing that has a value.</summary>
+    private bool IsUnknownName(ExpressionSyntax expression) => expression switch
+    {
+        MemberAccessExpressionSyntax access => IsUnknownName(access.Expression),
+        AliasQualifiedNameSyntax => true,
+        SimpleNameSyntax => model.GetSymbolInfo(expression).Symbol is null or INamespaceOrTypeSymbol,
+        _ => false,
+    };
+
+    /// <summary>What `using` makes available in this file, also from other files of the project.</summary>
+    private readonly Lazy<(HashSet<string> Namespaces, List<string> Statics)> _scope = new(() =>
+    {
+        var own = model.SyntaxTree.GetRoot().DescendantNodes(n => n is CompilationUnitSyntax or BaseNamespaceDeclarationSyntax).OfType<UsingDirectiveSyntax>();
+        var shared = model.Compilation.SyntaxTrees.Where(t => t != model.SyntaxTree)
+            .SelectMany(t => t.GetCompilationUnitRoot().Usings.Where(u => u.GlobalKeyword != default));
+        var all = own.Concat(shared).Where(u => u.Alias is null).ToLookup(u => u.StaticKeyword != default, u => u.NamespaceOrType.ToString().Replace("global::", ""));
+        return (all[false].ToHashSet(StringComparer.Ordinal), all[true].ToList());
+    });
+}

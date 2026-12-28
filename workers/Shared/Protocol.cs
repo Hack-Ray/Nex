@@ -21,7 +21,11 @@ internal sealed record Request(
     string? Path,
     string? File,
     string? Parameters,
-    string? Text);
+    string? Text,
+    IReadOnlyList<SqlCall>? SqlCalls);
+
+/// <summary>Methods that the settings declare to run the SQL in one argument.</summary>
+internal sealed record SqlCall(string Type, IReadOnlyList<string> Methods, int SqlArgument);
 
 internal sealed record Served(string Language, string DatabaseKind);
 

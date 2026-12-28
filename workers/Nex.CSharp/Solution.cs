@@ -105,6 +105,9 @@ internal sealed partial class Solution
 
     public IReadOnlyList<Unit> Units { get; }
 
+    /// <summary>What the settings declare to run SQL.</summary>
+    public IReadOnlyList<SqlCall> SqlCalls { get; init; } = [];
+
     /// <summary>Simple names of all methods and types in any source.</summary>
     public HashSet<string> MethodNames { get; } = [];
     public HashSet<string> TypeNames { get; } = [];

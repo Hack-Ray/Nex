@@ -5,7 +5,7 @@ use crate::analysis::Registry;
 use crate::compare::{self, FileChange, Paths};
 use crate::error::{Error, Result};
 use crate::repository::Revision;
-use crate::scan::{analyzers, source_version, Listed, REPAIR};
+use crate::scan::{current_analyzers, source_version, split_calls, Listed, REPAIR};
 use crate::workspace::Workspace;
 use nex_store::{SourceVersion, Version};
 use serde::Serialize;
@@ -113,9 +113,16 @@ pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport
     match base {
         Some(base) => {
             // A language that is new to nex only counts when it has files, see below.
-            let now = analyzers(registry);
-            if base.analyzers.iter().any(|(l, id)| now.get(l) != Some(id)) {
-                reasons.insert("analyzer_changed");
+            let now = current_analyzers(&config, registry);
+            for (language, old) in &base.analyzers {
+                let old = split_calls(old);
+                let new = now.get(language).map(|new| split_calls(new));
+                if new.map(|(identity, _)| identity) != Some(old.0) {
+                    reasons.insert("analyzer_changed");
+                }
+                if new.is_some_and(|(_, calls)| calls != old.1) {
+                    reasons.insert("settings_changed");
+                }
             }
         }
         None if last.is_some() => {

@@ -2,7 +2,7 @@
 //! README.md. Without that variable these tests fail instead of passing silently.
 
 use nex_analyzers::{csharp, worker::Worker, CSHARP_VARIABLE};
-use nex_core::analysis::{validate, Analysis, SourceAnalyzer, Unit};
+use nex_core::analysis::{validate, Analysis, SourceAnalyzer, SqlCall, Unit};
 use nex_core::contract;
 
 fn worker() -> Worker {
@@ -13,6 +13,10 @@ fn worker() -> Worker {
 
 /// Paths start with the source.
 fn analyze(files: &[(&str, &str)]) -> Vec<Analysis> {
+    analyze_with(files, &[])
+}
+
+fn analyze_with(files: &[(&str, &str)], calls: &[SqlCall]) -> Vec<Analysis> {
     let units: Vec<_> = files
         .iter()
         .map(|(path, text)| {
@@ -27,7 +31,7 @@ fn analyze(files: &[(&str, &str)]) -> Vec<Analysis> {
         })
         .collect();
     let worker = worker();
-    let results = worker.analyze(&units).unwrap();
+    let results = worker.analyze_with(&units, calls).unwrap();
     validate(&worker, &units, &results).unwrap();
     results
 }
@@ -1683,4 +1687,237 @@ fn damaged_libraries_of_a_project_only_affect_its_calls() {
             assert!(own, "{}: {:?}", unit.file, describe(result));
         }
     }
+}
+
+fn declare(r#type: &str, methods: &[&str], sql_argument: u8) -> SqlCall {
+    SqlCall {
+        r#type: r#type.into(),
+        methods: methods.iter().map(|m| (*m).to_owned()).collect(),
+        sql_argument,
+    }
+}
+
+/// What every body gives at line 2, each in a project of its own. `more` is another file.
+fn declared(more: &str, calls: &[SqlCall], cases: &[(&str, &str, &[&str])]) {
+    let files: Vec<_> = (0..)
+        .zip(cases)
+        .map(|(i, (using, body, _))| {
+            let code = format!("{using} class A {{ void M(string p, int id) {{\n{body}\n}} }}");
+            (format!("s{i}"), code)
+        })
+        .collect();
+    let paths: Vec<_> = files
+        .iter()
+        .map(|(s, _)| ["A.cs", "Shop.csproj", "More.cs"].map(|file| format!("{s}/{file}")))
+        .collect();
+    let all: Vec<_> = files
+        .iter()
+        .zip(&paths)
+        .flat_map(|((_, code), [a, b, c])| [(&**a, &**code), (&**b, SHOP.1), (&**c, more)])
+        .collect();
+    let results = analyze_with(&all, calls);
+    for (i, (using, body, expected)) in cases.iter().enumerate() {
+        let found = describe(&results[3 * i]);
+        let found: Vec<_> = found
+            .iter()
+            // A type that is not here stays a gap of its own when other names are unknown too.
+            .filter(|line| !line.contains("? unresolved_call: "))
+            .map(|line| line.replace("2 Shop/A.M(System.String,System.Int32) ", ""))
+            .map(|line| line.replace(&format!("s{i}:"), ""))
+            .collect();
+        assert_eq!(found, *expected, "{using} {body}");
+    }
+}
+
+const SELECT: &str = "sqlserver \"SELECT 1\" [2]";
+const NO_TEXT: &str = "? dynamic_sql: nothing shows the text that RunSql gets";
+const DYNAMIC: &str = "? dynamic_sql: the text of RunSql is not constant";
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_methods_of_a_missing_library_run_sql() {
+    let simple = [declare("DbHelper", &["RunSql", "LoadTable"], 0)];
+    declared(
+        "class Other { public static void RunSql(string s) { } }",
+        &simple,
+        &[
+            ("", "DbHelper.RunSql(\"SELECT 1\");", &[SELECT]),
+            ("", "Data.DbHelper.RunSql(\"SELECT 1\");", &[SELECT]),
+            ("", "global::Data.DbHelper.RunSql(\"SELECT 1\", id);", &[SELECT]),
+            ("", "DbHelper.LoadTable<int>(\"SELECT 1\");", &[SELECT]),
+            ("", "new DbHelper().RunSql(\"SELECT 1\");", &[SELECT]),
+            ("", "DbHelper h = null; h?.RunSql(\"SELECT 1\");", &[SELECT]),
+            ("using H = Data.DbHelper;", "H.RunSql(\"SELECT 1\");", &[SELECT]),
+            ("using static Data.DbHelper;", "RunSql(\"SELECT 1\");", &[SELECT]),
+            ("class B : DbHelper { }", "B.RunSql(\"SELECT 1\");", &[SELECT]),
+            // Only a name runs that procedure, which the analyzer for SQL decides.
+            ("", "DbHelper.RunSql(\"dbo.SaveOrder\");", &["sqlserver \"dbo.SaveOrder\" [2]"]),
+            ("", "var s = \"SELECT \" + 1; DbHelper.RunSql(s);", &[SELECT]),
+            // What cannot be known is never silent.
+            ("", "DbHelper.RunSql(p);", &[DYNAMIC]),
+            ("", "DbHelper.RunSql($\"SELECT {id}\");", &[DYNAMIC]),
+            ("", "DbHelper.RunSql(Names.Get());", &[DYNAMIC]),
+            ("", "DbHelper.RunSql(sql: \"SELECT 1\");", &[NO_TEXT]),
+            ("", "DbHelper.RunSql();", &[NO_TEXT]),
+            (
+                "",
+                "DbHelper.RunSql(id, \"SELECT 1\");",
+                &["? unsupported_database_call: RunSql is declared to run SQL, but the declared argument is no text here"],
+            ),
+            // Other classes, other methods and other values with that name.
+            ("", "Other.RunSql(\"SELECT 1\");", &["CALLS Shop/Other.RunSql(System.String)"]),
+            ("", "Unknown.RunSql(\"SELECT 1\");", &[]),
+            ("", "Unknown.DbHelper2.RunSql(\"SELECT 1\");", &[]),
+            ("", "DbHelper.Other(\"SELECT 1\"); DbHelper.runsql(\"SELECT 1\");", &[]),
+            ("", "void RunSql(string s) { } RunSql(\"SELECT 1\");", &[]),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_namespaces_tell_equal_names_apart() {
+    declared(
+        "",
+        &[declare("Shop.Data.DbHelper", &["RunSql"], 0)],
+        &[
+            (
+                "using Shop.Data;",
+                "DbHelper.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            ("", "Shop.Data.DbHelper.RunSql(\"SELECT 1\");", &[SELECT]),
+            (
+                "",
+                "Shop.Data.DbHelper h = null; h.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            (
+                "using H = Shop.Data.DbHelper;",
+                "H.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            (
+                "using Shop.Data; class B : DbHelper { }",
+                "B.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            ("using Other.Data;", "DbHelper.RunSql(\"SELECT 1\");", &[]),
+            ("", "DbHelper.RunSql(\"SELECT 1\");", &[]),
+            ("", "Other.Data.DbHelper.RunSql(\"SELECT 1\");", &[]),
+            (
+                "using Shop;",
+                "global::Data.DbHelper.RunSql(\"SELECT 1\");",
+                &[],
+            ),
+        ],
+    );
+    // The namespace around the code, and an import for the whole project.
+    let calls = [declare("Shop.Data.DbHelper", &["RunSql"], 0)];
+    let results = analyze_with(
+        &[
+            (
+                "s/A.cs",
+                "namespace Shop.Orders { class A { void M() {\nData.DbHelper.RunSql(\"SELECT 1\");\n} } }",
+            ),
+            ("s/B.cs", "class B { void M() {\nDbHelper.RunSql(\"SELECT 1\");\n} }"),
+            ("s/Usings.cs", "global using Shop.Data;"),
+            SHOP,
+        ],
+        &calls,
+    );
+    let sql = "2 Shop/Shop.Orders.A.M sqlserver \"SELECT 1\" [2]".to_owned();
+    assert!(describe(&results[0]).contains(&sql));
+    let sql = "2 Shop/B.M sqlserver \"SELECT 1\" [2]".to_owned();
+    assert!(describe(&results[1]).contains(&sql));
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_methods_of_the_sources_run_sql_and_are_called() {
+    let helper = "using System.Data.SqlClient;
+namespace Shop.Data {
+public class Base { public void Inherited(string s) { } public virtual void Changed(string s) { } }
+public class DbHelper : Base {
+public static void RunSql(string sql) { }
+public static void RunSql(SqlConnection c, string sql) { }
+public static void RunSql(SqlCommand c) { }
+public static void RunSql(int timeout, string sql = \"\") { }
+public static void Fill(object target, string sql, params object[] values) { }
+public static void Batch(params string[] sql) { }
+public override void Changed(string s) { }
+}
+public class OrderHelper : DbHelper { public override void Changed(string s) { } }
+public static class Extensions { public static void Go(this SqlConnection c, string sql) { } }
+}
+namespace Other { public class DbHelper { public static void RunSql(string sql) { } } }";
+    let calls = |name: &str| format!("CALLS Shop/Shop.Data.{name}");
+    let run = calls("DbHelper.RunSql(System.String)");
+    let on = calls("DbHelper.RunSql(System.Data.SqlClient.SqlConnection,System.String)");
+    let command = calls("DbHelper.RunSql(System.Data.SqlClient.SqlCommand)");
+    let fill = calls("DbHelper.Fill(System.Object,System.String,System.Object[])");
+    let batch = calls("DbHelper.Batch(System.String[])");
+    let inherited = calls("Base.Inherited(System.String)");
+    let changed = calls("OrderHelper.Changed(System.String)");
+    let go = calls("Extensions.Go(System.Data.SqlClient.SqlConnection,System.String)");
+    let using = "using Shop.Data; using System.Data.SqlClient;";
+    declared(
+        helper,
+        &[
+            declare("Shop.Data.DbHelper", &["RunSql", "Batch", "Inherited", "Changed"], 0),
+            declare("DbHelper", &["Fill"], 1),
+            declare("Extensions", &["Go"], 1),
+        ],
+        &[
+            (using, "DbHelper.RunSql(\"SELECT 1\");", &[&run, SELECT]),
+            (using, "OrderHelper.RunSql(\"SELECT 1\");", &[&run, SELECT]),
+            (using, "DbHelper.RunSql(sql: \"SELECT 1\");", &[&run, SELECT]),
+            (using, "DbHelper.Fill(sql: \"SELECT 1\", target: p);", &[&fill, SELECT]),
+            (using, "DbHelper.Fill(p, \"SELECT 1\", 1, 2, \"x\");", &[&fill, SELECT]),
+            (using, "DbHelper.Fill(p, p, \"SELECT 1\");", &["? dynamic_sql: the text of Fill is not constant", &fill]),
+            // Only the declared argument of a list counts.
+            (using, "DbHelper.Batch(\"SELECT 1\", \"x\");", &[&batch, SELECT]),
+            (using, "DbHelper.Batch(new[] { \"SELECT 1\" });", &["? dynamic_sql: the text of Batch is not constant", &batch]),
+            (using, "DbHelper.Batch();", &["? dynamic_sql: nothing shows the text that Batch gets", &batch]),
+            // Another form of the method: its command has the text, or another argument.
+            (using, "DbHelper.RunSql(new SqlCommand(\"SELECT 1\"));", &[&command, SELECT]),
+            (
+                using,
+                "DbHelper.RunSql(new SqlConnection(), \"SELECT 1\");",
+                &["? unsupported_database_call: RunSql is declared to run SQL, but the declared argument is no text here", &on],
+            ),
+            (using, "DbHelper h = null; h.Inherited(\"SELECT 1\");", &[&inherited, SELECT]),
+            (using, "Base h = null; h.Inherited(\"SELECT 1\");", &[&inherited]),
+            (using, "OrderHelper h = null; h.Changed(\"SELECT 1\");", &[&changed, SELECT]),
+            (using, "new SqlConnection().Go(\"SELECT 1\");", &[&go, SELECT]),
+            (using, "Extensions.Go(new SqlConnection(), \"SELECT 1\");", &[&go, SELECT]),
+            ("using Other;", "DbHelper.RunSql(\"SELECT 1\");", &["CALLS Shop/Other.DbHelper.RunSql(System.String)"]),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_sql_keeps_its_lines_and_nothing_changes_without_a_declaration() {
+    let files = [
+        (
+            "s/A.cs",
+            "class A { void M() {\nDbHelper.RunSql(\n@\"SELECT Id\nFROM dbo.Orders\nWHERE Id = @Id\", 1);\nDbHelper.ExecuteScalar(\"SELECT 1\");\n} }",
+        ),
+        SHOP,
+    ];
+    let builtin = "6 Shop/A.M ? unsupported_database_call: ExecuteScalar runs SQL in code that is not analyzed";
+    assert_eq!(describe(&analyze(&files)[0]), [builtin]);
+    let other = [declare("Other", &["RunSql", "ExecuteScalar"], 0)];
+    assert_eq!(describe(&analyze_with(&files, &other)[0]), [builtin]);
+    let calls = [declare("DbHelper", &["RunSql", "ExecuteScalar"], 0)];
+    let results = analyze_with(&files, &calls);
+    assert_eq!(
+        describe(&results[0]),
+        [
+            "3 Shop/A.M sqlserver \"SELECT Id\\nFROM dbo.Orders\\nWHERE Id = @Id\" [3, 4, 5]",
+            "6 Shop/A.M sqlserver \"SELECT 1\" [6]",
+        ]
+    );
+    assert_eq!(results[0].fragments[0].parameters, "@name");
 }

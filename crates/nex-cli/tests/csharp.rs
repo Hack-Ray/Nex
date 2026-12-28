@@ -656,3 +656,55 @@ fn number_of_jobs_limits_the_workers_and_never_changes_the_snapshot() {
         expected = found;
     }
 }
+
+/// The library is not there. Without a declaration nothing would show that it runs SQL.
+#[test]
+#[ignore = "needs the .NET workers"]
+fn declared_helpers_lead_to_their_callers() {
+    let sandbox = shop();
+    sandbox.write(
+        "Client/Data/Orders.cs",
+        r#"class Orders
+{
+    void Load() { DbHelper.LoadTable(@"SELECT Id
+        FROM dbo.Orders"); }
+    void Save(int id) { DbHelper.RunSql("dbo.SaveOrder", id); }
+    void Any(string sql) { DbHelper.RunSql(sql); }
+}
+"#,
+    );
+    let library =
+        "<Reference Include=\"Helpers\"><HintPath>..\\lib\\Helpers.dll</HintPath></Reference>";
+    sandbox.write("Client/Data/Data.csproj", &client(library));
+    sandbox.ok(&["bind", "local", "db"]);
+    let of_orders = |lines: Vec<String>| -> Vec<String> {
+        let mut lines = lines;
+        lines.retain(|l| l.contains("Data/Orders.cs") && !l.contains("unresolved_call"));
+        lines
+    };
+    let before = sandbox.scan();
+    assert_eq!(of_orders(before.clone()), [""; 0]);
+    let confirmed = sandbox.refs(&["db::dbo.Orders", "--depth", "9"]);
+
+    let config = "Client/.nex/config.toml";
+    let usual = fs::read_to_string(sandbox.0.join(config)).unwrap();
+    let call = "\n[[sql_calls]]\ntype = \"DbHelper\"\nmethods = [\"LoadTable\", \"RunSql\"]\nsql_argument = 0\n";
+    sandbox.write(config, &format!("{usual}{call}"));
+    let status = sandbox.ok(&["status"]);
+    assert!(status.contains("declared SQL calls"), "{status}");
+    assert_eq!(
+        of_orders(sandbox.scan()),
+        ["local Data/Orders.cs:6 dynamic_sql: the text of RunSql is not constant"]
+    );
+    let mut found = sandbox.refs(&["db::dbo.Orders", "--depth", "9"]);
+    found.retain(|line| !confirmed.contains(line));
+    assert_eq!(
+        found,
+        [
+            "1 Data/Orders.Load READS dbo/orders Data/Orders.cs:4",
+            "2 Data/Orders.Save(System.Int32) EXECUTES dbo/saveorder Data/Orders.cs:5",
+        ]
+    );
+    sandbox.write(config, &usual);
+    assert_eq!(sandbox.scan(), before);
+}

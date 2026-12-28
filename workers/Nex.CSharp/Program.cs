@@ -4,8 +4,8 @@ using Nex.Worker;
 return Host.Run(
     "nex-csharp-worker",
     new Served(CSharpAnalyzer.Language, ""),
-    (files, send) =>
+    (files, sqlCalls, send) =>
     {
-        foreach (var result in CSharpAnalyzer.Analyze(files.ToList()))
+        foreach (var result in CSharpAnalyzer.Analyze(files.ToList(), sqlCalls))
             send(result);
     });

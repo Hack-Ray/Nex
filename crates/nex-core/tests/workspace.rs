@@ -581,3 +581,52 @@ fn given_concurrent_changes_then_all_are_kept() {
     assert_eq!(list.iter().filter(|s| s.database.is_some()).count(), 8);
     assert!(sandbox.open().doctor().unwrap().issues.is_empty());
 }
+
+#[test]
+fn given_wrong_sql_calls_then_tell_what_is_wrong() {
+    let sandbox = Sandbox::new();
+    let error = |entry: &str| {
+        let text = format!("version = 1\n[[sql_calls]]\n{entry}\n");
+        fs::write(sandbox.config(), text).unwrap();
+        let error = sandbox.open().sources().unwrap_err();
+        assert_eq!(error.code, "invalid_config", "{entry}");
+        error.message
+    };
+    let rest = "methods = [\"RunSql\"]\nsql_argument = 0";
+    for (entry, reason) in [
+        (format!("type = \"\"\n{rest}"), "is not the name of a class"),
+        (
+            format!("type = \"Shop..Db\"\n{rest}"),
+            "is not the name of a class",
+        ),
+        (
+            format!("type = \"Db<int>\"\n{rest}"),
+            "without type arguments",
+        ),
+        (rest.to_owned(), "missing field `type`"),
+        (
+            "type = \"Db\"\nmethods = []\nsql_argument = 0".into(),
+            "methods of Db in [[sql_calls]] is empty",
+        ),
+        (
+            "type = \"Db\"\nmethods = [\"Run()\"]\nsql_argument = 0".into(),
+            "method \"Run()\" of Db",
+        ),
+        (
+            "type = \"Db\"\nmethods = [\"Run\"]".into(),
+            "missing field `sql_argument`",
+        ),
+        (
+            "type = \"Db\"\nmethods = [\"Run\"]\nsql_argument = -1".into(),
+            "sql_argument",
+        ),
+        (format!("type = \"Db\"\n{rest}\nextra = 1"), "extra"),
+    ] {
+        let message = error(&entry);
+        assert!(message.contains(reason), "{entry}: {message}");
+    }
+    let good = "version = 1\n[[sql_calls]]\ntype = \"Shop.Data.Db_1\"\nmethods = [\"RunSql\", \"Load\"]\nsql_argument = 1\n";
+    fs::write(sandbox.config(), good).unwrap();
+    sandbox.add("server", "server");
+    assert!(sandbox.text().contains(&good["version = 1\n".len()..]));
+}

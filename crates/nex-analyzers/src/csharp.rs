@@ -28,6 +28,7 @@ const PATIENCE: Duration = Duration::from_secs(1800);
 pub fn csharp(program: PathBuf) -> Worker {
     Worker::new(program, LANGUAGE, EXTENSIONS, None, PATIENCE)
         .projects(&[".dll"])
+        .sql_calls()
         .release(VERSION)
 }
 
