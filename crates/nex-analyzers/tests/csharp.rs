@@ -2062,6 +2062,69 @@ new SqlCommand(s, c);",
 new SqlCommand(s, c);",
             &["3 sqlserver \"DELETE FROM dbo.a;\\nDELETE FROM dbo.b WHERE x = ?\" [3, 4]", &five],
         ),
+        // Without a space between them, or in the middle of a quoted text.
+        (
+            "var s = \"DELETE FROM dbo.a;\";
+s += \"DELETE FROM dbo.b\";
+new SqlCommand(s, c);",
+            &["3 sqlserver \"DELETE FROM dbo.a;\\nDELETE FROM dbo.b\" [3, 4]"],
+        ),
+        (
+            "var s = \"SELECT * FROM dbo.a,\";
+s += \"dbo.b WHERE x IN (\";
+s += \"SELECT x FROM dbo.c)\";
+new SqlCommand(s, c);",
+            &["3 sqlserver \"SELECT * FROM dbo.a,\\ndbo.b WHERE x IN (\\nSELECT x FROM dbo.c)\" [3, 4, 5]"],
+        ),
+        (
+            "var s = \"SELECT * FROM dbo.a WHERE n = '\" + p;
+s += \"' AND x IN (SELECT x FROM dbo.b)\";
+new SqlCommand(s, c);",
+            &["3 sqlserver \"SELECT * FROM dbo.a WHERE n = '?'\\nAND x IN (SELECT x FROM dbo.b)\" [3, 4]", &five],
+        ),
+        (
+            "var s = \"SELECT * FROM dbo.a WHERE n = '\" + p;
+s += @\"' AND x = 1
+AND y IN (SELECT y FROM dbo.b)\";
+new SqlCommand(s, c);",
+            &["3 sqlserver \"SELECT * FROM dbo.a WHERE n = '?'\\nAND x = 1\\nAND y IN (SELECT y FROM dbo.b)\" [3, 4, 5]", &parts(6)],
+        ),
+        // The value of the caller is still possible.
+        (
+            "if (p == null) p = \"SELECT 1\";
+new SqlCommand(p, c);",
+            &["3 sqlserver \"SELECT 1\" [3]", &four],
+        ),
+        (
+            "while (b) { if (c == null) p = \"SELECT 1\"; new SqlCommand(p, c); }",
+            &[&three, "3 sqlserver \"SELECT 1\" [3]"],
+        ),
+        (
+            "try { p = \"SELECT 1\"; } catch { } new SqlCommand(p, c);",
+            &[&three, "3 sqlserver \"SELECT 1\" [3]"],
+        ),
+        (
+            "System.Action<string> f = z => { if (z == null) z = \"SELECT 1\"; new SqlCommand(z, c); };",
+            &[&three, "3 sqlserver \"SELECT 1\" [3]"],
+        ),
+        (
+            "if (b) p = \"SELECT 1\"; else p = \"SELECT 2\"; new SqlCommand(p, c);",
+            &["3 sqlserver \"SELECT 1\" [3]", "3 sqlserver \"SELECT 2\" [3]"],
+        ),
+        // The text gets the name of an enum value, not its number.
+        (
+            "new SqlCommand(string.Format(\"SELECT * FROM dbo.a{0}\", System.DayOfWeek.Monday), c);",
+            &[&three, "3 sqlserver \"SELECT * FROM dbo.a?\" [3]"],
+        ),
+        (
+            "new SqlCommand(\"SELECT * FROM dbo.a\" + System.DayOfWeek.Monday, c);",
+            &[&three, "3 sqlserver \"SELECT * FROM dbo.a?\" [3]"],
+        ),
+        // The first argument runs before the second one.
+        (
+            "var s = \"SELECT 1\"; string.Concat(s += \", 2\", new SqlCommand(s, c));",
+            &["3 sqlserver \"SELECT 1, 2\" [3]"],
+        ),
     ]);
 }
 

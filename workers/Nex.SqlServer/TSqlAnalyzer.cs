@@ -77,6 +77,11 @@ internal static partial class TSqlAnalyzer
                 walker.HasUnknownStart = Enumerable.Range(0, forms.Length).Any(i => StartsStatement(parts, i));
                 walker.HasUnknownClauses = forms.Any(f => Forms[f] == "")
                     || script.ScriptTokenStream.Any(t => t.TokenType == TSqlTokenType.Identifier && t.Text.IndexOf(Walker.Unknown, StringComparison.Ordinal) > 0);
+                var holes = starts.Select((start, i) => (start, start + Forms[forms[i]].Length)).ToList();
+                script.Accept(new CutNames(whole.ToString(), holes));
+                var lists = new Lists(whole.ToString(), holes);
+                script.Accept(lists);
+                walker.HasUnknownStart |= lists.HasUnknown;
                 script.Accept(walker);
                 walker.Hash(script.ScriptTokenStream);
                 return;
@@ -96,6 +101,61 @@ internal static partial class TSqlAnalyzer
             forms[at]++;
         }
         walker.Report("parse_error", $"syntax error {first!.Number}; this SQL input is not analyzed", first.Line);
+    }
+
+    /// <summary>
+    /// Makes names unknown that a part next to them can go on with, so that `dbo.Orders` of
+    /// `"dbo.Orders" + year` is no name, whatever the part was replaced with.
+    /// </summary>
+    private sealed class CutNames(string text, List<(int Start, int End)> holes) : TSqlFragmentVisitor
+    {
+        public override void Visit(MultiPartIdentifier node)
+        {
+            // Nothing goes on after a bracket, but another part of the name can follow.
+            var isClosed = node.Identifiers is [_, .., { QuoteType: not QuoteType.NotQuoted }];
+            if (IsCut(node, isClosed) || (node.Identifiers.Count == 1 && FollowsNothing(node)))
+            {
+                foreach (var part in node.Identifiers)
+                    Forget(part);
+            }
+        }
+
+        public override void Visit(Identifier node)
+        {
+            if (IsCut(node, node.QuoteType != QuoteType.NotQuoted))
+                Forget(node);
+        }
+
+        private bool IsCut(TSqlFragment node, bool isClosed)
+        {
+            var end = node.StartOffset + node.FragmentLength;
+            return node.StartOffset >= 0 && holes.Exists(h => h.End >= node.StartOffset && (isClosed ? h.Start < end : h.Start <= end));
+        }
+
+        /// <summary>After a part that was left out, `FROM … o` looks like `FROM o`.</summary>
+        private bool FollowsNothing(TSqlFragment node) => node.StartOffset >= 0
+            && holes.Exists(h => h.Start == h.End && h.End < node.StartOffset && string.IsNullOrWhiteSpace(text[h.End..node.StartOffset]));
+
+        private static void Forget(Identifier name)
+        {
+            if (!name.Value.Contains(Walker.Unknown, StringComparison.Ordinal))
+                name.Value += Walker.Unknown;
+        }
+    }
+
+    /// <summary>Whether a list of common table expressions can have more than the ones that are here.</summary>
+    private sealed class Lists(string text, List<(int Start, int End)> holes) : TSqlFragmentVisitor
+    {
+        public bool HasUnknown { get; private set; }
+
+        public override void Visit(WithCtesAndXmlNamespaces node)
+        {
+            var end = node.StartOffset + node.FragmentLength;
+            HasUnknown |= holes.Exists(h => h.Start >= node.StartOffset
+                && (h.Start < end || string.IsNullOrWhiteSpace(text[end..h.Start]))
+                // What is inside of an expression adds none.
+                && !node.CommonTableExpressions.Any(e => h.Start >= e.QueryExpression.StartOffset && h.End <= e.QueryExpression.StartOffset + e.QueryExpression.FragmentLength));
+        }
     }
 
     private static bool StartsStatement(string[] parts, int hole) =>
@@ -489,13 +549,17 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
 
     public override void ExplicitVisit(UpdateSpecification node)
     {
-        Write(node.Target, node.FromClause, canBeAlias: true);
+        // `SET …` can go on with a FROM. The value of `SET x = … WHERE` is only a value.
+        var sets = node.SetClauses;
+        var isOpen = node.FromClause is null
+            && (sets.OfType<AssignmentSetClause>().Any(a => a.Column is { } column && HasUnknown(column)) || (node.WhereClause is null && IsUnknown(sets[^1].ScriptTokenStream[sets[^1].LastTokenIndex].Text)));
+        Write(node.Target, node.FromClause, isOpen || HasUnknown(node.FromClause));
         node.AcceptChildren(this);
     }
 
     public override void ExplicitVisit(DeleteSpecification node)
     {
-        Write(node.Target, node.FromClause, canBeAlias: true);
+        Write(node.Target, node.FromClause, HasUnknown(node.FromClause));
         node.AcceptChildren(this);
     }
 
@@ -608,7 +672,8 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
     public override void Visit(AdHocTableReference node) =>
         Report("external_data", "OPENDATASOURCE", node.StartLine);
 
-    private void Write(TableReference? target, FromClause? from, bool canBeAlias = false)
+    /// <param name="canBeAlias">Whether a clause with an unknown part can say what the target is. Null when it never is an alias.</param>
+    private void Write(TableReference? target, FromClause? from, bool? canBeAlias = null)
     {
         if (target is null or VariableTableReference)
             return;
@@ -637,8 +702,11 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
             Report("ambiguous_target", $"{Join(name)} does not stand for exactly one table", name.StartLine);
         else if (found.Name is { } table)
             Refer("WRITES", Tables, table, name.StartLine,
-                canBeAlias && HasUnknownClauses && source == named && name.Identifiers.Count == 1);
+                canBeAlias is { } isUnknown && (isUnknown || HasUnknownClauses) && source == named && name.Identifiers.Count == 1);
     }
+
+    private static bool HasUnknown(TSqlFragment? node) => node is not null
+        && Enumerable.Range(node.FirstTokenIndex, node.LastTokenIndex - node.FirstTokenIndex + 1).Any(i => IsUnknown(node.ScriptTokenStream[i].Text));
 
     /// <summary>The table behind an alias or expression, or null when it is not certain.</summary>
     private Target? Follow(TableReference source, Scope? scope)

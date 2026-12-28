@@ -126,7 +126,7 @@ internal sealed class TextFlow(Solution solution, SourceFile file, SemanticModel
         var symbol = model.GetSymbolInfo(expression).Symbol;
         if (symbol is (ILocalSymbol { IsConst: false } or IParameterSymbol) && expression is IdentifierNameSyntax)
             return Variable(symbol, state, depth) ?? unknown;
-        if (model.GetConstantValue(expression) is { HasValue: true } constant)
+        if (model.GetConstantValue(expression) is { HasValue: true } constant && !TextValue.IsEnum(expression, model))
             return constant.Value switch
             {
                 null => Texts.Of(TextValue.Of("", line)),
@@ -280,27 +280,36 @@ internal sealed class TextFlow(Solution solution, SourceFile file, SemanticModel
         {
             var around = _places.Where(p => p.Span.Contains(node.Span)).ToList();
             var length = around.Select(p => p.Span.Length).DefaultIfEmpty(-1).Min();
-            return around.Where(p => p.Span.Length == length).Select(p => p.State).Aggregate(Nothing, Merge);
+            return around.Where(p => p.Span.Length == length).Select(p => p.State).DefaultIfEmpty(Nothing).Aggregate(Merge);
         }
 
-        private static State Merge(State a, State b)
+        private State Merge(State a, State b)
         {
             foreach (var (symbol, texts) in b)
             {
                 // Where a variable has no value yet, the compiler ensures that nobody reads it.
-                var both = a.TryGetValue(symbol, out var known) ? known.Or(texts) : texts;
-                if (!ReferenceEquals(both, known))
+                var both = (a.GetValueOrDefault(symbol) ?? Given(symbol))?.Or(texts) ?? texts;
+                if (!ReferenceEquals(both, a.GetValueOrDefault(symbol)))
+                    a = a.SetItem(symbol, both);
+            }
+            foreach (var (symbol, texts) in a)
+            {
+                if (!b.ContainsKey(symbol) && Given(symbol) is { } given && texts.Or(given) is var both && !ReferenceEquals(both, texts))
                     a = a.SetItem(symbol, both);
             }
             return a;
         }
+
+        /// <summary>A parameter has the value of the caller until it gets another one.</summary>
+        private Texts? Given(ISymbol symbol) => symbol is IParameterSymbol { DeclaringSyntaxReferences: [var declaration, ..] }
+            ? Texts.Of(TextValue.Unknown(_flow.LineOf(declaration.GetSyntax()))) : null;
 
         private void Reach(BasicBlock? block, State state)
         {
             if (block is null)
                 return;
             var before = _starts[block.Ordinal];
-            var after = Merge(before ?? Nothing, state);
+            var after = before is null ? state : Merge(before, state);
             if (before is not null && ReferenceEquals(before, after))
                 return;
             _starts[block.Ordinal] = after;
@@ -327,16 +336,22 @@ internal sealed class TextFlow(Solution solution, SourceFile file, SemanticModel
             {
                 if (fail is null)
                     _places.Add((operation.Syntax.Span, state));
-                state = Run(operation, state);
+                state = Run(operation, state, fail is null);
                 fail?.Invoke(state);
             }
             return state;
         }
 
-        private State Run(IOperation operation, State state)
+        private State Run(IOperation operation, State state, bool isLast)
         {
+            var before = state;
             foreach (var inner in operation.ChildOperations)
-                state = Run(inner, state);
+            {
+                // `Use(s += "...", new SqlCommand(s))`
+                if (isLast && !ReferenceEquals(before, state))
+                    _places.Add((inner.Syntax.Span, state));
+                state = Run(inner, state, isLast);
+            }
             if (operation is not IAssignmentOperation)
                 return state;
             var (target, value, isMore) = operation.Syntax switch
