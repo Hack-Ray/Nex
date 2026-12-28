@@ -1509,3 +1509,51 @@ def read():
         ],
     )]);
 }
+
+#[test]
+fn statements_and_queries_report_possible_secondary_tables() {
+    let models = r#"from sqlalchemy import delete, exists, select
+from sqlalchemy.orm import DeclarativeBase, Session
+class Order(DeclarativeBase):
+    __tablename__ = "orders"
+class Item(DeclarativeBase):
+    __tablename__ = "items"
+def f(s: Session):
+"#;
+    for expression in [
+        "s.execute(select(Order).where(Order.id.in_(select(Item.id))))",
+        "s.execute(select(Order).where(exists(select(Item))))",
+        "s.execute(delete(Order).where(Order.id.in_(select(Item))))",
+        "s.query(Order).filter(Order.id.in_(select(Item))).all()",
+        "s.execute(select(Order).where(Order.id == Item.id))",
+        "s.query(Order).filter(Order.items.any()).all()",
+    ] {
+        let text = format!("{models}    {expression}\n");
+        let access = if expression.contains("delete(") {
+            "8 f bound: INSERT INTO \"orders\" DEFAULT VALUES"
+        } else {
+            "8 f bound: SELECT * FROM \"orders\""
+        };
+        cases(&[(&text, &["8 f ? unsupported_database_call", access])]);
+    }
+    let local = format!("{models}    s.execute(select(Order).where(Order.id == 1))\n");
+    cases(&[(&local, &["8 f bound: SELECT * FROM \"orders\""])]);
+}
+
+#[test]
+fn nested_django_q_cannot_hide_relation_lookups() {
+    cases(&[(
+        r#"from django.db import models
+from django.db.models import Q
+class Order(models.Model):
+    class Meta:
+        db_table = "orders"
+def f():
+    Order.objects.filter(Q(customer__name="x"))
+"#,
+        &[
+            "7 f ? unsupported_database_call",
+            "7 f bound: SELECT * FROM \"orders\"",
+        ],
+    )]);
+}

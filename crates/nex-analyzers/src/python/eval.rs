@@ -501,7 +501,7 @@ impl<'a> Walker<'_, 'a> {
 
     // ---- Names and attributes ------------------------------------------------------------
 
-    fn load(&mut self, name: &'a str) -> Value {
+    pub(super) fn load(&mut self, name: &'a str) -> Value {
         if let Some(value) = self.name(name).cloned() {
             return value;
         }

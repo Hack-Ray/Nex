@@ -6,6 +6,7 @@ use super::libraries::Dialect;
 use super::solve::Key;
 use super::value::{Id, Own, Ty, Value};
 use super::walk::Walker;
+use ruff_python_ast::Expr;
 use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -346,29 +347,89 @@ impl<'a> Walker<'_, 'a> {
         })
     }
 
+    // Inspect syntax without executing argument expressions a second time. In
+    // particular, both Order.id == Item.id and Order.id == 1 evaluate to Other.
+    fn local_operand(&mut self, expr: &'a Expr, model: &Target) -> bool {
+        match expr {
+            Expr::Attribute(field) => {
+                let Expr::Name(owner) = &*field.value else {
+                    return false;
+                };
+                single(&self.load(&owner.id)).and_then(target).as_ref() == Some(model)
+            }
+            Expr::Compare(test) => test
+                .operands
+                .iter()
+                .all(|part| self.local_operand(part, model)),
+            Expr::Name(name) => matches!(
+                single(&self.load(&name.id)),
+                Some(Ty::Int(_) | Ty::Text(_) | Ty::ManyTexts | Ty::None)
+            ),
+            Expr::NumberLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NoneLiteral(_)
+            | Expr::StringLiteral(_) => true,
+            _ => false,
+        }
+    }
+
+    fn check_predicate(&mut self, model: &Target, name: &str, call: &Call<'a>) {
+        let Some(args) = call.syntax else { return };
+        if matches!(
+            name,
+            "filter"
+                | "where"
+                | "having"
+                | "exclude"
+                | "order_by"
+                | "group_by"
+                | "returning"
+                | "distinct"
+        ) && args
+            .args
+            .iter()
+            .any(|expr| !self.local_operand(expr, model))
+        {
+            self.mapped(name, call.line);
+        }
+        if matches!(
+            name,
+            "filter" | "filter_by" | "exclude" | "get" | "aget" | "where" | "values" | "update"
+        ) && args
+            .keywords
+            .iter()
+            .any(|kw| !matches!(&kw.value, Expr::Name(_)) && !self.local_operand(&kw.value, model))
+        {
+            self.mapped(name, call.line);
+        }
+    }
+
     pub fn orm_method(&mut self, orm: &Orm, name: &str, call: &Call<'a>) -> Value {
         let (target, dialect) = match orm {
             Orm::Table(table) if matches!(name, "select" | "insert" | "update" | "delete") => {
                 return Orm::Statement(Target::Table(table.clone()), name != "select").value();
             }
             Orm::Table(_) | Orm::Metadata(_) | Orm::Base(_) => return Value::unknown(),
-            Orm::Statement(_, _) => {
-                if !matches!(
-                    name,
-                    "filter"
-                        | "filter_by"
-                        | "where"
-                        | "values"
-                        | "returning"
-                        | "order_by"
-                        | "group_by"
-                        | "having"
-                        | "limit"
-                        | "offset"
-                        | "distinct"
-                        | "execution_options"
-                        | "with_for_update"
-                ) {
+            Orm::Statement(target, _) => {
+                self.check_predicate(target, name, call);
+                if call.arguments.is_open
+                    || !matches!(
+                        name,
+                        "filter"
+                            | "filter_by"
+                            | "where"
+                            | "values"
+                            | "returning"
+                            | "order_by"
+                            | "group_by"
+                            | "having"
+                            | "limit"
+                            | "offset"
+                            | "distinct"
+                            | "execution_options"
+                            | "with_for_update"
+                    )
+                {
                     self.mapped(name, call.line);
                 }
                 return orm.clone().value();
@@ -376,6 +437,7 @@ impl<'a> Walker<'_, 'a> {
             Orm::Manager(class) => (Target::Model(*class), None),
             Orm::Query(target, dialect) => (target.clone(), dialect.clone()),
         };
+        self.check_predicate(&target, name, call);
         let crosses_relation = call.arguments.values().any(|(key, value, _)| {
             if let Some(key) = key {
                 return relationship_lookup(key);
