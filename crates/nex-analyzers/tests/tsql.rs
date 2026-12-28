@@ -942,6 +942,17 @@ fn text_with_unknown_parts_keeps_the_names_that_are_written() {
         ("WITH a AS (SELECT * FROM b \u{fdd0}), \u{fdd0} SELECT * FROM c", &["1 - ? parse_error: syntax error 46010; this SQL input is not analyzed"]),
         ("UPDATE o SET x = '\u{fdd0}'", &["1 - WRITES o"]),
         ("UPDATE o SET \u{fdd0} = 'x' WHERE i = \u{fdd0}", &["1 - WRITES o"]),
+        ("UPDATE o SET \u{fdd0}=1 WHERE i = 1", &["1 - WRITES o"]),
+        ("DELETE o FROM dbo.a a WHERE x = '\u{fdd0}'", &["1 - READS dbo.a", "1 - WRITES o"]),
+        ("DELETE o FROM dbo.a a JOIN dbo.b b ON a.x = '\u{fdd0}'", &["1 - READS dbo.a", "1 - READS dbo.b", "1 - WRITES o"]),
+        // A part right after a value can still bring clauses.
+        ("UPDATE o SET x = 5\u{fdd0}", &["1 - maybe WRITES o"]),
+        ("UPDATE o SET x = @v\u{fdd0}", &["1 - maybe WRITES o"]),
+        ("UPDATE o SET x = 5\u{fdd0} WHERE i = 1", &["1 - maybe WRITES o"]),
+        ("UPDATE o SET x = 1 OUTPUT inserted.i\u{fdd0}", &["1 - maybe WRITES o"]),
+        ("DELETE o OUTPUT deleted.i\u{fdd0}", &["1 - maybe WRITES o"]),
+        ("DELETE o FROM dbo.a a JOIN dbo.b b ON a.x = 5\u{fdd0}", &["1 - READS dbo.a", "1 - READS dbo.b", "1 - maybe WRITES o"]),
+        ("UPDATE o SET x = 1 FROM dbo.a a JOIN dbo.b b ON a.x = @v\u{fdd0}", &["1 - READS dbo.a", "1 - READS dbo.b", "1 - maybe WRITES o"]),
         // The current database is not the one of the source.
         ("USE \u{fdd0}; SELECT * FROM dbo.a", &["1 - ? unknown_database: the current database is unknown after a skipped batch with USE"]),
         // No form makes this valid.

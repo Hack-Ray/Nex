@@ -2126,6 +2126,14 @@ new SqlCommand(p, c);",
             &["3 ? dynamic_sql: the text of SqlCommand is not constant"],
         ),
         (
+            "new SqlCommand(string.Format(null, Missing.Sql), c);",
+            &["3 ? dynamic_sql: the text of SqlCommand is not constant"],
+        ),
+        (
+            "System.DayOfWeek d = 0; new SqlCommand(\"SELECT * FROM dbo.T\" + d, c);",
+            &["3 ? dynamic_sql: only parts of the text of SqlCommand are constant", "3 sqlserver \"SELECT * FROM dbo.T?\" [3]"],
+        ),
+        (
             "new SqlCommand(string.Format(null, \"SELECT {0}\", 1), c);",
             &["3 sqlserver \"SELECT 1\" [3]"],
         ),
