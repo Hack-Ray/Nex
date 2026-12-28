@@ -2542,3 +2542,123 @@ fn declared_calls_after_a_long_chain_take_no_time() {
     assert!(results[0].fragments.is_empty());
     assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
 }
+
+/// Declared types that are missing for one project never hide what another name means.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_types_do_not_hide_known_ones() {
+    let project = |references: &[&str]| {
+        let all: String = references
+            .iter()
+            .map(|name| format!("<ProjectReference Include=\"../{name}/{name}.csproj\" />"))
+            .collect();
+        SHOP.1.replace(
+            "</Project>",
+            &format!("<ItemGroup>{all}</ItemGroup></Project>"),
+        )
+    };
+    let calls = [
+        declare("Shop.Data.DbHelper", &["RunSql"], 0),
+        declare("Shop.Outer.Sql", &["Go"], 0),
+    ];
+    let known = "namespace Other.Data { public class DbHelper { public static void RunSql(string s) { } public void Do() { } } }
+namespace Shop { public class Outer { public class Sql { public static void Go(string s) { } } } }";
+    let cases = [
+        // The namespace around the code has the missing class, but this project does not.
+        ("using Other.Data; namespace Shop.Data.Reports { class A { void M() { DbHelper.RUN } } }", false),
+        ("using Other.Data; namespace Shop.Data { class R : DbHelper { void M() { RUN this.RUN } } }", false),
+        ("using Other.Data; namespace Shop.Data { class A { void M<T>(T t) where T : DbHelper { t.RUN } } }", false),
+        ("class A { void M() { Shop.Outer.Sql.Go(\"SELECT 1\"); } }", true),
+        ("using Shop; class A { void M() { Outer.Sql.Go(\"SELECT 1\"); } }", true),
+        ("using Shop.Data; class A { DbHelper h; void M() { h.RUN } }", true),
+    ];
+    let mut files = vec![
+        ("known/Known.cs".to_owned(), known.to_owned()),
+        ("known/known.csproj".to_owned(), project(&[])),
+    ];
+    for (i, (code, _)) in cases.iter().enumerate() {
+        files.push((
+            format!("s{i}/A.cs"),
+            code.replace("RUN", "RunSql(\"SELECT 1\");"),
+        ));
+        files.push((format!("s{i}/s{i}.csproj"), project(&["known"])));
+    }
+    let files: Vec<_> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let results = analyze_with(&files, &calls);
+    for (i, (code, is_sql)) in cases.iter().enumerate() {
+        let count = results[2 + 2 * i].fragments.len();
+        assert_eq!(count, usize::from(*is_sql), "{code}");
+    }
+}
+
+/// An import for the whole project is written in another file.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_calls_with_a_static_import_of_another_file() {
+    let calls = [declare("Shop.Data.DbHelper", &["RunSql"], 0)];
+    let code = "using System.Data.SqlClient; class A { void M(SqlConnection c) { RunSql(\"SELECT 1\"); new SqlCommand(\"SELECT 2\", c); } }";
+    let import =
+        "<ItemGroup><Using Include=\"System.Math\" Static=\"true\" /></ItemGroup></Project>";
+    let generated = SHOP.1.replace("</Project>", import);
+    let results = analyze_with(
+        &[
+            ("a/A.cs", code),
+            ("a/G.cs", "global using static System.Math;"),
+            ("a/a.csproj", SHOP.1),
+            ("b/A.cs", code),
+            ("b/G.cs", "global using static Shop.Data.DbHelper;"),
+            ("b/b.csproj", SHOP.1),
+            ("c/A.cs", code),
+            ("c/c.csproj", &generated),
+        ],
+        &calls,
+    );
+    let texts = |i: usize| -> Vec<_> { results[i].fragments.iter().map(|f| &*f.text).collect() };
+    assert_eq!(texts(0), ["SELECT 2"], "{:?}", results[0].findings);
+    assert_eq!(texts(3), ["SELECT 1", "SELECT 2"]);
+    assert_eq!(texts(6), ["SELECT 2"], "{:?}", results[6].findings);
+}
+
+/// Nothing tells whether a missing type is a class. An interface can be anywhere in a list.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_interfaces_and_derived_classes_with_their_own_forms() {
+    let calls = [declare("Shop.Data.IDb", &["RunSql"], 0)];
+    let known = "class Known { } interface IKnown { void RunSql(int id); } interface IBoth : IKnown, IDb { } class Dao : IDb { public void RunSql(int id) { } } static class Tools { public static void RunSql(this IDb db, int id) { } public static T Same<T>(T value) => value; }";
+    let constraints = [
+        "IDb",
+        "IDb, new()",
+        "class, IDb",
+        "class, IDb, new()",
+        "struct, IDb",
+        "IKnown, IDb",
+        "Known, IDb",
+    ];
+    let mut bodies: Vec<_> = constraints
+        .iter()
+        .map(|all| format!("void M<T>(T value) where T : {all} {{ value.RUN }}"))
+        .collect();
+    bodies.extend(
+        [
+            "void M(IBoth value) { value.RUN }",
+            "void M(Dao value) { value.RUN }",
+            "void M(IDb value) { value.RUN }",
+            "void M(IDb value) { Tools.Same(value).RUN }",
+        ]
+        .map(str::to_owned),
+    );
+    let mut files = Vec::new();
+    for (i, body) in bodies.iter().enumerate() {
+        let body = body.replace("RUN", "RunSql(\"SELECT 1\");");
+        files.push((
+            format!("s{i}/A.cs"),
+            format!("using Shop.Data; {known} class A {{ {body} }}"),
+        ));
+        files.push((format!("s{i}/Shop.csproj"), SHOP.1.to_owned()));
+    }
+    let files: Vec<_> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let results = analyze_with(&files, &calls);
+    for (i, body) in bodies.iter().enumerate() {
+        assert_eq!(results[2 * i].fragments.len(), 1, "{body}");
+    }
+}

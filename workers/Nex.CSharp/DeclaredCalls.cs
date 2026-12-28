@@ -21,6 +21,8 @@ internal sealed partial class Commands
             .Select(c => c.SqlArgument).Distinct().ToList();
         if (positions.Count == 0)
             return false;
+        // The declared method comes before an extension method that is only named alike.
+        methods.RemoveAll(m => m.ReducedFrom is not null && !solution.SqlCalls.Any(c => c.Methods.Contains(name) && IsNamed(m.ContainingType, c.Type)));
 
         var isExplained = false;
         foreach (var position in positions)
@@ -38,8 +40,9 @@ internal sealed partial class Commands
             var given = model.GetTypeInfo(text).Type;
             // The text of a command is found where the command gets it.
             var isCommand = types.Exists(IsCommand) || IsCommand(given);
-            // A parameter for text gets one, even if the value is converted.
-            var isText = types.Exists(t => t?.SpecialType == SpecialType.System_String);
+            // A parameter for text gets one, even if the value is converted. A text for a
+            // parameter of another type belongs to a form that is not here.
+            var isText = types.Append(given).Any(t => t?.SpecialType == SpecialType.System_String);
             if (!isCommand && !isText && (types.Exists(IsNoText) || (given is not null && IsNoText(NotNull(given)))))
                 continue;
             isExplained = true;
@@ -95,38 +98,52 @@ internal sealed partial class Commands
 
     // ---- Types ---------------------------------------------------------------------------
 
-    /// <summary>Knows the declared types even if their library is missing. Only for <see cref="IsOf(string, InvocationExpressionSyntax)"/>.</summary>
+    /// <summary>
+    /// Knows the declared types even if their library is missing. It only counts where the
+    /// usual model has no answer, since a missing library may not be there for a project at all.
+    /// </summary>
     private readonly Lazy<SemanticModel> _declared = new(() => solution.DeclaredModel(model.SyntaxTree));
 
     private bool IsOf(string declared, InvocationExpressionSyntax node)
     {
-        var types = _declared.Value;
         var receiver = Receiver(node.Expression);
+        var isKnown = model.GetSymbolInfo(node).Symbol is not null
+            || (receiver is not null && model.GetTypeInfo(receiver).Type is { } usual && IsKnown(NotNull(usual)));
+        var types = isKnown ? model : _declared.Value;
         // What a method without a receiver belongs to: this class, or one around it.
         IEnumerable<ITypeSymbol> Around()
         {
             for (var type = types.GetEnclosingSymbol(node.SpanStart)?.ContainingType; type is not null; type = type.ContainingType)
                 yield return type;
         }
-        var users = receiver is null ? Around() : types.GetTypeInfo(receiver).Type is { } known ? [NotNull(known)] : [];
-        var isUser = users.Any(t => Inherits(t, declared));
+        var users = receiver is null ? Around() : types.GetTypeInfo(receiver).Type is { } found ? [NotNull(found)] : [];
         var info = types.GetSymbolInfo(node);
-        // With arguments of unknown types several forms can be meant.
-        var methods = info.Symbol is IMethodSymbol one ? [one] : info.CandidateSymbols.OfType<IMethodSymbol>().ToList();
-        // The methods of a missing type are unknown, but come before extension methods.
-        if (methods.Count > 0 && !(isUser && methods.TrueForAll(m => m.ReducedFrom is not null)))
-            return methods.TrueForAll(m => IsOf(declared, m, users));
-        if (isUser)
+        if (info.Symbol is IMethodSymbol method)
+            return IsOf(declared, method, users) || (method.ReducedFrom is not null && users.Any(t => Inherits(t, declared)));
+        // The methods of a missing type are unknown. They come before extension methods, and
+        // fit when those of a derived class do not.
+        if (users.Any(t => Inherits(t, declared)))
             return true;
+        // With arguments of unknown types several forms can be meant.
+        if (info.CandidateSymbols.OfType<IMethodSymbol>().ToList() is [_, ..] methods)
+            return methods.TrueForAll(m => IsOf(declared, m, users));
         if (receiver is null)
         {
             return UsingsAt(node).Any(u => u.StaticKeyword != default
-                && (types.GetSymbolInfo(u.NamespaceOrType).Symbol is ITypeSymbol type ? IsNamed(type, declared) : NameOf(u.NamespaceOrType) == declared));
+                && (Resolve(u.NamespaceOrType, model.Compilation.GetSemanticModel(u.SyntaxTree), types.Compilation.GetSemanticModel(u.SyntaxTree)) is { } type ? IsNamed(type, declared) : NameOf(u.NamespaceOrType) == declared));
         }
         // The name of a missing class. A declaration with a namespace has no missing one.
         return types.GetSymbolInfo(receiver).Symbol is null or IErrorTypeSymbol
             && (types.GetAliasInfo(receiver)?.Target.Name ?? (IsName(receiver) ? NameOf(receiver) : null)) == declared;
     }
+
+    /// <summary>A type parameter can also be what is left of a call whose types are missing.</summary>
+    private static bool IsKnown(ITypeSymbol type) => type.TypeKind is not (TypeKind.Error or TypeKind.TypeParameter);
+
+    /// <summary>The first model that knows a type decides. Both are for the file with the name.</summary>
+    private static ITypeSymbol? Resolve(TypeSyntax name, SemanticModel usual, SemanticModel declared) =>
+        usual.GetSymbolInfo(name).Symbol is ITypeSymbol known && IsKnown(known) ? known
+            : declared.GetSymbolInfo(name).Symbol as ITypeSymbol ?? declared.GetTypeInfo(name).Type;
 
     private static bool IsOf(string declared, IMethodSymbol method, IEnumerable<ITypeSymbol> users)
     {
@@ -160,9 +177,13 @@ internal sealed partial class Commands
                 continue;
             if (IsNamed(one, declared))
                 return true;
-            var written = one.DeclaringSyntaxReferences.Where(r => solution.File(r.SyntaxTree) is not null).Select(r => r.GetSyntax()).OfType<TypeDeclarationSyntax>()
-                .SelectMany(t => t.BaseList?.Types.Select(b => solution.DeclaredModel(b.SyntaxTree).GetTypeInfo(b.Type).Type) ?? []);
-            foreach (var parent in written.Append(one.BaseType).Concat(one.Interfaces).Concat((one as ITypeParameterSymbol)?.ConstraintTypes ?? []))
+            var written = one.DeclaringSyntaxReferences.Where(r => solution.File(r.SyntaxTree) is not null)
+                .SelectMany(r => Parents(r.GetSyntax())).ToList();
+            var parents = written.Select(t => Resolve(t, solution.Model(t.SyntaxTree), solution.DeclaredModel(t.SyntaxTree)));
+            // From a library, or an overriding method, which does not repeat the constraints.
+            if (written.Count == 0)
+                parents = one is ITypeParameterSymbol parameter ? parameter.ConstraintTypes : one.Interfaces.Append(one.BaseType);
+            foreach (var parent in parents)
             {
                 if (parent is not null)
                     open.Push(parent);
@@ -170,6 +191,21 @@ internal sealed partial class Commands
         }
         return false;
     }
+
+    private static IEnumerable<TypeSyntax> Parents(SyntaxNode declaration) => declaration switch
+    {
+        TypeDeclarationSyntax type => type.BaseList?.Types.Select(t => t.Type) ?? [],
+        TypeParameterSyntax parameter => (parameter.Parent?.Parent switch
+        {
+            TypeDeclarationSyntax type => type.ConstraintClauses,
+            DelegateDeclarationSyntax type => type.ConstraintClauses,
+            MethodDeclarationSyntax method => method.ConstraintClauses,
+            LocalFunctionStatementSyntax local => local.ConstraintClauses,
+            _ => default,
+        }).Where(c => c.Name.Identifier.ValueText == parameter.Identifier.ValueText)
+            .SelectMany(c => c.Constraints).OfType<TypeConstraintSyntax>().Select(c => c.Type),
+        _ => [],
+    };
 
     private static IEnumerable<ITypeSymbol> Bases(ITypeSymbol type)
     {
