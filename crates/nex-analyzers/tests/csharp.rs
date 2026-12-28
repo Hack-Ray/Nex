@@ -2659,7 +2659,22 @@ fn declared_interfaces_and_derived_classes_with_their_own_forms() {
     let files: Vec<_> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
     let results = analyze_with(&files, &calls);
     for (i, body) in bodies.iter().enumerate() {
-        assert_eq!(results[2 * i].fragments.len(), 1, "{body}");
+        // Nothing tells whether the method that is here is meant.
+        let is_unclear = ["IKnown, IDb", "IBoth value", "Dao value"]
+            .iter()
+            .any(|own| body.contains(own));
+        assert_eq!(
+            results[2 * i].fragments.len(),
+            usize::from(!is_unclear),
+            "{body}"
+        );
+        if is_unclear {
+            let findings = &results[2 * i].findings;
+            assert!(
+                findings.iter().any(|f| f.code == "unresolved_call"),
+                "{body}: {findings:?}"
+            );
+        }
     }
 }
 
@@ -2701,14 +2716,14 @@ fn declared_methods_come_after_those_of_a_derived_class() {
         ("class Scope : Vendor.Base { } class Dao : DbHelper { public void RunSql(string name, System.IDisposable o) { } void M() { RunSql(\"SELECT 1\", new Scope()); } }", 0),
         ("class Scope : Vendor.Base { } class Dao : DbHelper { public void RunSql(string name, System.Collections.Generic.IEnumerable<System.IDisposable> o) { } void M() { RunSql(\"SELECT 1\", new Scope[0]); } }", 0),
         ("class Dao : DbHelper { public void RunSql(params System.Collections.Generic.List<string> names) { } void M() { RunSql(\"SELECT 1\", Vendor.Name); } }", 0),
-        // It cannot fit.
-        ("class Dao : DbHelper { public void RunSql(int id) { } void M() { RunSql(\"SELECT 1\"); } }", 1),
-        ("class Dao : DbHelper { public void RunSql(string name, object o) { } void M() { RunSql(\"SELECT 1\"); } }", 1),
-        ("class Dao : DbHelper { public void RunSql(string name, int id) { } void M() { RunSql(\"SELECT 1\", \"x\"); } }", 1),
-        ("class Dao : DbHelper { public void RunSql(string name, int id) { } void M() { RunSql(\"SELECT 1\", other: 1); } }", 1),
+        // Nobody guesses which one is meant, even if this one cannot fit.
+        ("class Dao : DbHelper { public void RunSql(int id) { } void M() { RunSql(\"SELECT 1\"); } }", 0),
+        ("class Dao : DbHelper { public void RunSql(string name, object o) { } void M() { RunSql(\"SELECT 1\"); } }", 0),
+        ("class Dao : DbHelper { public void RunSql(string name, int id) { } void M() { RunSql(\"SELECT 1\", \"x\"); } }", 0),
+        ("class Dao : DbHelper { public void RunSql(string name, int id) { } void M() { RunSql(\"SELECT 1\", other: 1); } }", 0),
         ("class Dao : DbHelper { class In { void M() { RunSql(\"SELECT 1\"); } } }", 1),
-        ("class Base<T> : DbHelper { public void RunSql(T id) { } } class A { void M() { new Base<int>().RunSql(\"SELECT 1\"); } }", 1),
-        ("class Dao : DbHelper { private void RunSql(string name) { } } class A { void M() { new Dao().RunSql(\"SELECT 1\"); } }", 1),
+        ("class Base<T> : DbHelper { public void RunSql(T id) { } } class A { void M() { new Base<int>().RunSql(\"SELECT 1\"); } }", 0),
+        ("class Dao : DbHelper { private void RunSql(string name) { } } class A { void M() { new Dao().RunSql(\"SELECT 1\"); } }", 0),
         // The missing base of the inner class comes before the class around it.
         ("class Outer { static void RunSql(string name) { } class In : DbHelper { void M() { RunSql(\"SELECT 1\"); } } }", 1),
         ("class Outer { void RunSql(int id) { } class In : DbHelper { void M() { RunSql(\"SELECT 1\"); } } }", 1),
@@ -2798,4 +2813,60 @@ fn declared_methods_of_a_missing_class_that_are_overridden() {
         .map(|f| (f.code.as_str(), f.line))
         .collect();
     assert_eq!(gaps, [("dynamic_sql", 2)]);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_methods_next_to_others_of_a_derived_class_are_gaps() {
+    let over = "public override void RunSql(string s) { }";
+    let call = "class A { void M(Dao d) { d.RunSql(\"SELECT 1\"); } }";
+    let one = |more: &str| format!("class Dao : DbHelper {{ {over} {more} }} {call}");
+    let codes = [
+        one("public void RunSql(string s, int timeout = 30) { }"),
+        one("public void RunSql(string s, params object[] all) { }"),
+        one("public void RunSql(object o) { }"),
+        one("public void RunSql(int id) { }"),
+        format!("class Mid : DbHelper {{ public void RunSql(object o) {{ }} }} class Dao : Mid {{ {over} }} {call}"),
+        format!("class Dao : DbHelper {{ {over} public void RunSql(object o) {{ }} void M() {{ RunSql(\"SELECT 1\"); }} }}"),
+        format!("class Dao : DbHelper {{ public void RunSql(int id) {{ }} }} {call}"),
+        format!("class Dao : DbHelper {{ private void RunSql(string s) {{ }} }} {call}"),
+        format!("class Order {{ }} class Dao : DbHelper {{ public void RunSql(Order o) {{ }} }} {call}"),
+    ];
+    for name in ["Shop.Data.DbHelper", "DbHelper"] {
+        for code in &codes {
+            let code = format!("using Shop.Data; {code}");
+            let results =
+                analyze_with(&[("s/A.cs", &code), SHOP], &[declare(name, &["RunSql"], 0)]);
+            assert!(results[0].fragments.is_empty(), "{code}");
+            let gaps: Vec<_> = results[0]
+                .findings
+                .iter()
+                .map(|f| f.code.as_str())
+                .collect();
+            assert_eq!(gaps, ["unresolved_call"], "{code}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_types_that_are_here_do_not_hide_what_a_call_means() {
+    let tools = "public static class Tools { public static void RunSql(string s) { } }";
+    let call = "void M() { RunSql(\"SELECT 1\"); }";
+    let cases = [
+        // Everything is here.
+        (format!("using static Tools; {tools} namespace Shop.Data {{ public interface IDb {{ void RunSql(string s); }} }} class Rep : Shop.Data.IDb {{ void Shop.Data.IDb.RunSql(string s) {{ }} {call} }}"), 0),
+        (format!("using static Tools; {tools} namespace Shop.Data {{ public class DbHelper {{ private void RunSql(string s) {{ }} }} }} class Dao : Shop.Data.DbHelper {{ {call} }}"), 0),
+        (format!("using static Tools; {tools} namespace Shop.Data {{ public class DbHelper {{ }} }} class Dao : Shop.Data.DbHelper {{ {call} }}"), 0),
+        (format!("namespace Shop.Data {{ public class DbHelper {{ public void RunSql(string s) {{ }} }} }} class Dao : Shop.Data.DbHelper {{ public void RunSql(int id) {{ }} {call} }}"), 1),
+        // The interface is missing.
+        (format!("class Outer {{ static void RunSql(string s) {{ }} class In : Shop.Data.IDb {{ void Shop.Data.IDb.RunSql(string s) {{ }} {call} }} }}"), 0),
+    ];
+    for names in [["Shop.Data.DbHelper", "Shop.Data.IDb"], ["DbHelper", "IDb"]] {
+        let calls = names.map(|name| declare(name, &["RunSql"], 0));
+        for (code, count) in &cases {
+            let results = analyze_with(&[("s/A.cs", code), SHOP], &calls);
+            assert_eq!(results[0].fragments.len(), *count, "{code}");
+        }
+    }
 }
