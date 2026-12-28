@@ -214,6 +214,8 @@ internal sealed partial class Commands
                 .Any(t => IsNamed(t, declared) && WithInterfaces(t).Any(b => SymbolEqualityComparer.Default.Equals(b.OriginalDefinition, owner))));
     }
 
+    public bool IsDeclaredName(string name) => solution.SqlCalls.Any(c => c.Methods.Contains(name));
+
     /// <summary>
     /// Whether a type that is not here stands beside the one with the method, as in
     /// `where T : IKnown, IMissing`, and can have the method that is meant.
@@ -235,14 +237,32 @@ internal sealed partial class Commands
             // What the type with the method inherits itself is hidden by it.
             if (!seen.Add(one.OriginalDefinition))
                 continue;
-            // The compiler drops a constraint like `IMissing?`, so it is taken as it is written.
-            IEnumerable<ITypeSymbol?> parents = one is ITypeParameterSymbol parameter
-                ? parameter.DeclaringMethod?.OverriddenMethod is { } overridden ? [overridden.OriginalDefinition.TypeParameters[parameter.Ordinal]]
-                : parameter.ConstraintTypes.Concat(parameter.DeclaringSyntaxReferences.SelectMany(r => Parents(r.GetSyntax()))
-                    .Select(t => solution.Model(t.SyntaxTree).GetTypeInfo(t).Type))
+            if (one is ITypeParameterSymbol written && HasMissingConstraint(written))
+                return true;
+            IEnumerable<ITypeSymbol?> parents = one is ITypeParameterSymbol parameter ? parameter.ConstraintTypes
                 : one.TypeKind == TypeKind.Interface ? one.Interfaces : new[] { one.BaseType };
             foreach (var parent in parents.OfType<ITypeSymbol>())
                 open.Push(parent);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// The compiler drops a constraint like `IMissing?`, so this looks at what is written. A
+    /// method that overrides or implements another one does not repeat the constraints.
+    /// </summary>
+    private bool HasMissingConstraint(ITypeParameterSymbol parameter)
+    {
+        var open = new Stack<ITypeParameterSymbol>([parameter]);
+        while (open.TryPop(out var one))
+        {
+            if (one.DeclaringSyntaxReferences.SelectMany(r => Parents(r.GetSyntax()))
+                    .Any(t => solution.Model(t.SyntaxTree).GetTypeInfo(t).Type is { } type && NotNull(type).TypeKind == TypeKind.Error))
+                return true;
+            if (one.DeclaringMethod is not { } method)
+                continue;
+            foreach (var other in method.ExplicitInterfaceImplementations.Append(method.OverriddenMethod).OfType<IMethodSymbol>())
+                open.Push(other.OriginalDefinition.TypeParameters[one.Ordinal]);
         }
         return false;
     }
