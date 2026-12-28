@@ -3041,6 +3041,23 @@ fn declared_interfaces_next_to_others_in_any_order() {
     }
 }
 
+/// All types are here but that of an argument.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn a_declared_interface_next_to_one_with_another_number_of_parameters() {
+    let calls = [declare("IDb", &["Execute"], 0)];
+    let types = "interface IDb { int Execute(string sql, object args); } interface ICommand { void Execute(); }";
+    for constraints in ["IDb, ICommand", "ICommand, IDb", "class, IDb, ICommand"] {
+        let code = format!("{types} class A {{ void M<T>(T t) where T : {constraints} {{ t.Execute(\"SELECT 1\", new Vendor.Values()); }} }}");
+        let results = analyze_with(&[("s/A.cs", &code), SHOP], &calls);
+        assert_eq!(results[0].fragments.len(), 1, "{constraints}");
+    }
+    // The class gives the method of the interface its body.
+    let code = "interface IRun { void Execute(string s); } class IDb : IRun { void IRun.Execute(string s) { } } class A { void M<T>(T t) where T : IDb, IRun { t.Execute(\"SELECT 1\"); } }";
+    let results = analyze_with(&[("s/A.cs", code), SHOP], &calls);
+    assert_eq!(results[0].fragments.len(), 1);
+}
+
 /// A method of .NET is no relation, but it can hide the SQL of the declared one.
 #[test]
 #[ignore = "needs the .NET worker"]

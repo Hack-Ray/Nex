@@ -132,6 +132,10 @@ internal sealed partial class Commands
         var methods = info.Symbol is IMethodSymbol only ? [only] : info.CandidateSymbols.OfType<IMethodSymbol>().ToList();
         if (methods.Exists(m => m.MethodKind == MethodKind.LocalFunction))
             return false;
+        // `ICommand.Execute()` says nothing about a call with arguments.
+        var count = node.ArgumentList.Arguments.Count;
+        if (methods.Exists(m => CodeWalker.Takes(m, count)))
+            methods.RemoveAll(m => !CodeWalker.Takes(m, count));
         // The closest class that has the method hides those around it.
         foreach (var user in users)
         {
@@ -211,7 +215,7 @@ internal sealed partial class Commands
         return method.ReducedFrom is null && users.Any(user => Bases(user).Any(t => SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner))
             && Bases(user).TakeWhile(t => !SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner))
                 // The one before it can also be another constraint.
-                .Any(t => IsNamed(t, declared) && WithInterfaces(t).Any(b => SymbolEqualityComparer.Default.Equals(b.OriginalDefinition, owner))));
+                .Any(t => IsNamed(t, declared) && Bases(t).Concat(t.AllInterfaces).Any(b => SymbolEqualityComparer.Default.Equals(b.OriginalDefinition, owner))));
     }
 
     public bool IsDeclaredName(string name) => solution.SqlCalls.Any(c => c.Methods.Contains(name));
