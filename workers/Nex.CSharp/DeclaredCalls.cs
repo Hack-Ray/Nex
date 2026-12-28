@@ -311,7 +311,9 @@ internal sealed partial class Commands
             LocalFunctionStatementSyntax local => local.ConstraintClauses,
             _ => default,
         }).Where(c => c.Name.Identifier.ValueText == parameter.Identifier.ValueText)
-            .SelectMany(c => c.Constraints).OfType<TypeConstraintSyntax>().Select(c => c.Type),
+            .SelectMany(c => c.Constraints).OfType<TypeConstraintSyntax>().Select(c => c.Type)
+            // `notnull` and `unmanaged` look like types.
+            .Where(t => !t.IsNotNull && !t.IsUnmanaged),
         _ => [],
     };
 
