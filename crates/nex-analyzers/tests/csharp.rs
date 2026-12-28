@@ -2436,3 +2436,109 @@ class A { void M(Missing? m, Text t) {
         .collect();
     assert_eq!(lines, [4, 5]);
 }
+
+/// Every way to get a value has the type that the compiler would give it with the library.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_whole_names_mean_what_the_compiler_says() {
+    const SHOP_FILE: &str = "using Shop.Data; ";
+    const OTHER_FILE: &str = "using Other.Data; ";
+    let calls = [declare("Shop.Data.DbHelper", &["RunSql"], 0)];
+    // The first file has `using Shop.Data`. `RUN` is the call.
+    let body = |body: &str| {
+        format!("{SHOP_FILE}class A {{ DbHelper own; void M(object o) {{ {body} }} }}")
+    };
+    let wrap = "static class Wrap { public static DbHelper Old(object h) => null; public static T Get<T>() => default; public static void Out(Shop.Data.DbHelper a, out Other.Data.DbHelper b) => b = null; public static Shop.Data.DbHelper Both(out Other.Data.DbHelper b) { b = null; return null; } public static (Shop.Data.DbHelper n, Other.Data.DbHelper o) Pair() => default; } class Session { public Session(object o) { } public DbHelper Db; }";
+    let other = format!("{OTHER_FILE}{wrap}");
+    let shop = format!("{SHOP_FILE}{wrap}");
+    let more = "class BasePage<T> { protected T Db; } class Runner<T> { public Runner(System.Action<T> a) { } } class Tasks { public static System.Threading.Tasks.Task<Shop.Data.DbHelper> Make() => null; } delegate Shop.Data.DbHelper Maker();";
+    let cases: Vec<(String, &str, bool)> = vec![
+        (body("var h = new DbHelper(); h.RUN"), "", true),
+        (
+            body("var h = new DbHelper(\"x\") { Timeout = 3 }; h.RUN"),
+            "",
+            true,
+        ),
+        (body("new DbHelper().RUN"), "", true),
+        (body("using var h = new DbHelper(); h.RUN"), "", true),
+        (body("using (var h = new DbHelper()) h.RUN"), "", true),
+        (body("(own ??= new DbHelper()).RUN"), "", true),
+        (body("if (o is DbHelper { } h) h.RUN"), "", true),
+        (body("if (own is { } h) h.RUN"), "", true),
+        (body("switch (own) { case var h: h.RUN break; }"), "", true),
+        (body("System.Action<DbHelper> f = h => h.RUN"), "", true),
+        (body("new Runner<DbHelper>(h => h.CALL);"), more, true),
+        (body("Maker make = null; make().RUN"), more, true),
+        (
+            format!("{SHOP_FILE}class A : BasePage<DbHelper> {{ void M() {{ Db.RUN }} }}"),
+            more,
+            true,
+        ),
+        (
+            "class A { async void M() { var h = await Tasks.Make(); h.RUN } }".to_owned(),
+            more,
+            true,
+        ),
+        (
+            format!("{SHOP_FILE}class A : DbHelper {{ void M() {{ base.RUN }} }}"),
+            "",
+            true,
+        ),
+        (
+            format!("{SHOP_FILE}class A : DbHelper {{ void M() {{ RUN }} }}"),
+            "",
+            true,
+        ),
+        (
+            "namespace Shop.Data { class A { void M() { new DbHelper().RUN } } }".to_owned(),
+            "",
+            true,
+        ),
+        // Two classes with the same short name in one expression.
+        (body("Wrap.Old(own).RUN"), &other, false),
+        (body("Wrap.Old((DbHelper)o).RUN"), &other, false),
+        (body("Wrap.Old(new DbHelper()).RUN"), &other, false),
+        (body("Wrap.Old(Wrap.Get<DbHelper>()).RUN"), &other, false),
+        (body("new Session(typeof(DbHelper)).Db.RUN"), &other, false),
+        (body("Wrap.Out(null, out var h); h.RUN"), &other, false),
+        (body("Wrap.Both(out var h); h.RUN"), &other, false),
+        (body("var (n, h) = Wrap.Pair(); h.RUN"), &other, false),
+        (body("var (h, n) = Wrap.Pair(); h.RUN"), &other, true),
+        (
+            body("Wrap.Old((DbHelper)o).RUN").replace(SHOP_FILE, OTHER_FILE),
+            &shop,
+            true,
+        ),
+    ];
+    let mut files = Vec::new();
+    for (i, (code, second, _)) in cases.iter().enumerate() {
+        let code = code
+            .replace("RUN", "RunSql(\"SELECT 1\");")
+            .replace("CALL", "RunSql(\"SELECT 1\")");
+        files.push((format!("s{i}/A.cs"), code));
+        files.push((format!("s{i}/B.cs"), (*second).to_owned()));
+        files.push((format!("s{i}/Shop.csproj"), SHOP.1.to_owned()));
+    }
+    let files: Vec<_> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let results = analyze_with(&files, &calls);
+    for (i, (_, _, is_sql)) in cases.iter().enumerate() {
+        let count = results[3 * i].fragments.len();
+        assert_eq!(count, usize::from(*is_sql), "{}", files[3 * i].1);
+    }
+}
+
+/// The time for a long chain once doubled with every lambda.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_calls_after_a_long_chain_take_no_time() {
+    let steps: String = (0..60)
+        .map(|i| format!("\n.Where(x => x.A{i} == x.B{i})"))
+        .collect();
+    let code =
+        format!("class A {{ void M() {{ var q = Lib.Start(){steps}; q.RunSql(\"SELECT 1\"); }} }}");
+    let start = std::time::Instant::now();
+    let calls = [declare("Shop.Data.DbHelper", &["RunSql"], 0)];
+    let results = analyze_with(&[("s/A.cs", &code), SHOP], &calls);
+    assert!(results[0].fragments.is_empty());
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
