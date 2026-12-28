@@ -38,6 +38,11 @@ impl Revision {
         }
     }
 
+    /// Nobody looked.
+    pub(crate) fn unknown() -> Self {
+        Self::without("unknown", None)
+    }
+
     /// `folder` can be a part of a repository or a worktree.
     pub fn of(folder: &Path) -> Self {
         let has_git = |dir: &Path| dir.join(".git").symlink_metadata().is_ok();

@@ -8,6 +8,7 @@ use nex_store::{FileVersion, Version};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,24 +39,74 @@ pub(crate) fn emptied(base: &Version, now: &Listed) -> bool {
 /// Read the files that a scan would analyze, but only their hashes.
 /// `kind` is the database kind of the source.
 pub(crate) fn inventory(registry: &Registry, listed: &Listed, kind: &str) -> Vec<FileVersion> {
-    let version = |entry: &files::Entry| {
+    let hashes = hashes(&listed.entries, |entry| {
+        !matches!(claim(registry, entry, kind).1, Claim::Skipped(_))
+    });
+    let version = |(entry, hash): (&files::Entry, Option<String>)| {
         let (language, claim) = claim(registry, entry, kind);
         let problem = match claim {
             Claim::Skipped(_) => return None,
             Claim::Problem(code, _) => Some(code.to_owned()),
             Claim::Unclear(_) | Claim::One(..) => None,
         };
-        let hash = fingerprint::of_file(&entry.path);
         Some(FileVersion {
             source: listed.id.clone(),
             file: entry.file.clone(),
             language,
-            hash: hash.ok().filter(|_| problem.is_none()),
+            hash: hash.filter(|_| problem.is_none()),
             surroundings: None,
             problem,
         })
     };
-    listed.entries.iter().filter_map(version).collect()
+    let entries = listed.entries.iter().zip(hashes);
+    entries.filter_map(version).collect()
+}
+
+/// More hardly helps, since the disk and virus scanners take most of the time.
+const MAX_READERS: usize = 8;
+/// Starting a thread takes about as long as reading a few files.
+const FILES_FOR_EACH: usize = 32;
+
+/// The hash of every wanted file that can be read, in the same order. Several at a time.
+fn hashes(
+    entries: &[files::Entry],
+    is_wanted: impl Fn(&files::Entry) -> bool,
+) -> Vec<Option<String>> {
+    let wanted: Vec<_> = entries
+        .iter()
+        .map(|e| is_wanted(e).then_some(&*e.path))
+        .collect();
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let readers = wanted
+        .len()
+        .div_ceil(FILES_FOR_EACH)
+        .min(cores)
+        .clamp(1, MAX_READERS);
+    let next = AtomicUsize::new(0);
+    let read = || {
+        let mut found = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(path) = wanted.get(index) else {
+                return found;
+            };
+            if let Some(hash) = path.and_then(|path| fingerprint::of_file(path).ok()) {
+                found.push((index, hash));
+            }
+        }
+    };
+    let mut hashes = vec![None; wanted.len()];
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (1..readers).map(|_| scope.spawn(read)).collect();
+        let own = read();
+        let others = others
+            .into_iter()
+            .flat_map(|one| one.join().expect("reading does not panic"));
+        for (index, hash) in own.into_iter().chain(others) {
+            hashes[index] = Some(hash);
+        }
+    });
+    hashes
 }
 
 /// Everything that was found in each source, also files of types that nobody reads.

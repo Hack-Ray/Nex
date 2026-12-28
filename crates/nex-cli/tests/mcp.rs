@@ -2,7 +2,7 @@ use nex_core::{init, publish, Edge, Gap, Graph, Object};
 use serde_json::{json, Value};
 use std::{
     env, fs,
-    io::Write,
+    io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{self, Command, Stdio},
 };
@@ -493,4 +493,88 @@ fn gaps_are_filtered_by_file_code_and_object() {
     for reply in p.calls(&calls) {
         assert_eq!(reply["error"]["code"], -32602);
     }
+}
+
+/// One process, while its user edits files and scans elsewhere.
+#[test]
+fn queries_of_one_process_see_every_change_and_new_snapshot() {
+    let p = Project::new("live");
+    // More than one thread reads them.
+    let file = |i: usize| p.0.join(format!("T{i:02}.sql"));
+    let table = |i: usize, column: &str| format!("CREATE TABLE T{i:02} ({column} int)");
+    for i in 0..100 {
+        fs::write(file(i), table(i, "a")).unwrap();
+    }
+    p.cli(&["database", "local", "postgresql"]);
+    p.cli(&["scan"]);
+    let mut child = p
+        .command()
+        .args(["mcp", "--stdio", "--workspace"])
+        .arg(&p.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})).unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    output.read_line(&mut String::new()).unwrap();
+    let mut ask = |name: &str, args: Value| -> Value {
+        let params = json!({"name":name,"arguments":args});
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params});
+        writeln!(input, "{request}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        reply["result"]["structuredContent"].clone()
+    };
+    let mut find = |name: &str| {
+        let answer = ask("nex_find", json!({"query":name}));
+        let count = answer["data"].as_array().unwrap().len();
+        let id = answer["snapshot"]["id"].as_i64().unwrap();
+        // All tools agree.
+        assert_eq!(ask("nex_status", json!({}))["stale"], answer["stale"]);
+        assert_eq!(ask("nex_gaps", json!({}))["stale"], answer["stale"]);
+        assert_eq!(ask("nex_impact", json!({}))["stale"], answer["stale"]);
+        (id, answer["stale"].as_bool().unwrap(), count)
+    };
+    assert_eq!(find("t42"), (1, false, 1));
+
+    // The same size and time, in the first, a middle and the last file.
+    for i in [0, 42, 99] {
+        let time = fs::metadata(file(i)).unwrap().modified().unwrap();
+        let write = |column| {
+            fs::write(file(i), table(i, column)).unwrap();
+            let open = fs::File::options().write(true).open(file(i)).unwrap();
+            open.set_modified(time).unwrap();
+        };
+        write("b");
+        assert_eq!(find("t42"), (1, true, 1), "{i}");
+        write("a");
+        assert_eq!(find("t42"), (1, false, 1), "{i}");
+    }
+
+    let config = p.0.join(".nex/config.toml");
+    let usual = fs::read_to_string(&config).unwrap();
+    p.cli(&["database", "local", "sqlserver"]);
+    assert_eq!(find("t42"), (1, true, 1));
+    fs::write(&config, usual).unwrap();
+    assert_eq!(find("t42"), (1, false, 1));
+
+    fs::write(p.0.join("New.sql"), "CREATE TABLE t42_new (a int)").unwrap();
+    assert_eq!(find("t42"), (1, true, 1));
+    p.cli(&["scan"]);
+    assert_eq!(find("t42"), (2, false, 2));
+    fs::remove_file(file(42)).unwrap();
+    p.cli(&["scan"]);
+    assert_eq!(find("t42"), (3, false, 1));
+
+    drop(input);
+    assert!(child.wait().unwrap().success());
 }

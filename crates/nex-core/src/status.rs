@@ -6,6 +6,7 @@ use crate::compare::{self, FileChange, Paths};
 use crate::error::{Error, Result};
 use crate::repository::Revision;
 use crate::scan::{current_analyzers, source_version, split_calls, Listed, REPAIR};
+use crate::timing::step;
 use crate::workspace::Workspace;
 use nex_store::{SourceVersion, Version};
 use serde::Serialize;
@@ -62,7 +63,7 @@ pub struct SourceStatus {
     pub problem: Option<&'static str>,
     /// At the last snapshot.
     pub scanned: Option<ScannedRevision>,
-    /// `None` when the source is offline.
+    /// `None` when the source is offline, and from [`freshness`].
     pub now: Option<Revision>,
     pub changes: Vec<FileChange>,
 }
@@ -104,16 +105,28 @@ pub(crate) fn unreadable(error: nex_store::StoreError) -> Error {
 }
 
 pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport> {
+    check(workspace, registry, true)
+}
+
+/// The same without asking Git, which takes long and never decides whether the index is
+/// outdated. Only the content of the files does.
+pub fn freshness(workspace: &Workspace, registry: &Registry) -> Result<StatusReport> {
+    check(workspace, registry, false)
+}
+
+fn check(workspace: &Workspace, registry: &Registry, with_git: bool) -> Result<StatusReport> {
     let config = workspace.config()?;
-    let (history, version) =
-        nex_store::history_with_latest(workspace.root()).map_err(unreadable)?;
+    let (history, version) = step("inputs", || {
+        nex_store::history_with_latest(workspace.root())
+    })
+    .map_err(unreadable)?;
     let last = history.last();
     let base = version.as_ref();
     let mut reasons = BTreeSet::new();
     match base {
         Some(base) => {
             // A language that is new to nex only counts when it has files, see below.
-            let now = current_analyzers(&config, registry);
+            let now = step("analyzers", || current_analyzers(&config, registry));
             for (language, old) in &base.analyzers {
                 let old = split_calls(old);
                 let new = now.get(language).map(|new| split_calls(new));
@@ -145,7 +158,7 @@ pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport
             .and_then(|root| Listed::new(id.clone(), root, &folders).ok());
         (id, listed)
     };
-    let listed: Vec<_> = reached.into_iter().map(list).collect();
+    let listed: Vec<_> = step("list", || reached.into_iter().map(list).collect());
     let paths = Paths::new(listed.iter().filter_map(|(_, l)| l.as_ref()), &roots);
     let mut sources = Vec::new();
     for (id, listed) in listed {
@@ -163,8 +176,9 @@ pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport
             if base.is_some_and(|base| compare::emptied(base, &listed)) {
                 source.problem = Some(EMPTY);
             } else {
-                let revision = Revision::of(&listed.root);
-                let new = source_version(&config, &listed.id, &listed.root, revision.clone());
+                let revision = with_git.then(|| step("git", || Revision::of(&listed.root)));
+                let any = revision.clone().unwrap_or_else(Revision::unknown);
+                let new = source_version(&config, &listed.id, &listed.root, any);
                 let is_same = |old: &SourceVersion| {
                     (&old.alias, &old.location, &old.database)
                         == (&new.alias, &new.location, &new.database)
@@ -173,11 +187,12 @@ pub fn status(workspace: &Workspace, registry: &Registry) -> Result<StatusReport
                     reasons.insert("settings_changed");
                 }
                 source.problem = None;
-                source.now = Some(revision);
+                source.now = revision;
                 source.state = match (base, old) {
                     (Some(base), Some(_)) => {
                         let kind = config.database_kind(&id);
-                        source.changes = changes(base, registry, &listed, &paths, kind);
+                        source.changes =
+                            step("hash", || changes(base, registry, &listed, &paths, kind));
                         if compare::has_new_language(base, registry, &listed, kind) {
                             reasons.insert("analyzer_changed");
                         }

@@ -16,7 +16,7 @@
 - 2026-12-27，nex 在 commit `7965f4b`，release 建置。workers 以 `dotnet build --configuration Release` 建置。
 - 共用的雲端容器：Intel Xeon 2.10 GHz，4 個 vCPU、16 GB 記憶體，Ubuntu 24.04，.NET 8.0.34。nex 現在改用 .NET 10，以下數字尚未以 .NET 10 重新量測。同一台主機上的其他工作可能影響數字。
 - 每種設定五次，每輪由不同的設定開始。檔案系統的快取沒有清除，「冷掃」指沒有保存的分析。
-- **Windows 未量測。** 量測程式支援 Windows，但上述數字全部來自 Linux。
+- **掃描在 Windows 未量測。** 量測程式支援 Windows，但除了 [MCP 連續查詢](#mcp-連續查詢)，本文的數字全部來自 Linux。
 
 ## 結果
 
@@ -94,6 +94,30 @@ XScanner 沒有量測這個規模，因為小規模的冷掃已用掉 3 GB。
 | 6,003 | 改簽章 | 2 | 857 | 5,539 | 88 | 47 | 230 | 900 | 11,212 |
 | 6,003 | 改簽章 | 4 | 821 | 5,209 | 97 | 47 | 302 | 850 | 14,481 |
 
+## MCP 連續查詢
+
+一個 `nex mcp` 程序連續回答查詢的時間，在 Windows 量測，環境與上面不同。改善前是 commit `58ef4f1` 加上計時，改善後是 commit `72f6309`。
+
+- **規模** 同一份合成專案的 6,003 個檔案，放在一個 Git 工作目錄中，分成三個來源。
+- **環境** 2026-12-28，AMD Ryzen 9 8940HX（16 核心、32 執行緒）、32 GB 記憶體，Windows 11，release 建置。量測前後的 CPU 用量為 2–7%。
+- **次數** 每版 5 個程序，兩版輪流執行，每種查詢各 5 次，不計第一次。中位數，括號內是最低與最高，單位是毫秒。
+
+| 查詢 | 版本 | 耗時 | 讀取前次輸入 | 分析器 | 列出檔案 | Git | 檔案雜湊 | 讀入快照 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nex_refs` | 改善前 | 490（469–516） | 14 | 14 | 7 | 184 | 205 | 36 |
+| `nex_refs` | 改善後 | 183（175–214） | 15 | 14 | 8 | — | 74 | 41 |
+| `nex_gaps` | 改善前 | 477（457–509） | 14 | 13 | 7 | 183 | 205 | 36 |
+| `nex_gaps` | 改善後 | 168（163–179） | 15 | 14 | 7 | — | 74 | 40 |
+| `nex_status` | 改善前 | 427（415–446） | 14 | 13 | 7 | 181 | 205 | — |
+| `nex_status` | 改善後 | 305（298–336） | 16 | 14 | 7 | 190 | 71 | — |
+
+改善前，Git 與檔案雜湊佔 `nex_refs` 的 79%。
+
+- **Git** 只提供 commit 與未提交檔案的說明，從不決定索引是否過期，因此只有 `nex_status` 查詢它。
+- **檔案雜湊** 每次查詢仍比對所有檔案，改為最多 8 個執行緒同時讀取。
+
+沒有使用快取，檢查的時機也沒有改變。兩版的回答相同，由量測程式逐次比對。較慢的磁碟、防毒軟體與更多來源會改變比例。
+
 ## 數字怎麼量
 
 | 欄位 | 量法 |
@@ -111,7 +135,7 @@ XScanner 沒有量測這個規模，因為小規模的冷掃已用掉 3 GB。
 
 Rust 耗時、worker 耗時與 IPC（nex）相加就是全部耗時，表中各欄分別取中位數，所以可能有些微差距。`--jobs 1` 的 CPU 也會高於耗時，因為 .NET 的即時編譯使用另外的執行緒，nex 在 worker 執行時也會解碼結果。`--jobs` 限制同時分析的檔案數，不限制這些執行緒。
 
-設定環境變數 `NEX_TIMING` 時，nex 與 worker 各在 stderr 多寫一行 JSON，量測程式由此取得分項。輸出、快照與結束碼都不受影響。
+設定環境變數 `NEX_TIMING` 時，nex 與 worker 各在 stderr 多寫一行 JSON，量測程式由此取得分項。`nex mcp` 則是查詢的每個步驟寫一行。輸出、快照與結束碼都不受影響。
 
 ## 人工標註
 
@@ -136,6 +160,7 @@ cargo build --release --locked
 dotnet build src/XScanner.Cli --configuration Release --output target/xscanner
 python3 scripts/nex/measure.py --nex target/release/nex --xscanner target/xscanner/xscanner.dll --json results.json
 python3 scripts/nex/measure.py --nex target/release/nex --size 1500
+python3 scripts/nex/measure_mcp.py --nex <改善前的 nex> --nex target/release/nex --size 1500 --runs 5 --queries 5
 ```
 
 `--size` 是模組數，每個模組有兩個 `.sql` 與兩個 `.cs`，預設 300。`--jobs 1,2,4` 與 `--runs 5` 是預設值。每一次的原始數字在 `--json` 指定的檔案。CI 以很小的專案執行一次，只確認工具可用且沒有漏報，不檢查時間。

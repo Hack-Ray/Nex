@@ -17,6 +17,7 @@ pub mod repository;
 pub mod resolve;
 pub mod scan;
 pub mod status;
+pub mod timing;
 pub mod workspace;
 
 use std::fs;
