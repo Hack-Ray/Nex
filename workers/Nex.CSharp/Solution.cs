@@ -125,6 +125,48 @@ internal sealed partial class Solution
     public SemanticModel Model(SyntaxTree tree) =>
         _models.GetOrAdd(tree, t => _byTree[t].Unit.Compilation.GetSemanticModel(t));
 
+    // ---- Declared types ------------------------------------------------------------------
+
+    /// <summary>
+    /// A model that also knows the types of <see cref="SqlCalls"/> whose library is missing, so
+    /// that the compiler tells what a name means and which type a value has. They have no
+    /// members. Nothing but the search for declared calls uses it.
+    /// </summary>
+    public SemanticModel DeclaredModel(SyntaxTree tree) =>
+        _declaredModels.GetOrAdd(tree, t => WithDeclared(_byTree[t].Unit).GetSemanticModel(t));
+
+    private readonly ConcurrentDictionary<SyntaxTree, SemanticModel> _declaredModels = [];
+    private readonly ConcurrentDictionary<Unit, Lazy<CSharpCompilation>> _withDeclared = [];
+    private readonly ConcurrentDictionary<string, MetadataReference> _declaredTypes = [];
+
+    private CSharpCompilation WithDeclared(Unit unit) => _withDeclared.GetOrAdd(unit, u => new(() =>
+    {
+        // Without a namespace nothing tells where the type would be.
+        var missing = SqlCalls.Select(c => c.Type).Where(t => t.Contains('.')).Distinct()
+            .Where(t => Enumerable.Range(0, MaxArity + 1).All(n => u.Compilation.GetTypesByMetadataName(n == 0 ? t : $"{t}`{n}").IsEmpty));
+        // Projects never use each other in a circle here.
+        var references = u.Compilation.References.Select(r => r is CompilationReference { Compilation: var other } && _byCompilation.TryGetValue(other, out var used)
+            ? WithDeclared(used).ToMetadataReference(r.Properties.Aliases, r.Properties.EmbedInteropTypes) : r);
+        return u.Compilation.WithReferences([.. references, .. missing.Select(t => _declaredTypes.GetOrAdd(t, Declare))]);
+    })).Value;
+
+    /// <summary>The settings have no type arguments, so `Shop.Repository` is also `Shop.Repository&lt;T&gt;`.</summary>
+    private const int MaxArity = 4;
+
+    private static MetadataReference Declare(string type)
+    {
+        var end = type.LastIndexOf('.');
+        var name = type[(end + 1)..];
+        var forms = Enumerable.Range(0, MaxArity + 1).Select(n =>
+        {
+            var parameters = n == 0 ? "" : $"<{string.Join(", ", Enumerable.Range(0, n).Select(i => $"T{i}"))}>";
+            return $"public class @{name}{parameters} {{ }}";
+        });
+        var code = $"namespace {string.Join('.', type[..end].Split('.').Select(p => "@" + p))} {{ {string.Join(' ', forms)} }}";
+        return CSharpCompilation.Create("nex.declared." + type, [CSharpSyntaxTree.ParseText(code)], Platform.Framework,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)).ToMetadataReference();
+    }
+
     public SourceFile? File(SyntaxTree tree) => _byTree.GetValueOrDefault(tree).File;
 
     // ---- Projects ------------------------------------------------------------------------
