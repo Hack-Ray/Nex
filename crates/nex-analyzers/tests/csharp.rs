@@ -2900,9 +2900,14 @@ fn a_missing_constraint_can_have_the_method_that_is_called() {
             false,
         ),
         (format!("abstract class B {{ public abstract void M<U>(U t) where U : IKnown, Vendor.IDb?; }} class D : B {{ public override void M<T>(T t) {{ t.{run}; }} }}"), false),
+        (format!("abstract class B<X> {{ public abstract void M<U>(U t) where U : X; }} class D : B<IBoth> {{ public override void M<T>(T t) {{ t.{run}; }} }}"), false),
+        (format!("abstract class B<X> {{ public abstract void M<U>(U t) where U : X, IKnown; }} class D : B<Vendor.IDb> {{ public override void M<T>(T t) {{ t.{run}; }} }}"), false),
+        (format!("interface IB {{ void M<U>(U t) where U : IKnown, Vendor.IDb?; }} class D : IB {{ void IB.M<T>(T t) {{ t.{run}; }} }}"), false),
         (format!("interface IInner : IKnown, Vendor.IDb {{ void M() {{ {run}; }} }}"), false),
         // Nothing is missing next to the method.
         (of("IKnown", run), true),
+        (format!("abstract class B<X> {{ public abstract void M<U>(U t) where U : X; }} class D : B<IKnown> {{ public override void M<T>(T t) {{ t.{run}; }} }}"), true),
+        (format!("abstract class B<X> {{ public abstract void M<U>(U t) where U : X; }} class D : B<Child> {{ public override void M<T>(T t) {{ t.{run}; }} }}"), true),
         (of("IKnown, IRight", run), true),
         (of("class, IKnown, new()", run), true),
         (of("IOwn", run), true),
@@ -2965,6 +2970,30 @@ fn declared_interfaces_next_to_others_in_any_order() {
                 assert_eq!(gaps.count(), 1, "{what}");
             }
         }
+    }
+}
+
+/// A method of .NET is no relation, but it can hide the SQL of the declared one.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn a_declared_interface_next_to_one_of_dotnet() {
+    let calls = [declare("IDb", &["Add"], 0)];
+    for (constraints, count) in [
+        ("IDb, System.Collections.Generic.ICollection<string>", 1),
+        ("System.Collections.Generic.ICollection<string>, IDb", 1),
+        ("System.Collections.Generic.ICollection<string>", 0),
+    ] {
+        let code = format!(
+            "class A {{ void M<T>(T t) where T : {constraints} {{ t.Add(\"SELECT 1\"); }} }}"
+        );
+        let results = analyze_with(&[("s/A.cs", &code), SHOP], &calls);
+        let found = &results[0].findings;
+        let gaps = found.iter().filter(|f| f.code == "unresolved_call").count();
+        assert_eq!(
+            (results[0].fragments.len(), gaps),
+            (0, count),
+            "{constraints}: {found:?}"
+        );
     }
 }
 
