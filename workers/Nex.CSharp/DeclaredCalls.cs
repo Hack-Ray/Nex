@@ -44,7 +44,8 @@ internal sealed partial class Commands
                 Run(text, new Holder(node, ""), node, SqlServer, name, owner);
         }
         // Another form of the method, or a wrong position in the settings.
-        if (!isExplained && node.ArgumentList.Arguments.Any(a => IsString(a.Expression)))
+        if (!isExplained && node.ArgumentList.Arguments.Any(a => IsString(a.Expression) || IsUnknown(a.Expression)
+            || model.GetTypeInfo(a.Expression).ConvertedType?.TypeKind == TypeKind.Delegate))
         {
             result.Report(owner, "unsupported_database_call", $"{name} is declared to run SQL, but the declared argument is no text here", line);
             isExplained = true;
@@ -100,14 +101,14 @@ internal sealed partial class Commands
             for (var type = model.GetEnclosingSymbol(node.SpanStart)?.ContainingType; type is not null; type = type.ContainingType)
                 yield return type;
         }
-        var users = receiver is null ? Around() : model.GetTypeInfo(receiver).Type is { } known ? [known] : [];
+        var users = receiver is null ? Around() : model.GetTypeInfo(receiver).Type is { } known ? [NotNull(known)] : [];
         if (methods.Count > 0)
             return methods.TrueForAll(m => IsOf(declared, m, users, node));
-        if (users.SelectMany(Bases).Any(t => IsNamed(t, declared, node)))
+        if (users.SelectMany(u => Bases(u).Concat(u.AllInterfaces)).Any(t => IsNamed(t, declared, node)))
             return true;
         return receiver is null
             ? _scope.Value.Statics.Any(type => IsWritten(type, declared, node))
-            : IsUnknownName(receiver) && IsWritten(receiver.ToString(), declared, node);
+            : IsUnknownName(receiver) && IsWritten(WithoutAlias(receiver), declared, node);
     }
 
     private bool IsOf(string declared, IMethodSymbol method, IEnumerable<ITypeSymbol> users, SyntaxNode at)
@@ -119,6 +120,10 @@ internal sealed partial class Commands
             if (IsNamed(one.ContainingType, declared, at))
                 return true;
         }
+        // Or implement it for a declared interface.
+        if (method.ContainingType.AllInterfaces.Any(i => IsNamed(i, declared, at)
+            && i.GetMembers(method.Name).Any(m => SymbolEqualityComparer.Default.Equals(method.ContainingType.FindImplementationForInterfaceMember(m), method.OriginalDefinition))))
+            return true;
         // A class can also inherit the method: `OrderHelper.RunSql` of `OrderHelper : DbHelper`.
         var owner = method.ContainingType.OriginalDefinition;
         return method.ReducedFrom is null && users.Any(user => Bases(user).Any(t => SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner))
@@ -129,7 +134,16 @@ internal sealed partial class Commands
     {
         for (var one = type; one is not null; one = one.BaseType)
             yield return one;
+        if (type is ITypeParameterSymbol parameter)
+        {
+            foreach (var one in parameter.ConstraintTypes.SelectMany(Bases))
+                yield return one;
+        }
     }
+
+    /// <summary>A type that is not here may be a class, but `DbHelper?` is then a `Nullable`.</summary>
+    private static ITypeSymbol NotNull(ITypeSymbol type) =>
+        type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T, TypeArguments: [var inner] } ? inner : type;
 
     private bool IsNamed(ITypeSymbol type, string declared, SyntaxNode at)
     {
@@ -180,13 +194,31 @@ internal sealed partial class Commands
         _ => false,
     };
 
+    /// <summary>`D.DbHelper` after `using D = Shop.Data` is `Shop.Data.DbHelper`.</summary>
+    private string WithoutAlias(ExpressionSyntax receiver)
+    {
+        var written = receiver.ToString();
+        var end = written.IndexOfAny(['.', ':', '<', ' ', '\r', '\n']);
+        var first = end < 0 ? written : written[..end];
+        // The closest one counts. One above all namespaces has the whole name.
+        var own = receiver.Ancestors().Select(n => n switch
+        {
+            BaseNamespaceDeclarationSyntax space => (space.Usings, Start: ""),
+            CompilationUnitSyntax file => (file.Usings, Start: "global::"),
+            _ => default,
+        }).SelectMany(u => u.Usings.Select(one => (Using: one, u.Start)));
+        var shared = _scope.Value.Shared.Select(one => (Using: one, Start: "global::"));
+        var (found, start) = own.Concat(shared).FirstOrDefault(u => u.Using.Alias?.Name.Identifier.ValueText == first);
+        return found is null ? written : start + found.NamespaceOrType.ToString().Replace("global::", "") + written[first.Length..].Replace("::", ".");
+    }
+
     /// <summary>What `using` makes available in this file, also from other files of the project.</summary>
-    private readonly Lazy<(HashSet<string> Namespaces, List<string> Statics)> _scope = new(() =>
+    private readonly Lazy<(HashSet<string> Namespaces, List<string> Statics, List<UsingDirectiveSyntax> Shared)> _scope = new(() =>
     {
         var own = model.SyntaxTree.GetRoot().DescendantNodes(n => n is CompilationUnitSyntax or BaseNamespaceDeclarationSyntax).OfType<UsingDirectiveSyntax>();
         var shared = model.Compilation.SyntaxTrees.Where(t => t != model.SyntaxTree)
-            .SelectMany(t => t.GetCompilationUnitRoot().Usings.Where(u => u.GlobalKeyword != default));
+            .SelectMany(t => t.GetCompilationUnitRoot().Usings.Where(u => u.GlobalKeyword != default)).ToList();
         var all = own.Concat(shared).Where(u => u.Alias is null).ToLookup(u => u.StaticKeyword != default, u => u.NamespaceOrType.ToString().Replace("global::", ""));
-        return (all[false].ToHashSet(StringComparer.Ordinal), all[true].ToList());
+        return (all[false].ToHashSet(StringComparer.Ordinal), all[true].ToList(), shared);
     });
 }

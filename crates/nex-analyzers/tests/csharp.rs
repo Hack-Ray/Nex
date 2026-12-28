@@ -1750,6 +1750,9 @@ fn declared_methods_of_a_missing_library_run_sql() {
             ("using H = Data.DbHelper;", "H.RunSql(\"SELECT 1\");", &[SELECT]),
             ("using static Data.DbHelper;", "RunSql(\"SELECT 1\");", &[SELECT]),
             ("class B : DbHelper { }", "B.RunSql(\"SELECT 1\");", &[SELECT]),
+            ("", "DbHelper? h = null; h.RunSql(\"SELECT 1\"); h!.RunSql(\"SELECT 1\");", &[SELECT, SELECT]),
+            ("", "DbHelper? h = null; h?.RunSql(\"SELECT 1\");", &[SELECT]),
+            ("", "void F<T>(T h) where T : DbHelper { h.RunSql(\"SELECT 1\"); }", &[SELECT]),
             // Only a name runs that procedure, which the analyzer for SQL decides.
             ("", "DbHelper.RunSql(\"dbo.SaveOrder\");", &["sqlserver \"dbo.SaveOrder\" [2]"]),
             ("", "var s = \"SELECT \" + 1; DbHelper.RunSql(s);", &[SELECT]),
@@ -1764,7 +1767,13 @@ fn declared_methods_of_a_missing_library_run_sql() {
                 "DbHelper.RunSql(id, \"SELECT 1\");",
                 &["? unsupported_database_call: RunSql is declared to run SQL, but the declared argument is no text here"],
             ),
+            (
+                "",
+                "DbHelper.RunSql(id, Names.Get());",
+                &["? unsupported_database_call: RunSql is declared to run SQL, but the declared argument is no text here"],
+            ),
             // Other classes, other methods and other values with that name.
+            ("using DbHelper = Other.Tool;", "DbHelper.RunSql(\"SELECT 1\");", &[UNDECLARED]),
             ("", "Other.RunSql(\"SELECT 1\");", &["CALLS Shop/Other.RunSql(System.String)"]),
             ("", "Unknown.RunSql(\"SELECT 1\");", &[UNDECLARED]),
             // `Other` has that method too, so this one is an `unresolved_call`.
@@ -1802,6 +1811,41 @@ fn declared_namespaces_tell_equal_names_apart() {
                 "using Shop.Data; class B : DbHelper { }",
                 "B.RunSql(\"SELECT 1\");",
                 &[SELECT],
+            ),
+            (
+                "using D = Shop.Data;",
+                "D.DbHelper.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            (
+                "using D = Shop.Data;",
+                "D::DbHelper.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            (
+                "using D = Shop;",
+                "D.Data.DbHelper.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            (
+                "using D = Shop.Data;",
+                "D.DbHelper h = null; h.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            (
+                "global using D = Shop.Data;",
+                "D.DbHelper.RunSql(\"SELECT 1\");",
+                &[SELECT],
+            ),
+            (
+                "using Shop.Data; using DbHelper = Other.DbHelper;",
+                "DbHelper.RunSql(\"SELECT 1\"); DbHelper h = null; h.RunSql(\"SELECT 1\");",
+                &[UNDECLARED],
+            ),
+            (
+                "using D = Other.Data;",
+                "D.DbHelper.RunSql(\"SELECT 1\");",
+                &[UNDECLARED],
             ),
             (
                 "using Other.Data;",
@@ -1857,6 +1901,8 @@ public static void Batch(params string[] sql) { }
 public override void Changed(string s) { }
 }
 public class OrderHelper : DbHelper { public override void Changed(string s) { } }
+public interface IWorker { void Do(string s); }
+public class Worker : IWorker { public void Do(string s) { } public void Other(string s) { } }
 public static class Extensions { public static void Go(this SqlConnection c, string sql) { } }
 }
 namespace Other { public class DbHelper { public static void RunSql(string sql) { } } }";
@@ -1876,6 +1922,7 @@ namespace Other { public class DbHelper { public static void RunSql(string sql) 
             declare("Shop.Data.DbHelper", &["RunSql", "Batch", "Inherited", "Changed"], 0),
             declare("DbHelper", &["Fill"], 1),
             declare("Extensions", &["Go"], 1),
+            declare("Shop.Data.IWorker", &["Do", "Other"], 0),
         ],
         &[
             (using, "DbHelper.RunSql(\"SELECT 1\");", &[&run, SELECT]),
@@ -1900,6 +1947,8 @@ namespace Other { public class DbHelper { public static void RunSql(string sql) 
             (using, "OrderHelper h = null; h.Changed(\"SELECT 1\");", &[&changed, SELECT]),
             (using, "new SqlConnection().Go(\"SELECT 1\");", &[&go, SELECT]),
             (using, "Extensions.Go(new SqlConnection(), \"SELECT 1\");", &[&go, SELECT]),
+            (using, "Worker w = null; w.Do(\"SELECT 1\");", &["CALLS Shop/Shop.Data.Worker.Do(System.String)", SELECT]),
+            (using, "Worker w = null; w.Other(\"SELECT 1\");", &["CALLS Shop/Shop.Data.Worker.Other(System.String)"]),
             ("using Other;", "DbHelper.RunSql(\"SELECT 1\");", &["CALLS Shop/Other.DbHelper.RunSql(System.String)"]),
         ],
     );
