@@ -2824,6 +2824,166 @@ fn declared_interfaces_and_derived_classes_with_their_own_forms() {
     }
 }
 
+/// The compiler takes the method that is here. A type that is not may have one that fits better.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn a_missing_constraint_can_have_the_method_that_is_called() {
+    let known = "interface IKnown { void Run(object o); void Run(string s, object o); void Exact(string s); void Exact(); void Any<T>(T t); void Many(params string[] s); } interface ILeft { void Run(object o); } interface IRight { } interface IBoth : ILeft, Vendor.IDb { } interface IOwn : Vendor.IDb { void Run(object o); } class Known { public void Run(object o) { } } class Child : Vendor.Base { public void Run(object o) { } }";
+    let of = |constraints: &str, call: &str| {
+        format!("void M<T>(T t) where T : {constraints} {{ t.{call}; }}")
+    };
+    let mut cases = Vec::new();
+    for constraints in [
+        "IKnown, Vendor.IDb",
+        "Vendor.IDb, IKnown",
+        "class, IKnown, Vendor.IDb<int>, new()",
+        "IRight, Vendor.IDb, IKnown",
+        "IKnown, Vendor.IDb?",
+    ] {
+        for call in [
+            "Run(\"a\")",
+            "Run(\"a\", 1)",
+            "Run(Vendor.Lib.Get())",
+            "Any(\"a\")",
+            "Many(\"a\")",
+            "Exact(\"a\")",
+            "Exact()",
+        ] {
+            cases.push((of(constraints, call), false));
+        }
+    }
+    let run = "Run(\"a\")";
+    cases.extend([
+        (of("Known, Vendor.IDb", run), false),
+        (of("IBoth", run), false),
+        (format!("void M(IBoth t) {{ t.{run}; }}"), false),
+        (
+            format!("void M<T, U>(U t) where T : IKnown, Vendor.IDb where U : T {{ t.{run}; }}"),
+            false,
+        ),
+        (
+            format!("void M<T>(T t) where T : IKnown, Vendor.IDb {{ t?.{run}; }}"),
+            false,
+        ),
+        (format!("abstract class B {{ public abstract void M<U>(U t) where U : IKnown, Vendor.IDb?; }} class D : B {{ public override void M<T>(T t) {{ t.{run}; }} }}"), false),
+        (format!("abstract class B<X> {{ public abstract void M<U>(U t) where U : X; }} class D : B<IBoth> {{ public override void M<T>(T t) {{ t.{run}; }} }}"), false),
+        (format!("abstract class B<X> {{ public abstract void M<U>(U t) where U : X, IKnown; }} class D : B<Vendor.IDb> {{ public override void M<T>(T t) {{ t.{run}; }} }}"), false),
+        (format!("interface IB {{ void M<U>(U t) where U : IKnown, Vendor.IDb?; }} class D : IB {{ void IB.M<T>(T t) {{ t.{run}; }} }}"), false),
+        (format!("interface IInner : IKnown, Vendor.IDb {{ void M() {{ {run}; }} }}"), false),
+        // Nothing is missing next to the method.
+        (of("IKnown", run), true),
+        (format!("abstract class B<X> {{ public abstract void M<U>(U t) where U : X; }} class D : B<IKnown> {{ public override void M<T>(T t) {{ t.{run}; }} }}"), true),
+        (format!("abstract class B<X> {{ public abstract void M<U>(U t) where U : X; }} class D : B<Child> {{ public override void M<T>(T t) {{ t.{run}; }} }}"), true),
+        (of("IKnown, IRight", run), true),
+        (of("class, IKnown, new()", run), true),
+        (of("notnull, IKnown", run), true),
+        (of("unmanaged, IKnown", run), true),
+        (of("notnull, IKnown, Vendor.IDb", run), false),
+        (format!("abstract class B {{ public abstract void M<U>(U t) where U : notnull, IKnown; }} class D : B {{ public override void M<T>(T t) {{ t.{run}; }} }}"), true),
+        (of("IOwn", run), true),
+        (of("Child", run), true),
+        (format!("void M(IOwn t) {{ t.{run}; }}"), true),
+        (format!("void M(Child t) {{ t.{run}; }}"), true),
+    ]);
+    let files: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (body, _))| {
+            [
+                (
+                    format!("s{i}/A.cs"),
+                    format!("{known} class A {{ {body} }}"),
+                ),
+                (format!("s{i}/Shop.csproj"), SHOP.1.to_owned()),
+            ]
+        })
+        .collect();
+    let files: Vec<_> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let results = analyze_with(&files, &[]);
+    let mut wrong = Vec::new();
+    for (i, (body, is_sure)) in cases.iter().enumerate() {
+        let one = &results[2 * i];
+        let calls = one
+            .references
+            .iter()
+            .filter(|r| r.kind == "CALLS" && !r.name.contains("#ctor"))
+            .count();
+        let gaps = one
+            .findings
+            .iter()
+            .filter(|f| f.code == "unresolved_call")
+            .count();
+        if (calls == 1, gaps == 1) != (*is_sure, !is_sure) {
+            wrong.push(format!("{body}: {calls} calls, {:?}", one.findings));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The order of the constraints means nothing.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_interfaces_next_to_others_in_any_order() {
+    let known = "interface IKnown { void RunSql(TYPE value); }";
+    for name in ["IDb", "Shop.Data.IDb"] {
+        let calls = [declare(name, &["RunSql"], 0)];
+        for kind in ["object", "int", "string"] {
+            for constraints in ["IKnown, IDb", "IDb, IKnown"] {
+                let code = format!("using Shop.Data; {} class A {{ void M<T>(T t) where T : {constraints} {{ t.RunSql(\"SELECT 1\"); }} }}", known.replace("TYPE", kind));
+                let results = analyze_with(&[("s/A.cs", &code), SHOP], &calls);
+                let gaps = results[0]
+                    .findings
+                    .iter()
+                    .filter(|f| f.code == "unresolved_call");
+                let what = format!("{name} {constraints} {kind}: {:?}", results[0].findings);
+                assert!(results[0].fragments.is_empty(), "{what}");
+                assert_eq!(gaps.count(), 1, "{what}");
+            }
+        }
+    }
+}
+
+/// All types are here but that of an argument.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn a_declared_interface_next_to_one_with_another_number_of_parameters() {
+    let calls = [declare("IDb", &["Execute"], 0)];
+    let types = "interface IDb { int Execute(string sql, object args); } interface ICommand { void Execute(); }";
+    for constraints in ["IDb, ICommand", "ICommand, IDb", "class, IDb, ICommand"] {
+        let code = format!("{types} class A {{ void M<T>(T t) where T : {constraints} {{ t.Execute(\"SELECT 1\", new Vendor.Values()); }} }}");
+        let results = analyze_with(&[("s/A.cs", &code), SHOP], &calls);
+        assert_eq!(results[0].fragments.len(), 1, "{constraints}");
+    }
+    // The class gives the method of the interface its body.
+    let code = "interface IRun { void Execute(string s); } class IDb : IRun { void IRun.Execute(string s) { } } class A { void M<T>(T t) where T : IDb, IRun { t.Execute(\"SELECT 1\"); } }";
+    let results = analyze_with(&[("s/A.cs", code), SHOP], &calls);
+    assert_eq!(results[0].fragments.len(), 1);
+}
+
+/// A method of .NET is no relation, but it can hide the SQL of the declared one.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn a_declared_interface_next_to_one_of_dotnet() {
+    let calls = [declare("IDb", &["Add"], 0)];
+    for (constraints, count) in [
+        ("IDb, System.Collections.Generic.ICollection<string>", 1),
+        ("System.Collections.Generic.ICollection<string>, IDb", 1),
+        ("System.Collections.Generic.ICollection<string>", 0),
+    ] {
+        let code = format!(
+            "class A {{ void M<T>(T t) where T : {constraints} {{ t.Add(\"SELECT 1\"); }} }}"
+        );
+        let results = analyze_with(&[("s/A.cs", &code), SHOP], &calls);
+        let found = &results[0].findings;
+        let gaps = found.iter().filter(|f| f.code == "unresolved_call").count();
+        assert_eq!(
+            (results[0].fragments.len(), gaps),
+            (0, count),
+            "{constraints}: {found:?}"
+        );
+    }
+}
+
 /// Each code is a project with `using Shop.Data`. `Vendor` is missing too.
 fn declared_in(calls: &[SqlCall], cases: &[(&str, usize)]) {
     let files: Vec<_> = cases

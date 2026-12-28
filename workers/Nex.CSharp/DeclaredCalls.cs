@@ -11,7 +11,8 @@ internal sealed partial class Commands
     /// Whether the settings explain the SQL of a call. The call itself is still a relation
     /// when the sources have the method.
     /// </summary>
-    public bool IsDeclared(InvocationExpressionSyntax node, IMethodSymbol? method, SymbolInfo info, int? owner, int line)
+    /// <param name="hasRival">Whether the call becomes a gap anyway.</param>
+    public bool IsDeclared(InvocationExpressionSyntax node, IMethodSymbol? method, SymbolInfo info, bool hasRival, int? owner, int line)
     {
         if (solution.SqlCalls.Count == 0 || (method?.Name ?? NameOf(node.Expression)) is not { } name)
             return false;
@@ -25,7 +26,8 @@ internal sealed partial class Commands
             // Without the missing base the compiler takes one that is here. It is no gap then.
             if (method is null || !found.Exists(f => f.IsOf is null))
                 return false;
-            result.Report(owner, "unresolved_call", $"nothing shows which {name} is meant; a base class is missing", line);
+            if (!hasRival)
+                result.Report(owner, "unresolved_call", $"nothing shows which {name} is meant; a base class is missing", line);
             return true;
         }
         // The declared method comes before an extension method that is only named alike.
@@ -130,6 +132,10 @@ internal sealed partial class Commands
         var methods = info.Symbol is IMethodSymbol only ? [only] : info.CandidateSymbols.OfType<IMethodSymbol>().ToList();
         if (methods.Exists(m => m.MethodKind == MethodKind.LocalFunction))
             return false;
+        // `ICommand.Execute()` says nothing about a call with arguments.
+        var count = node.ArgumentList.Arguments.Count;
+        if (methods.Exists(m => CodeWalker.Takes(m, count)))
+            methods.RemoveAll(m => !CodeWalker.Takes(m, count));
         // The closest class that has the method hides those around it.
         foreach (var user in users)
         {
@@ -207,7 +213,62 @@ internal sealed partial class Commands
         // A class can also inherit the method: `OrderHelper.RunSql` of `OrderHelper : DbHelper`.
         var owner = method.ContainingType.OriginalDefinition;
         return method.ReducedFrom is null && users.Any(user => Bases(user).Any(t => SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner))
-            && Bases(user).TakeWhile(t => !SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner)).Any(t => IsNamed(t, declared)));
+            && Bases(user).TakeWhile(t => !SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner))
+                // The one before it can also be another constraint.
+                .Any(t => IsNamed(t, declared) && Bases(t).Concat(t.AllInterfaces).Any(b => SymbolEqualityComparer.Default.Equals(b.OriginalDefinition, owner))));
+    }
+
+    public bool IsDeclaredName(string name) => solution.SqlCalls.Any(c => c.Methods.Contains(name));
+
+    /// <summary>
+    /// Whether a type that is not here stands beside the one with the method, as in
+    /// `where T : IKnown, IMissing`, and can have the method that is meant.
+    /// </summary>
+    public bool HasMissingRival(InvocationExpressionSyntax node, IMethodSymbol method)
+    {
+        // Without a receiver, only an interface can get methods from several types.
+        var user = Receiver(node.Expression) is { } receiver ? model.GetTypeInfo(receiver).Type
+            : model.GetEnclosingSymbol(node.SpanStart)?.ContainingType is { TypeKind: TypeKind.Interface } around ? around : null;
+        if (method.ReducedFrom is not null || user is null)
+            return false;
+        var seen = new HashSet<ISymbol>(SymbolEqualityComparer.Default) { method.ContainingType.OriginalDefinition };
+        var open = new Stack<ITypeSymbol>([user]);
+        while (open.TryPop(out var one))
+        {
+            one = NotNull(one);
+            if (one.TypeKind == TypeKind.Error)
+                return true;
+            // What the type with the method inherits itself is hidden by it.
+            if (!seen.Add(one.OriginalDefinition))
+                continue;
+            if (one is ITypeParameterSymbol written && HasMissingConstraint(written))
+                return true;
+            IEnumerable<ITypeSymbol?> parents = one is ITypeParameterSymbol parameter ? parameter.ConstraintTypes
+                : one.TypeKind == TypeKind.Interface ? one.Interfaces : new[] { one.BaseType };
+            foreach (var parent in parents.OfType<ITypeSymbol>())
+                open.Push(parent);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// The compiler drops a constraint like `IMissing?`, so this looks at what is written. A
+    /// method that overrides or implements another one does not repeat the constraints.
+    /// </summary>
+    private bool HasMissingConstraint(ITypeParameterSymbol parameter)
+    {
+        var open = new Stack<ITypeParameterSymbol>([parameter]);
+        while (open.TryPop(out var one))
+        {
+            if (one.DeclaringSyntaxReferences.SelectMany(r => Parents(r.GetSyntax()))
+                    .Any(t => solution.Model(t.SyntaxTree).GetTypeInfo(t).Type is { } type && NotNull(type).TypeKind == TypeKind.Error))
+                return true;
+            if (one.DeclaringMethod is not { } method)
+                continue;
+            foreach (var other in method.ExplicitInterfaceImplementations.Append(method.OverriddenMethod).OfType<IMethodSymbol>())
+                open.Push(other.OriginalDefinition.TypeParameters[one.Ordinal]);
+        }
+        return false;
     }
 
     /// <summary>
@@ -254,7 +315,9 @@ internal sealed partial class Commands
             LocalFunctionStatementSyntax local => local.ConstraintClauses,
             _ => default,
         }).Where(c => c.Name.Identifier.ValueText == parameter.Identifier.ValueText)
-            .SelectMany(c => c.Constraints).OfType<TypeConstraintSyntax>().Select(c => c.Type),
+            .SelectMany(c => c.Constraints).OfType<TypeConstraintSyntax>().Select(c => c.Type)
+            // `notnull` and `unmanaged` look like types.
+            .Where(t => !t.IsNotNull && !t.IsUnmanaged),
         _ => [],
     };
 

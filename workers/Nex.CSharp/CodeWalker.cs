@@ -281,14 +281,20 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
 
     private void Called(InvocationExpressionSyntax node, IMethodSymbol? method, SymbolInfo info, string? name, int line)
     {
-        var isDeclared = _commands.IsDeclared(node, method, info, _owner, line);
+        // A call of .NET is no relation, but one that is declared would be lost.
+        var hasRival = method is not null && (_solution.Members.Find(method, _unit) is not null || _commands.IsDeclaredName(method.Name))
+            && _commands.HasMissingRival(node, method);
+        var isDeclared = _commands.IsDeclared(node, method, info, hasRival, _owner, line);
         var type = UnknownReceiver(node.Expression);
         if (!isDeclared && (_commands.IsUnknownCall(node, method, info, _owner, line)
                 || _commands.GetsSql(node, method, info, name is not null && CanBeScanned(name, type), _owner, line)))
             return;
         if (method is not null)
         {
-            Refer(method, line);
+            if (hasRival)
+                _result.Report(_owner, "unresolved_call", $"nothing shows which {name} is meant; a constraint or base interface is missing", line);
+            else
+                Refer(method, line);
         }
         else if (info.CandidateReason == CandidateReason.OverloadResolutionFailure
             && info.CandidateSymbols.Length > 1 && info.CandidateSymbols.Any(s => _solution.Members.Find(s, _unit) is not null))
@@ -326,8 +332,7 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
         if (info.CandidateReason != CandidateReason.OverloadResolutionFailure)
             return null;
         var count = arguments?.Arguments.Count ?? 0;
-        var fitting = info.CandidateSymbols.OfType<IMethodSymbol>().Where(m => count <= m.Parameters.Length || m.Parameters.Any(p => p.IsParams))
-            .Where(m => count >= m.Parameters.Count(p => !p.IsOptional && !p.IsParams)).ToList();
+        var fitting = info.CandidateSymbols.OfType<IMethodSymbol>().Where(m => Takes(m, count)).ToList();
         if (fitting is not [var one])
             return null;
         var isUnknown = one.Parameters.Any(p => HasUnknown(p.Type))
@@ -340,6 +345,10 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
         }
         return isUnknown ? one : null;
     }
+
+    /// <summary>Whether a call of the method can have that many arguments.</summary>
+    public static bool Takes(IMethodSymbol method, int count) => (count <= method.Parameters.Length || method.Parameters.Any(p => p.IsParams))
+        && count >= method.Parameters.Count(p => !p.IsOptional && !p.IsParams);
 
     private bool IsUnknown(ExpressionSyntax expression) => expression is AnonymousFunctionExpressionSyntax
         ? expression.DescendantNodes().OfType<ExpressionSyntax>().Any(e => e is not AnonymousFunctionExpressionSyntax && IsUnknown(e))
