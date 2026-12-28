@@ -62,22 +62,25 @@ internal sealed class TextFlow(Solution solution, SourceFile file, SemanticModel
     private static readonly State Nothing = ImmutableDictionary.Create<ISymbol, Texts>(SymbolEqualityComparer.Default);
 
     private readonly Dictionary<SyntaxNode, Method?> _methods = [];
+    private readonly Dictionary<ExpressionSyntax, List<(ISymbol Symbol, int End)>> _changes = [];
     private readonly Dictionary<ISymbol, bool> _followed = new(SymbolEqualityComparer.Default);
 
     public Texts Of(ExpressionSyntax expression) => Of(expression, 0);
 
     private Texts Of(ExpressionSyntax expression, int depth) =>
-        Read(expression, MethodOf(expression, depth)?.Before(expression) ?? Nothing, depth);
+        Read(expression, expression, MethodOf(expression, depth)?.Before(expression) ?? Nothing, depth);
 
     // ---- Expressions ---------------------------------------------------------------------
 
-    private Texts Read(ExpressionSyntax expression, State state, int depth)
+    /// <param name="whole">The expression that this one is a part of.</param>
+    /// <param name="state">The values before anything in it runs.</param>
+    private Texts Read(ExpressionSyntax expression, ExpressionSyntax whole, State state, int depth)
     {
         var line = LineOf(expression);
         var unknown = Texts.Of(TextValue.Unknown(line));
         if (depth > MaxDepth)
             return unknown;
-        Texts Next(ExpressionSyntax inner) => Read(inner, state, depth + 1);
+        Texts Next(ExpressionSyntax inner) => Read(inner, whole, state, depth + 1);
         Texts Join(IEnumerable<Texts> parts) => parts.Aggregate(Texts.Of(TextValue.Of("", line)), (all, part) => all.Then(part));
 
         switch (expression)
@@ -125,7 +128,7 @@ internal sealed class TextFlow(Solution solution, SourceFile file, SemanticModel
 
         var symbol = model.GetSymbolInfo(expression).Symbol;
         if (symbol is (ILocalSymbol { IsConst: false } or IParameterSymbol) && expression is IdentifierNameSyntax)
-            return Variable(symbol, state, depth) ?? unknown;
+            return IsChanged(symbol, whole, expression.SpanStart) ? unknown : Variable(symbol, state, depth) ?? unknown;
         if (model.GetConstantValue(expression) is { HasValue: true } constant && !TextValue.IsEnum(expression, model))
             return constant.Value switch
             {
@@ -196,6 +199,29 @@ internal sealed class TextFlow(Solution solution, SourceFile file, SemanticModel
             return texts;
         // A nested function can see the variable. Then it must have only one value.
         return symbol is ILocalSymbol && TextValue.FixedValue(symbol) is { } value ? Of(value, depth + 1) : null;
+    }
+
+    /// <summary>
+    /// Whether the expression changes the variable before it reads it at a place, as in
+    /// `(s = "...") + s`. With a condition inside, its parts do not run in one piece, so
+    /// nothing tells the values before it.
+    /// </summary>
+    private bool IsChanged(ISymbol symbol, ExpressionSyntax whole, int place)
+    {
+        if (!_changes.TryGetValue(whole, out var found))
+        {
+            var inner = whole;
+            // `x = s = ...` changes them when all the rest is done.
+            while (inner is ParenthesizedExpressionSyntax or AssignmentExpressionSyntax)
+                inner = inner is AssignmentExpressionSyntax outer ? outer.Right : ((ParenthesizedExpressionSyntax)inner).Expression;
+            var changes = inner.DescendantNodes().OfType<AssignmentExpressionSyntax>()
+                .Select(a => (Symbol: a.Left is IdentifierNameSyntax id ? Used(id) : null, a.Span.End)).Where(c => c.Symbol is not null).ToList();
+            var isSplit = changes.Count > 0 && inner.DescendantNodesAndSelf().Any(n => n is ConditionalExpressionSyntax or ConditionalAccessExpressionSyntax or SwitchExpressionSyntax
+                || n.IsKind(SyntaxKind.CoalesceExpression) || n.IsKind(SyntaxKind.CoalesceAssignmentExpression)
+                || n.IsKind(SyntaxKind.LogicalAndExpression) || n.IsKind(SyntaxKind.LogicalOrExpression));
+            _changes[whole] = found = changes.ConvertAll(c => (c.Symbol!, isSplit ? 0 : c.End));
+        }
+        return found.Exists(c => c.End <= place && SymbolEqualityComparer.Default.Equals(c.Symbol, symbol));
     }
 
     /// <summary>Whether every place that changes the variable is one that <see cref="Method"/> understands.</summary>
@@ -369,9 +395,10 @@ internal sealed class TextFlow(Solution solution, SourceFile file, SemanticModel
             };
             if (target is null || !_flow.IsFollowed(target))
                 return state;
-            var texts = _flow.Read(value!, state, _depth + 1);
+            var texts = _flow.Read(value!, value!, before, _depth + 1);
+            // `s += (s = "...")` reads the left side first.
             if (isMore)
-                texts = (_flow.Variable(target, state, _depth + 1) ?? Texts.Of(TextValue.Unknown(_flow.LineOf(operation.Syntax)))).Then(texts);
+                texts = ((_flow.IsChanged(target, value!, operation.Syntax.SpanStart) ? null : _flow.Variable(target, before, _depth + 1)) ?? Texts.Of(TextValue.Unknown(_flow.LineOf(operation.Syntax)))).Then(texts);
             return state.SetItem(target, texts);
         }
     }

@@ -2164,6 +2164,40 @@ new SqlCommand(p, c);",
             "var s = \"SELECT 1\"; string.Concat(s += \", 2\", new SqlCommand(s, c));",
             &["3 sqlserver \"SELECT 1, 2\" [3]"],
         ),
+        // The left side is read before the right one runs.
+        (
+            "var s = \"SELECT 1\"; s += (s = \", 2\"); new SqlCommand(s, c);",
+            &["3 sqlserver \"SELECT 1, 2\" [3]"],
+        ),
+        (
+            "var s = \"SELECT 1\"; s = s + (s = \", 2\"); new SqlCommand(s, c);",
+            &["3 sqlserver \"SELECT 1, 2\" [3]"],
+        ),
+        (
+            "var s = \"SELECT 1\"; new SqlCommand(s + (s = \", 2\"), c);",
+            &["3 sqlserver \"SELECT 1, 2\" [3]"],
+        ),
+        (
+            "var s = \"SELECT 1\"; s += (s = b ? \", 2\" : \", 3\"); new SqlCommand(s, c);",
+            &["3 sqlserver \"SELECT 1, 2\" [3]", "3 sqlserver \"SELECT 1, 3\" [3]"],
+        ),
+        (
+            "var s = \"SELECT 1\"; string t = s = s + \", 2\"; new SqlCommand(t, c);",
+            &["3 sqlserver \"SELECT 1, 2\" [3]"],
+        ),
+        (
+            "var s = \"SELECT 1\"; new SqlCommand(s = s + \", 2\", c);",
+            &["3 sqlserver \"SELECT 1, 2\" [3]"],
+        ),
+        // What it is in between is not followed.
+        (
+            "var s = \"SELECT 1\"; s = (s = \"SELECT 2\") + s; new SqlCommand(s, c);",
+            &[&three, "3 sqlserver \"SELECT 2?\" [3]"],
+        ),
+        (
+            "var s = \"SELECT 1\"; s += b ? (s = \", 2\") : (s = \", 3\"); new SqlCommand(s, c);",
+            &["3 ? dynamic_sql: the text of SqlCommand is not constant"],
+        ),
     ]);
 }
 
