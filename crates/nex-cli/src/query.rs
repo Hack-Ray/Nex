@@ -1,6 +1,6 @@
 use nex_core::resolve::{split_alias, WrittenName};
 use nex_core::{
-    config::Config, latest_graph, printable, workspace::Workspace, Graph, Object, Query,
+    config::Config, latest_graph, printable, workspace::Workspace, Gap, Graph, Object, Query,
 };
 use std::{env, ffi::OsString, io};
 
@@ -110,7 +110,34 @@ pub fn run(command: &str, args: &[OsString]) -> io::Result<()> {
             edge.line
         );
     }
+    if let ("refs", [object]) = (command, objects) {
+        let (id, users) = possible_users(&graph, &config, object, depth)?;
+        for gap in users {
+            println!(
+                "?\t{}\tPOSSIBLE\t{}\t{}:{}\t{}",
+                printable(&gap.from),
+                printable(&id),
+                printable(&gap.file),
+                gap.line,
+                gap.candidates.len()
+            );
+        }
+    }
     Ok(())
+}
+
+/// What may use the object directly. Nothing is confirmed, so no query goes on from here.
+/// The first value is the ID of the object.
+pub fn possible_users<'a>(
+    graph: &'a Graph,
+    config: &Config,
+    object: &str,
+    depth: usize,
+) -> io::Result<(String, Vec<&'a Gap>)> {
+    let id = resolve(graph, config, object)?;
+    let gaps = graph.gaps.iter().filter(|_| depth > 0);
+    let users = gaps.filter(|gap| gap.candidates.contains(&id)).collect();
+    Ok((id, users))
 }
 
 /// The terminal and MCP share name resolution, traversal and error handling.

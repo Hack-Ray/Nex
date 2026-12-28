@@ -136,6 +136,7 @@ fn published_evidence_matches_cli_and_invalid_calls_are_isolated() {
             reference: "unresolved_call: unknown".into(),
             file: "Sample.cs".into(),
             line: 8,
+            candidates: vec![],
         }],
         objects: vec![a, b],
     };
@@ -186,6 +187,77 @@ fn published_evidence_matches_cli_and_invalid_calls_are_isolated() {
     assert_eq!(
         replies[10]["result"]["structuredContent"]["snapshot"]["id"],
         id
+    );
+}
+
+/// The call names no database, and only one of the two has the procedure.
+#[test]
+fn users_that_nothing_confirms_are_listed_apart() {
+    let p = Project::new("possible");
+    let object = |kind: &str, name: &str| Object::code("local", "cs", kind, name);
+    let (submit, save, log) = (
+        object("method", "Submit"),
+        object("table", "Save"),
+        object("table", "Log"),
+    );
+    let night = object("method", "Night");
+    let edge = |from: &Object, to: &Object, line| Edge {
+        from: from.id(),
+        to: to.id(),
+        kind: "CALLS".into(),
+        file: "Sample.cs".into(),
+        line,
+    };
+    let gap = |line, candidates| Gap {
+        from: submit.id(),
+        reference: "ambiguous: Save may be ...".into(),
+        file: "Sample.cs".into(),
+        line,
+        candidates,
+    };
+    let graph = Graph {
+        edges: vec![edge(&night, &submit, 3), edge(&night, &save, 4)],
+        gaps: vec![
+            gap(7, vec![save.id()]),
+            gap(8, vec![log.id(), save.id()]),
+            gap(9, vec![]),
+        ],
+        objects: vec![submit.clone(), save.clone(), log.clone(), night.clone()],
+    };
+    publish(&p.0, &graph, || false).unwrap().unwrap();
+    let replies = p.calls(&[
+        ("nex_refs", json!({"object":"Save","depth":9})),
+        ("nex_refs", json!({"object":"Submit"})),
+        ("nex_refs", json!({"object":"Save","depth":0})),
+        ("nex_deps", json!({"object":"Submit"})),
+        ("nex_path", json!({"from":"Submit","to":"Save"})),
+    ]);
+    let result = |i: usize| &replies[i]["result"]["structuredContent"];
+    // The confirmed part is as before and does not go on to what uses Submit.
+    assert_eq!(result(0)["data"].as_array().unwrap().len(), 1);
+    assert_eq!(result(0)["data"][0]["line"], 4);
+    let possible = |line, candidates| {
+        json!({"from":submit.id(),"reference":"ambiguous: Save may be ...","file":"Sample.cs",
+            "line":line,"candidates":candidates})
+    };
+    assert_eq!(
+        result(0)["possible_users"],
+        json!([possible(7, 1), possible(8, 2)])
+    );
+    for reply in &replies[1..4] {
+        let result = &reply["result"]["structuredContent"];
+        assert!(result.get("possible_users").is_none(), "{reply}");
+    }
+    assert_eq!(result(3)["data"], json!([]));
+    assert_eq!(replies[4]["result"]["isError"], true);
+
+    let (from, to) = (submit.id(), save.id());
+    assert_eq!(
+        p.cli(&["refs", "Save"]),
+        format!(
+            "1\t{}\tCALLS\t{to}\tSample.cs:4\n?\t{from}\tPOSSIBLE\t{to}\tSample.cs:7\t1\n?\t{from}\tPOSSIBLE\t{to}\tSample.cs:8\t2\n",
+            night.id()
+        )
     );
 }
 

@@ -268,11 +268,14 @@ pub(crate) fn collect(
     scan.link()?;
     // Results that were used again came first.
     scan.definitions.sort();
-    let gaps = scan.graph.gaps.iter().map(|gap| Gap {
+    let objects = &scan.graph.objects;
+    let known = |id: &&String| objects.contains_key(*id);
+    let gaps = scan.graph.gaps.iter().map(|(gap, candidates)| Gap {
         from: gap.from.clone(),
         reference: format!("{}: {}", gap.code, gap.detail),
         file: gap.file.clone(),
         line: gap.line,
+        candidates: candidates.iter().filter(known).cloned().collect(),
     });
     let graph = Graph {
         gaps: gaps.collect(),
@@ -292,7 +295,7 @@ pub(crate) fn collect(
         graph,
         version,
         sources,
-        gaps: scan.graph.gaps.into_iter().collect(),
+        gaps: scan.graph.gaps.into_keys().collect(),
         skipped,
         usage: scan.usage,
         reused: scan.reused,
@@ -392,6 +395,7 @@ fn summarize(graph: &Graph, version: &Version) -> String {
     for g in &graph.gaps {
         sum.add_all([&g.from, &g.reference, &g.file]);
         sum.add(g.line.to_le_bytes());
+        g.candidates.iter().for_each(|id| sum.add(id));
     }
     sum.finish()
 }
@@ -478,7 +482,9 @@ struct Parsed {
 struct Collected {
     objects: BTreeMap<String, Object>,
     edges: BTreeSet<Edge>,
-    gaps: BTreeSet<GapInfo>,
+    /// With the IDs of the objects that the reference can mean. Gaps that read the same, also
+    /// after their details were cut, are one.
+    gaps: BTreeMap<GapInfo, BTreeSet<String>>,
 }
 
 impl Collected {
@@ -940,20 +946,34 @@ impl Scan<'_> {
             .map(|index| (index, origin))
     }
 
-    fn gap(&mut self, from: &Object, code: &str, mut detail: String, file: &str, line: u32) {
+    fn gap(&mut self, from: &Object, code: &str, detail: String, file: &str, line: u32) {
+        self.unclear(from, code, detail, Vec::new(), file, line);
+    }
+
+    /// A gap whose reference can mean the `candidates`.
+    fn unclear(
+        &mut self,
+        from: &Object,
+        code: &str,
+        mut detail: String,
+        candidates: Vec<String>,
+        file: &str,
+        line: u32,
+    ) {
         if detail.chars().count() > MAX_DETAIL {
             detail = detail.chars().take(MAX_DETAIL - 1).collect();
             detail.push('…');
         }
         let from_id = self.graph.add(from);
-        self.graph.gaps.insert(GapInfo {
+        let gap = GapInfo {
             source: self.config.name(&from.source).to_owned(),
             file: file.to_owned(),
             line,
             code: code.to_owned(),
             detail,
             from: from_id,
-        });
+        };
+        self.graph.gaps.entry(gap).or_default().extend(candidates);
     }
 
     fn edge(&mut self, from: &Object, to: &Object, kind: &str, file: &str, line: u32) {
@@ -1026,6 +1046,10 @@ impl Scan<'_> {
                             self.gap(from, code, detail, file, line);
                             outer.clone()
                         }
+                        Found::Ambiguous(detail, all) => {
+                            self.unclear(from, "ambiguous", detail, all, file, line);
+                            outer.clone()
+                        }
                     }
                 }
                 Some(_) if origin.embedded.is_some() => {
@@ -1070,14 +1094,17 @@ impl Scan<'_> {
                 Some(rules) => self.locate(index, origin, rules, &name)?,
                 None => index.code(self.config, &origin.source, &entry.language, r),
             };
+            // Candidates are what `from` may use. Here they would be what may use it.
+            let candidates = |all: Vec<String>| if r.incoming { Vec::new() } else { all };
             match found {
                 Found::One(object) if r.uncertain => {
                     let it = describe(self.config, &object);
                     let shown = name.shown(rules.map_or("", |rules| rules.kind()));
                     let detail = format!("{shown} may be {it} or no object");
-                    self.gap(owner(r.from), "ambiguous", detail, file, line);
+                    let all = candidates(vec![object.id()]);
+                    self.unclear(owner(r.from), "ambiguous", detail, all, file, line);
                 }
-                Found::Missing(code, _) if r.uncertain && code != "ambiguous" => {}
+                Found::Missing(..) if r.uncertain => {}
                 Found::One(object) if r.incoming => {
                     self.edge(&object, owner(r.from), &r.kind, file, line);
                 }
@@ -1086,6 +1113,16 @@ impl Scan<'_> {
                 // Once per caller, not for every use of a library that nobody scans.
                 Found::Missing("unknown_package", _) if !unknown.insert((r.from, &r.package)) => {}
                 Found::Missing(code, detail) => self.gap(owner(r.from), code, detail, file, line),
+                Found::Ambiguous(detail, all) => {
+                    self.unclear(
+                        owner(r.from),
+                        "ambiguous",
+                        detail,
+                        candidates(all),
+                        file,
+                        line,
+                    );
+                }
             }
         }
         for f in &analysis.findings {
@@ -1103,9 +1140,28 @@ impl Scan<'_> {
         rules: &dyn DatabaseRules,
         name: &Name,
     ) -> Result<Found> {
+        Ok(match self.locate_all(index, origin, rules, name)? {
+            (Found::Ambiguous(detail, _), all) => {
+                let (entries, _) = index.find(rules, name);
+                let meant = entries.iter().map(|entry| &entry.object);
+                let meant = meant.filter(|o| all.contains(&describe(self.config, o)));
+                Found::Ambiguous(detail, meant.map(Object::id).collect())
+            }
+            (found, _) => found,
+        })
+    }
+
+    /// Also describes all objects that it can be.
+    fn locate_all(
+        &self,
+        index: &Index,
+        origin: &Origin,
+        rules: &dyn DatabaseRules,
+        name: &Name,
+    ) -> Result<(Found, Vec<String>)> {
         let (first, mut all) = self.locate_in(index, origin, rules, name)?;
         let Some(schemas) = name.otherwise else {
-            return Ok(first);
+            return Ok((first, all));
         };
         let other = Name { schemas, ..*name };
         let (second, others) = self.locate_in(index, origin, rules, &other)?;
@@ -1117,16 +1173,16 @@ impl Scan<'_> {
                 let known = describe(self.config, object);
                 (others.len() == 1 || (is_default && schemas.is_empty())) && others.contains(&known)
             }
-            Found::System | Found::Missing(..) => false,
+            Found::System | Found::Missing(..) | Found::Ambiguous(..) => false,
         };
         if agrees(&first, &others, schemas) {
-            return Ok(first);
+            return Ok((first, all));
         }
         if agrees(&second, &all, name.schemas) {
-            return Ok(second);
+            return Ok((second, others));
         }
         if all == others {
-            return Ok(first);
+            return Ok((first, all));
         }
         let mut unknown = "";
         if all.is_empty() || others.is_empty() {
@@ -1135,7 +1191,8 @@ impl Scan<'_> {
         all.extend(others);
         let schemas = &[];
         let shown = Name { schemas, ..*name }.shown(rules.kind());
-        Ok(ambiguous(&shown, &mut all, unknown))
+        let found = ambiguous(&shown, &mut all, unknown);
+        Ok((found, all))
     }
 
     /// The same for one way, with all objects that it can be.
@@ -1284,13 +1341,15 @@ enum Found {
     System,
     /// Finding code and detail.
     Missing(&'static str, String),
+    /// Detail and the IDs of all objects that it can be.
+    Ambiguous(String, Vec<String>),
 }
 
 fn ambiguous(shown: &str, all: &mut Vec<String>, more: &str) -> Found {
     all.sort();
     all.dedup();
     let detail = format!("{shown} may be {}{more}", all.join(" or "));
-    Found::Missing("ambiguous", detail)
+    Found::Ambiguous(detail, Vec::new())
 }
 
 struct Name<'a> {
@@ -1508,6 +1567,14 @@ impl Index {
             Some(package) => format!("{} in {package}", r.name),
             None => r.name.clone(),
         };
+        let package = r.package.as_deref().unwrap_or_default();
+        let matches = |source: &str| {
+            let key = [source, language, package, &r.name].map(str::to_owned);
+            let all = self.code.get(&key).into_iter().flat_map(BTreeMap::values);
+            let all = all.filter(|o| r.targets.contains(&o.kind));
+            all.collect::<Vec<_>>()
+        };
+        let ids = |all: Vec<&Object>| all.into_iter().map(Object::id).collect();
         let source = match (&r.source, &r.package) {
             (Some(confirmed), _) => confirmed,
             (None, None) => source,
@@ -1524,19 +1591,17 @@ impl Index {
                         let mut names: Vec<_> = several.iter().map(|s| config.name(s)).collect();
                         names.sort_unstable();
                         let detail = format!("{shown} may be from {}", names.join(" or "));
-                        return Found::Missing("ambiguous", detail);
+                        let all = several.iter().flat_map(|s| matches(s)).collect();
+                        return Found::Ambiguous(detail, ids(all));
                     }
                 }
             }
         };
-        let package = r.package.as_deref().unwrap_or_default();
-        let key = [source, language, package, &r.name].map(str::to_owned);
-        let all = self.code.get(&key).into_iter().flat_map(BTreeMap::values);
-        let mut matches = all.filter(|o| r.targets.contains(&o.kind));
-        match (matches.next(), matches.next()) {
-            (Some(object), None) => Found::One(object.clone()),
-            (None, _) => Found::Missing("not_found", shown),
-            _ => Found::Missing("ambiguous", shown),
+        let all = matches(source);
+        match all.as_slice() {
+            [object] => Found::One((*object).clone()),
+            [] => Found::Missing("not_found", shown),
+            _ => Found::Ambiguous(shown, ids(all)),
         }
     }
 }

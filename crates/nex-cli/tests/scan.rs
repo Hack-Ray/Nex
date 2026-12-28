@@ -330,6 +330,18 @@ fn real_worker_takes_databases_from_folders() {
         assert!(deps.contains(relation), "{relation}: {deps}");
     }
     assert_eq!(deps.lines().count(), 2, "{deps}");
+    let graph = nex_core::latest_graph(&sandbox.0.join("Client")).unwrap();
+    let unclear: Vec<_> = graph.gaps.iter().map(|gap| &gap.candidates).collect();
+    let [candidates] = unclear.as_slice() else {
+        panic!("{unclear:?}");
+    };
+    assert_eq!(candidates.len(), 2);
+    let refs = sandbox.ok(&["refs", &candidates[0]], None);
+    let last = refs.lines().last().unwrap();
+    assert!(
+        last.starts_with("?\t") && last.ends_with("tables.sql:3\t2"),
+        "{refs}"
+    );
     assert!(sandbox.ok(&["status"], worker).contains(": current"));
 
     sandbox.ok(&["database", "db", "sqlserver"], None);

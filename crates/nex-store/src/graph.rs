@@ -169,6 +169,8 @@ pub struct Gap {
     pub reference: String,
     pub file: String,
     pub line: u32,
+    /// IDs of the objects that the reference can mean, as far as they are known.
+    pub candidates: Vec<String>,
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]

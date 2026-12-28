@@ -1,6 +1,6 @@
 use nex_store::{
     history, initialize, is_damaged, is_temporary, latest, latest_version, publish,
-    publish_version, read, set_aside, snapshot, Analyses, DefinedAt, Edge, FileVersion, Graph,
+    publish_version, read, set_aside, snapshot, Analyses, DefinedAt, Edge, FileVersion, Gap, Graph,
     Object, Publication, Saved, SourceVersion, Version, KEPT,
 };
 use rusqlite::Connection;
@@ -197,7 +197,8 @@ const OLD_INDEX: &str = "
         file TEXT NOT NULL, line INTEGER NOT NULL CHECK (line > 0),
         FOREIGN KEY (snapshot, src) REFERENCES objects(snapshot, id));
     INSERT INTO snapshots DEFAULT VALUES;
-    INSERT INTO objects VALUES (1, 'local:demo:method::::old', 'local', 'demo', 'method', '', '', '', 'old');";
+    INSERT INTO objects VALUES (1, 'local:demo:method::::old', 'local', 'demo', 'method', '', '', '', 'old');
+    INSERT INTO gaps VALUES (1, 'local:demo:method::::old', 'ambiguous: a may be b or c', 'a.demo', 2);";
 
 #[test]
 fn an_index_of_an_older_nex_is_readable_and_grows() {
@@ -208,6 +209,9 @@ fn an_index_of_an_older_nex_is_readable_and_grows() {
     drop(db);
     assert_eq!(latest(root).unwrap().1.objects[0].name, "old");
     let old = snapshot(root, None).unwrap().unwrap();
+    // It has no table for them.
+    assert_eq!(old.graph.gaps[0].reference, "ambiguous: a may be b or c");
+    assert!(old.graph.gaps[0].candidates.is_empty());
     assert!(old.version.is_none() && old.info.created.is_none());
     assert!(latest_version(root).unwrap().unwrap().1.is_none());
     assert!(Analyses::open(root).get("a").is_none());
@@ -223,11 +227,39 @@ fn an_index_of_an_older_nex_is_readable_and_grows() {
         .map(|s| s.created.is_some())
         .collect();
     assert_eq!(known, [false, true, false, true]);
-    assert_eq!(read(root, 1).unwrap().objects[0].name, "old");
+    let old = read(root, 1).unwrap();
+    assert_eq!(old.objects[0].name, "old");
+    assert!(old.gaps[0].candidates.is_empty());
     for i in 0..KEPT {
         save(root, &format!("n{i}"), &[], &[]);
     }
     assert!(read(root, 1).is_err());
+}
+
+/// An older nex cleans up every table that it knows, with foreign keys on.
+#[test]
+fn an_older_nex_can_remove_snapshots_with_candidates() {
+    let folder = folder("candidates");
+    let root = &folder.0;
+    let mut graph = graph("a");
+    let id = graph.objects[0].id();
+    graph.gaps.push(Gap {
+        from: id.clone(),
+        reference: "ambiguous: a".into(),
+        file: "a.demo".into(),
+        line: 1,
+        candidates: vec![id],
+    });
+    publish(root, &graph, || false).unwrap();
+    let db = Connection::open(root.join(".nex/index.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys = ON; DELETE FROM gaps; DELETE FROM edges;
+         DELETE FROM lookup_rules; DELETE FROM objects; DELETE FROM snapshots;",
+    )
+    .unwrap();
+    let left = "SELECT count(*) FROM gap_candidates";
+    let left: i64 = db.query_row(left, [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
 }
 
 #[test]

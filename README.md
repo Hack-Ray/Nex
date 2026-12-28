@@ -92,6 +92,8 @@ Unconfirmed:
 
 `nex refs` 每行依序是距離、依賴者、關係、被依賴者與位置，欄位以 Tab 分隔。物件以完整 ID 顯示，資料庫物件的名稱為小寫。
 
+距離為 `?`、關係為 `POSSIBLE` 的行是可能的使用者：引用列為 `ambiguous`，而這個物件是候選之一。最後多一個欄位，是這個引用已知的候選數，只有一個候選也不代表已確認。這些行只列直接使用查詢對象的引用，不隨 `--depth` 往上追，`nex deps`、`nex path`、`nex explain` 與 `nex impact` 也不計入。只有在合併各檔案的結果時產生的 `ambiguous` 有候選，分析器在單一檔案內回報的沒有，`MAY_CALL` 的介面或基底成員無法確認來源時也沒有，請看 `nex scan` 的缺口。舊版 nex 建立的快照沒有候選資料，重新掃描後才會顯示。
+
 #### SQL Server 腳本
 
 - **涵蓋範圍** 資料表、View、預存程序、函式、觸發程序與同義字，以及它們的讀取、寫入、執行與外部索引鍵。不在這些物件內的陳述式算在檔案上。
@@ -100,7 +102,7 @@ Unconfirmed:
 - **內建程序** `sp_addextendedproperty`、`sp_xml_preparedocument` 等系統程序在來源中找不到時不列為缺口，未帶 schema、`dbo.`、`sys.`、`Demo..`、`Demo.dbo.` 與 `Demo.sys.` 的寫法都適用。判斷依據是 Microsoft 文件中的[名稱清單](crates/nex-analyzers/src/sqlserver/procedures.txt)，不是 `sp_` 開頭，因此找不到的 `dbo.sp_archive_orders` 仍列為 `not_found`。來源中有同名程序時照常建立關係，寫明資料庫卻無法確認是不是它時列為 `cross_database`。寫明 `sys.` 時一律視為系統程序。可以執行傳入的 SQL、命令或腳本的程序仍列為缺口：`sp_executesql` 等列為 `dynamic_sql`，`sp_execute`、`sp_add_jobstep`、`sp_send_dbmail`、`sp_addscriptexec` 與 `xp_cmdshell` 等依一般名稱處理，完整名稱寫在清單開頭。只接收而不執行的文字不分析，也不列為缺口，例如 `sp_rename N'dbo.Orders'` 的物件名稱與 `sp_describe_first_result_set` 的查詢。
 - **範圍** 腳本中的名稱只在該來源與它綁定的資料庫中尋找。沒寫 schema 時，預存程序先找自己的 schema 再找 `dbo`，其他地方只接受唯一且位於 `dbo` 的物件。
 - **資料庫名稱** `Demo.dbo.Orders` 只對應以 `USE Demo` 或 `CREATE TABLE Demo.dbo.Orders` 等寫法確認建立在 `Demo` 的物件，否則列為缺口。同一來源的物件最好全部都寫同一個 `USE`，或全部不寫，兩者都視為同一個資料庫。寫法混合或有多個資料庫時，同名物件會分開記錄。沒寫資料庫的引用只對應同樣沒寫資料庫的物件，其他資料庫也有同名物件時列為缺口。
-- **資料夾名稱** 腳本依 `資料庫/schema/…` 分資料夾而沒有寫 `USE` 時，用 `nex add ../Database --as db --database-from-folder` 加入，已加入的來源用 `nex database db sqlserver --database-from-folder`。來源的第一層資料夾名稱就是其中 `.sql` 檔案的資料庫，腳本中的 `USE` 與完整名稱優先，直接放在來源根目錄的檔案維持原本行為。預設關閉，因為第一層也可能是 `Tables`、`Procs` 之類的分類。再執行一次 `nex database db sqlserver` 但不加選項就會關閉。來源因此有多個資料庫時，程式與根目錄腳本中沒寫資料庫的名稱（例如 `dbo.Orders`）無法確認屬於哪一個，會列為 `ambiguous` 並附上候選，寫成 `Sales.dbo.Orders` 才會建立關係。改變後請重新掃描。`nex impact` 與改變前的快照比較時，原本混在一起的同名物件會列為刪除與新增。開啟後 `.nex/config.toml` 會多一個 `database_from_folder` 欄位，不認識它的舊版會停止並回報設定無效。
+- **資料夾名稱** 腳本依 `資料庫/schema/…` 分資料夾而沒有寫 `USE` 時，用 `nex add ../Database --as db --database-from-folder` 加入，已加入的來源用 `nex database db sqlserver --database-from-folder`。來源的第一層資料夾名稱就是其中 `.sql` 檔案的資料庫，腳本中的 `USE` 與完整名稱優先，直接放在來源根目錄的檔案維持原本行為。預設關閉，因為第一層也可能是 `Tables`、`Procs` 之類的分類。再執行一次 `nex database db sqlserver` 但不加選項就會關閉。來源因此有多個資料庫時，程式與根目錄腳本中沒寫資料庫的名稱（例如 `dbo.Orders`）無法確認屬於哪一個，會列為 `ambiguous` 並附上候選，寫成 `Sales.dbo.Orders` 才會建立關係，`nex refs` 會將它們列為可能的使用者。改變後請重新掃描。`nex impact` 與改變前的快照比較時，原本混在一起的同名物件會列為刪除與新增。開啟後 `.nex/config.toml` 會多一個 `database_from_folder` 欄位，不認識它的舊版會停止並回報設定無效。
 - **略過** 不讀取 `.git`、`.nex`、`.xscanner`、`bin`、`obj` 與 `node_modules`，也不跟隨連結。各種語言都一樣，因此放在 `bin` 的 Python 檔案也不分析。來源包含另一個來源時，每個檔案只分析一次。
 - **檔案** 支援 UTF-8，以及有 BOM 的 UTF-16。其他編碼與超過 32 MiB 的檔案會列為缺口。
 - **失敗** 來源遺失、設定損壞、worker 中斷，或 worker 的檔案在掃描中遺失、損壞或被更換時不發布，上一份快照仍可查詢。`.nex/index.db` 損壞時會另建新的索引，舊檔改名為 `index.db.damaged`，原有快照無法再用。無法判斷是否損壞時會停止並提示處理方式。索引被鎖定、磁碟已滿或權限不足不算損壞，排除後再掃描即可。沒有設定也找不到 worker 時仍會發布，該語言的檔案全部列為缺口。`NEX_SQL_WORKER` 或 `NEX_CSHARP_WORKER` 指向不存在的檔案時直接失敗。
@@ -347,7 +349,7 @@ added  db::dbo.archiveorder  procs/ArchiveOrder.sql:1
 | --- | --- |
 | `nex_status` | 無參數。與 `nex status --json` 相同的狀態 |
 | `nex_find` | `query` 依 ID 或名稱片段搜尋，忽略大小寫 |
-| `nex_deps`、`nex_refs` | `object` 指定物件，可加 `depth`，預設 1 |
+| `nex_deps`、`nex_refs` | `object` 指定物件，可加 `depth`，預設 1。有可能的使用者時，`nex_refs` 在 `data` 之外多回傳 `possible_users`，`candidates` 是已知的候選數 |
 | `nex_path`、`nex_explain` | `from` 與 `to` 指定起終點，可加 `depth`，預設不限 |
 | `nex_impact` | 可選 `base` 快照編號及 `depth`。比對基準與最近一次發布的快照，預設以前一份為基準，只有一份時與自身比較。要包含未掃描修改請在終端機執行 `nex impact` |
 | `nex_gaps` | 無參數。列出快照中的分析缺口與位置 |

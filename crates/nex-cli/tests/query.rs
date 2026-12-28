@@ -43,6 +43,7 @@ fn given_published_graph_when_querying_from_child_then_show_only_resolved_eviden
             reference: "unknown".into(),
             file: "Demo.cs".into(),
             line: 9,
+            candidates: vec![],
         }],
         objects: vec![a, b, c],
     };

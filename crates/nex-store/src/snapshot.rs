@@ -1,7 +1,7 @@
 use crate::version::{self, Publication};
 use crate::{Edge, Gap, Graph, Object, STATE_DIR};
 use rusqlite::{params, Connection, Error, OpenFlags, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
@@ -107,6 +107,13 @@ pub fn publish_version(
              FOREIGN KEY (snapshot, src) REFERENCES objects(snapshot, id)
          );
          CREATE INDEX IF NOT EXISTS gap_snap ON gaps(snapshot);
+         -- An older nex does not know this table, but still removes objects.
+         CREATE TABLE IF NOT EXISTS gap_candidates (
+             snapshot INTEGER NOT NULL, object TEXT NOT NULL,
+             gap INTEGER NOT NULL, -- its position among the gaps of the snapshot
+             PRIMARY KEY (snapshot, object, gap),
+             FOREIGN KEY (snapshot, object) REFERENCES objects(snapshot, id) ON DELETE CASCADE
+         ) WITHOUT ROWID;
          INSERT INTO snapshots DEFAULT VALUES;",
     )?;
     let id = tx.last_insert_rowid();
@@ -145,11 +152,16 @@ pub fn publish_version(
     }
     {
         let mut insert = tx.prepare("INSERT INTO gaps VALUES (?, ?, ?, ?, ?)")?;
-        for gap in &graph.gaps {
+        let sql = "INSERT OR IGNORE INTO gap_candidates VALUES (?, ?, ?)";
+        let mut candidate = tx.prepare(sql)?;
+        for (position, gap) in (0_i64..).zip(&graph.gaps) {
             if cancelled() {
                 return Ok(None);
             }
             insert.execute(params![id, gap.from, gap.reference, gap.file, gap.line])?;
+            for object in &gap.candidates {
+                candidate.execute(params![id, object, position])?;
+            }
         }
     }
     version::store(&tx, id, publication)?;
@@ -179,15 +191,30 @@ pub fn read(root: &Path, id: i64) -> Result<Graph> {
     load(&db, id)
 }
 
+pub(crate) fn has_table(db: &Connection, name: &str) -> Result<bool> {
+    let sql = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)";
+    db.query_row(sql, [name], |row| row.get(0))
+}
+
+/// By the position of the gap. Empty for a snapshot of a nex that did not store them.
+fn candidates(db: &Connection, id: i64) -> Result<HashMap<i64, Vec<String>>> {
+    let mut all: HashMap<i64, Vec<String>> = HashMap::new();
+    if !has_table(db, "gap_candidates")? {
+        return Ok(all);
+    }
+    let sql = "SELECT gap, object FROM gap_candidates WHERE snapshot = ? ORDER BY object";
+    let mut rows = db.prepare(sql)?;
+    let mut rows = rows.query([id])?;
+    while let Some(r) = rows.next()? {
+        all.entry(r.get(0)?).or_default().push(r.get(1)?);
+    }
+    Ok(all)
+}
+
 pub(crate) fn load(db: &Connection, id: i64) -> Result<Graph> {
     // Older snapshots have no persisted lookup rules. Keep exact matching for
     // unknown engines and use the original SQL Server defaults for legacy data.
-    let has_rules: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lookup_rules')",
-        [],
-        |row| row.get(0),
-    )?;
-    let sql = if has_rules {
+    let sql = if has_table(db, "lookup_rules")? {
         "SELECT source, language, kind, database_kind, db_name, schema_name, name,
                 default_schema, folds_case
          FROM objects LEFT JOIN lookup_rules USING(snapshot, id)
@@ -225,8 +252,8 @@ pub(crate) fn load(db: &Connection, id: i64) -> Result<Graph> {
          WHERE snapshot = ? ORDER BY src, dst, kind, file, line",
     )?;
     let mut gaps = db.prepare(
-        "SELECT src, reference, file, line FROM gaps
-         WHERE snapshot = ? ORDER BY src, reference, file, line",
+        "SELECT src, reference, file, line, row_number() OVER (ORDER BY rowid) - 1 FROM gaps
+         WHERE snapshot = ? ORDER BY src, reference, file, line, rowid",
     )?;
     let edges = edges
         .query_map([id], |r| {
@@ -239,6 +266,7 @@ pub(crate) fn load(db: &Connection, id: i64) -> Result<Graph> {
             })
         })?
         .collect::<Result<Vec<_>>>()?;
+    let mut candidates = candidates(db, id)?;
     let gaps = gaps
         .query_map([id], |r| {
             Ok(Gap {
@@ -246,6 +274,7 @@ pub(crate) fn load(db: &Connection, id: i64) -> Result<Graph> {
                 reference: r.get(1)?,
                 file: r.get(2)?,
                 line: r.get(3)?,
+                candidates: candidates.remove(&r.get(4)?).unwrap_or_default(),
             })
         })?
         .collect::<Result<Vec<_>>>()?;
