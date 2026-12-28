@@ -1854,6 +1854,7 @@ fn declared_namespaces_tell_equal_names_apart() {
             ("using Other.Data;", "DbHelper.RunSql(\"SELECT 1\");", &[]),
             ("", "DbHelper.RunSql(\"SELECT 1\");", &[]),
             ("", "Other.Data.DbHelper.RunSql(\"SELECT 1\");", &[]),
+            ("using Shop;", "Data.DbHelper.RunSql(\"SELECT 1\");", &[]),
             (
                 "using Shop;",
                 "global::Data.DbHelper.RunSql(\"SELECT 1\");",
@@ -2064,4 +2065,76 @@ interface IWorker { void Do(string s); } class Worker<T> : IWorker { public virt
             ("", "Worker<int> w = null; w.Do(\"SELECT 1\");", &["CALLS Shop/Worker`1.Do(System.String)", SELECT]),
         ],
     );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_types_use_the_declaration_scope() {
+    let calls = [declare("Shop.Data.FullHelper", &["RunSql"], 0)];
+    let results = analyze_with(
+        &[
+            (
+                "s/Report.cs",
+                "using Shop.Data; class Report { void M(Session s) { s.Db.RunSql(\"SELECT 1\"); new Repo().RunSql(\"SELECT 2\"); } }",
+            ),
+            (
+                "s/Session.cs",
+                "using Other.Data; class Session { public FullHelper Db { get; set; } } class Repo : FullHelper { }",
+            ),
+            (
+                "s/Orders.cs",
+                "class Orders : Base { void M() { Db.RunSql(\"SELECT 3\"); } }",
+            ),
+            (
+                "s/Base.cs",
+                "using Shop.Data; class Base { protected FullHelper Db; }",
+            ),
+            (
+                "s/App.cs",
+                "using Shop.Data; using Vendor.Missing; namespace App { class FullHelper { } class A { void M() { FullHelper.RunSql(\"SELECT 4\"); } } }",
+            ),
+            (
+                "s/Siblings.cs",
+                "namespace P { using Shop.Data; class Z { } } namespace Q { using Other.Data; class A { void M() { FullHelper.RunSql(\"SELECT 5\"); } } }",
+            ),
+            SHOP,
+        ],
+        &calls,
+    );
+    for index in [0, 4, 5] {
+        assert!(
+            results[index].fragments.is_empty(),
+            "{:?}",
+            describe(&results[index])
+        );
+    }
+    assert_eq!(results[2].fragments[0].text, "SELECT 3");
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_converted_and_unknown_nullable_sql_report_dynamic_sql() {
+    let calls = [declare("Local", &["Exec"], 0)];
+    let results = analyze_with(
+        &[
+            (
+                "s/A.cs",
+                "class Local { public static void Exec(string s) { } }
+struct Text { public static implicit operator string(Text t) => \"\"; }
+class A { void M(Missing? m, Text t) {
+    Local.Exec(m);
+    Local.Exec(t);
+} }",
+            ),
+            SHOP,
+        ],
+        &calls,
+    );
+    let lines: Vec<_> = results[0]
+        .findings
+        .iter()
+        .filter(|finding| finding.code == "dynamic_sql")
+        .map(|finding| finding.line)
+        .collect();
+    assert_eq!(lines, [4, 5]);
 }

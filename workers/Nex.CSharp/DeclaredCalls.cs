@@ -266,7 +266,8 @@ internal sealed partial class Commands
         if (isWhole || !declared.EndsWith("." + written, StringComparison.Ordinal))
             return false;
         var space = declared[..^(written.Length + 1)];
-        return UsingsAt(name).Any(u => u.Alias is null && u.StaticKeyword == default && WithoutGlobal(u.NamespaceOrType) == space)
+        // A namespace import exposes its types, but not its child namespace names.
+        return (!written.Contains('.') && UsingsAt(name).Any(u => u.Alias is null && u.StaticKeyword == default && WithoutGlobal(u.NamespaceOrType) == space))
             || name.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().Any(n => ModelOf(n)?.GetDeclaredSymbol(n)?.ToDisplayString() is { } around
                 && (around == space || around.StartsWith(space + ".", StringComparison.Ordinal)));
     }
