@@ -2565,12 +2565,23 @@ fn declared_methods_come_after_those_of_a_derived_class() {
         // These hide the others even if they do not fit.
         ("class Dao : DbHelper { void M() { RunSql(\"SELECT 1\"); void RunSql(int id) { } } }", 0),
         ("class Dao : DbHelper { class In { void RunSql(int id) { } void M() { RunSql(\"SELECT 1\"); } } }", 0),
+        ("class Dao : DbHelper { public void RunSql(string name, int id, out string error) { error = null; } void M() { RunSql(\"SELECT 1\", Vendor.Id, out var e); } }", 0),
+        ("class Dao : DbHelper { public void RunSql(string name, int id, out string error) { error = null; } void M() { RunSql(\"SELECT 1\", Vendor.Id, out string e); } }", 0),
+        ("class Dao : DbHelper { public void RunSql(System.FormattableString name, int id) { } void M() { RunSql($\"SELECT 1\", Vendor.Id); } }", 0),
+        ("class Scope : Vendor.Base { } class Dao : DbHelper { public void RunSql(string name, System.IDisposable o) { } void M() { RunSql(\"SELECT 1\", new Scope()); } }", 0),
+        ("class Scope : Vendor.Base { } class Dao : DbHelper { public void RunSql(string name, System.Collections.Generic.IEnumerable<System.IDisposable> o) { } void M() { RunSql(\"SELECT 1\", new Scope[0]); } }", 0),
+        ("class Dao : DbHelper { public void RunSql(params System.Collections.Generic.List<string> names) { } void M() { RunSql(\"SELECT 1\", Vendor.Name); } }", 0),
         // It cannot fit.
         ("class Dao : DbHelper { public void RunSql(int id) { } void M() { RunSql(\"SELECT 1\"); } }", 1),
         ("class Dao : DbHelper { public void RunSql(string name, object o) { } void M() { RunSql(\"SELECT 1\"); } }", 1),
         ("class Dao : DbHelper { public void RunSql(string name, int id) { } void M() { RunSql(\"SELECT 1\", \"x\"); } }", 1),
         ("class Dao : DbHelper { public void RunSql(string name, int id) { } void M() { RunSql(\"SELECT 1\", other: 1); } }", 1),
         ("class Dao : DbHelper { class In { void M() { RunSql(\"SELECT 1\"); } } }", 1),
+        ("class Base<T> : DbHelper { public void RunSql(T id) { } } class A { void M() { new Base<int>().RunSql(\"SELECT 1\"); } }", 1),
+        ("class Dao : DbHelper { private void RunSql(string name) { } } class A { void M() { new Dao().RunSql(\"SELECT 1\"); } }", 1),
+        // The missing base of the inner class comes before the class around it.
+        ("class Outer { static void RunSql(string name) { } class In : DbHelper { void M() { RunSql(\"SELECT 1\"); } } }", 1),
+        ("class Outer { void RunSql(int id) { } class In : DbHelper { void M() { RunSql(\"SELECT 1\"); } } }", 1),
     ];
     for name in ["Shop.Data.DbHelper", "DbHelper"] {
         declared_in(&[declare(name, &["RunSql"], 0)], &cases);
@@ -2599,4 +2610,62 @@ fn declared_types_in_nullable_constraints_and_in_other_types() {
     ];
     let cases: Vec<_> = codes.iter().map(|code| (code.as_str(), 1)).collect();
     declared_in(&calls, &cases);
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_methods_of_a_missing_class_that_are_overridden() {
+    let dao = "class Dao : DbHelper { public override void RunSql(string s) { } }";
+    let more = "class Dao : DbHelper { public override void RunSql(string s, object o) { } } class Last : Dao { public override void RunSql(string s, object o) { } }";
+    let codes = [
+        (
+            format!("{dao} class A {{ void M(Dao d) {{ d.RunSql(\"SELECT 1\"); }} }}"),
+            1,
+        ),
+        (
+            format!("{dao} class A : Dao {{ void M() {{ RunSql(\"SELECT 1\"); }} }}"),
+            1,
+        ),
+        (
+            format!("{more} class A {{ void M(Last d) {{ d.RunSql(\"SELECT 1\", 1); }} }}"),
+            1,
+        ),
+        (
+            format!(
+                "{more} class A {{ void M(Last d) {{ d.RunSql(\"SELECT 1\", Vendor.Make()); }} }}"
+            ),
+            1,
+        ),
+        // Not the declared class, and not an override.
+        (
+            format!(
+                "{} class A {{ void M(Dao d) {{ d.RunSql(\"SELECT 1\"); }} }}",
+                dao.replace("DbHelper", "Other.Data.DbHelper")
+            ),
+            0,
+        ),
+        (
+            format!(
+                "{} class A {{ void M(Dao d) {{ d.RunSql(\"SELECT 1\"); }} }}",
+                dao.replace("override", "new")
+            ),
+            0,
+        ),
+    ];
+    let cases: Vec<_> = codes.iter().map(|(code, n)| (code.as_str(), *n)).collect();
+    let calls = [declare("Shop.Data.DbHelper", &["RunSql"], 0)];
+    declared_in(&calls, &cases);
+    declared_in(&[declare("DbHelper", &["RunSql"], 0)], &cases[..4]);
+
+    // A text that is not known is a gap at the call.
+    let code = format!(
+        "using Shop.Data; {dao} class A {{ void M(Dao d, string p) {{\nd.RunSql(p);\n}} }}"
+    );
+    let results = analyze_with(&[("s/A.cs", &code), SHOP], &calls);
+    let gaps: Vec<_> = results[0]
+        .findings
+        .iter()
+        .map(|f| (f.code.as_str(), f.line))
+        .collect();
+    assert_eq!(gaps, [("dynamic_sql", 2)]);
 }
