@@ -374,7 +374,7 @@ added  db::dbo.archiveorder  procs/ArchiveOrder.sql:1
 | `nex_impact` | 可選 `base` 快照編號及 `depth`。比對基準與最近一次發布的快照，預設以前一份為基準，只有一份時與自身比較。要包含未掃描修改請在終端機執行 `nex impact` |
 | `nex_gaps` | 列出快照中的分析缺口與位置。可用 `file`（路徑或路徑結尾，可加 `alias::`）、`code`（例如 `dynamic_sql`）與 `object`（引用可能指向的物件）篩選，同時使用時都要符合。快照中沒有這個檔案、代碼或物件時回報錯誤。`object` 只比對候選 ID，沒有候選的缺口不會列出 |
 
-每次查詢都會比對來源檔案雜湊，回傳 `snapshot`、`stale` 與 `data`。過期、離線或尚未掃描時 `stale` 為 `true`。工具不會啟動分析器、發布快照、接受 SQL 或讀取指定路徑。若 SQLite 回報 `readonly_index`，請工作區管理者允許 SQLite 在 `.nex/` 建立 WAL 和 SHM 輔助檔，或用 SQLite 備份功能提供一致的副本，放在可寫入的 `.nex/`。不可只複製使用中的 `index.db`。
+每次查詢都會比對來源檔案雜湊，回傳 `snapshot`、`stale` 與 `data`。只有 `nex_status` 另外查詢 Git，因此較慢。過期、離線或尚未掃描時 `stale` 為 `true`。工具不會啟動分析器、發布快照、接受 SQL 或讀取指定路徑。若 SQLite 回報 `readonly_index`，請工作區管理者允許 SQLite 在 `.nex/` 建立 WAL 和 SHM 輔助檔，或用 SQLite 備份功能提供一致的副本，放在可寫入的 `.nex/`。不可只複製使用中的 `index.db`。
 
 ### 安裝與解除安裝
 
@@ -419,7 +419,7 @@ curl -fsSL https://github.com/Hack-Ray/Nex/releases/latest/download/uninstall.sh
 
 - **Rust 核心** 管理 CLI、來源、排程、跨來源解析、圖查詢、SQLite 快照與 MCP。每個工作區使用獨立的 `.nex/`，保留既有 XScanner 資料。
 - **分析器** 掃描時才啟動 .NET worker，使用 Roslyn 和 ScriptDom 解析 C# 與 T-SQL。PostgreSQL 使用編譯在 nex 內的 PostgreSQL 解析器（`pg_query`），從原始碼建置時需要 C 編譯器與 libclang。`PATH` 中有 `protoc` 時，`pg_query` 會用它重新產生程式，並可能改寫 cargo 下載的原始碼，建置時請避免。T-SQL 分批處理，C# 一次處理所有來源。同一時間只執行一個 worker，`--jobs` 限制它同時分析的檔案數。PostgreSQL 一次只分析一個檔案，Python 使用編譯在 nex 內的 Ruff 解析器（`ruff_python_parser`）並用一個執行緒分析所有來源，兩者都不受 `--jobs` 影響。第一階段以本機 SQL 腳本為主。分析器以註冊方式接入，共用 `crates/nex-core/src/analysis.rs` 的輸出契約與 `contract.rs` 的測試。worker 的協定寫在 `crates/nex-analyzers/src/worker.rs`。
-- **效能** 無變更時沿用保存的分析。掃描中斷保留上一份完整快照。XScanner 與 Nex 的時間、CPU、峰值記憶體及解析結果記錄在 [docs/PERFORMANCE.zh-TW.md](docs/PERFORMANCE.zh-TW.md)，用 `scripts/nex/measure.py` 重新量測。
+- **效能** 無變更時沿用保存的分析。掃描中斷保留上一份完整快照。XScanner 與 Nex 的時間、CPU、峰值記憶體及解析結果記錄在 [docs/PERFORMANCE.zh-TW.md](docs/PERFORMANCE.zh-TW.md)，用 `scripts/nex/measure.py` 重新量測。MCP 連續查詢的時間用 `scripts/nex/measure_mcp.py` 量測。
 - **Agent** 查詢固定工作區與快照，回傳相對路徑、行號及缺口。MCP 不執行掃描或任意 SQL。連接外部模型前請確認哪些專案資訊可分享。
 
 ---
