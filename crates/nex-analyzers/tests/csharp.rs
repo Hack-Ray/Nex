@@ -2142,6 +2142,7 @@ void F(string z) { var t = \"SELECT 3 \"; t += z; new SqlCommand(t); }
     ];
     assert_eq!(found(&results[0]), expected, "{:?}", results[0].findings);
     assert_eq!(found(&results[2]), [2, 3]);
+}
 
 /// The name of a missing type means what it means in the file that writes it.
 #[test]
