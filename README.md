@@ -164,7 +164,7 @@ Unconfirmed:
 | `BUILD_CANDIDATE` | 專案引用另一個專案或 DLL。更換後可能需要重新建置，不代表一定會呼叫 |
 
 - **預存程序** `CommandType.StoredProcedure` 加上常數名稱時建立 `EXECUTES`，常數可來自字面值、`const`、串接、`nameof`、只指派一次的區域變數，以及在宣告處給值的 `readonly` 欄位。`CommandType.Text` 的內容交給 SQL Server 分析器，證據仍指向 `.cs`。程序名稱不固定時列為 `dynamic_sql`。
-- **組成的 SQL** 同一個方法內以 `=` 與 `+=` 分段組成的區域變數依執行順序還原，也支援串接、`$""`、`string.Concat`、`string.Format` 與 `?:`。行號指向寫出該段文字的那一行。
+- **組成的 SQL** 同一個方法內以 `=` 與 `+=` 分段組成的區域變數依執行順序還原，也支援串接、`$""`、`string.Concat`、`string.Format`、`Environment.NewLine` 與 `?:`。行號指向寫出該段文字的那一行。
   - 只有部分固定時，名稱完整寫死的物件照常建立關係，另外列一筆 `dynamic_sql`。名稱本身含有或緊接不固定的部分時不建立關係，例如 `"dbo.Orders_" + year`。不固定的部分可以是值、條件、數字或整個子句，都不符合語法時列為 `parse_error`。
   - 不固定的子句可能為資料表取別名，因此這時沒寫 schema 的 `UPDATE`、`DELETE` 目標不建立關係，來源中有同名物件時列為缺口。開頭不固定時，沒寫 schema 的名稱也是，因為它可能是 CTE。
   - 分支與迴圈的每種內容都分析，因此可能包含執行時不會同時出現的組合。每個值最多保留 16 種內容，超過時分析保留的部分，另外列一筆 `dynamic_sql`。

@@ -2120,6 +2120,19 @@ new SqlCommand(p, c);",
             "new SqlCommand(\"SELECT * FROM dbo.a\" + System.DayOfWeek.Monday, c);",
             &[&three, "3 sqlserver \"SELECT * FROM dbo.a?\" [3]"],
         ),
+        // The first argument may be the format or a culture.
+        (
+            "new SqlCommand(string.Format(Missing.Sql, \"SELECT * FROM dbo.a\", p), c);",
+            &["3 ? dynamic_sql: the text of SqlCommand is not constant"],
+        ),
+        (
+            "new SqlCommand(string.Format(null, \"SELECT {0}\", 1), c);",
+            &["3 sqlserver \"SELECT 1\" [3]"],
+        ),
+        (
+            "new SqlCommand(\"SELECT * FROM dbo.a\" + System.Environment.NewLine + \"WHERE x = 1\", c);",
+            &["3 sqlserver \"SELECT * FROM dbo.a\\nWHERE x = 1\" [3, 3]"],
+        ),
         // The first argument runs before the second one.
         (
             "var s = \"SELECT 1\"; string.Concat(s += \", 2\", new SqlCommand(s, c));",

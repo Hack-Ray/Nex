@@ -49,58 +49,92 @@ internal static partial class TSqlAnalyzer
     private const char Hole = '\uFDD0';
 
     /// <summary>
-    /// What such a part can be: a value or name, a condition, a number, or whole clauses. They
-    /// are tried in this order until the text has no syntax error.
+    /// What such a part can be: a value or name, a condition, a number, or whole clauses.
     /// </summary>
     private static readonly string[] Forms = [Walker.Unknown, Walker.Unknown + "=1", "0", ""];
 
-    private const int MaxAttempts = 100;
+    private const int MaxAttempts = 200;
 
+    /// <summary>
+    /// Tries forms of the parts until the text has no syntax error. It goes on from the attempt
+    /// that the parser understood furthest, and changes one part near the error at a time.
+    /// </summary>
     private static void ParseParts(string text, Walker walker)
     {
         var parts = text.Split(Hole);
-        var forms = new int[parts.Length - 1];
+        var isTried = new HashSet<string>();
+        // The furthest one comes first, then the one that was found first.
+        var open = new PriorityQueue<IEnumerator<int[]>, (int Position, int Order)>();
         ParseError? first = null;
-        for (var attempt = 0; attempt < MaxAttempts; attempt++)
+        var next = new int[parts.Length - 1];
+        while (true)
         {
-            var whole = new StringBuilder(parts[0]);
-            var starts = new int[forms.Length];
-            for (var i = 0; i < forms.Length; i++)
+            if (isTried.Add(string.Join(',', next)))
             {
-                starts[i] = whole.Length;
-                whole.Append(Forms[forms[i]]).Append(parts[i + 1]);
+                if (Attempt(parts, next, walker) is not { } failed)
+                    return;
+                first ??= failed.Error;
+                open.Enqueue(Changes(parts, next, failed.Last).GetEnumerator(), (-failed.Position, isTried.Count));
             }
-            using var reader = new StringReader(whole.ToString());
-            var script = new TSql160Parser(initialQuotedIdentifiers: true).Parse(reader, out var errors);
-            if (errors.Count == 0)
-            {
-                walker.HasUnknownStart = Enumerable.Range(0, forms.Length).Any(i => StartsStatement(parts, i));
-                walker.HasUnknownClauses = forms.Any(f => Forms[f] == "")
-                    || script.ScriptTokenStream.Any(t => t.TokenType == TSqlTokenType.Identifier && t.Text.IndexOf(Walker.Unknown, StringComparison.Ordinal) > 0);
-                var holes = starts.Select((start, i) => (start, start + Forms[forms[i]].Length)).ToList();
-                script.Accept(new CutNames(whole.ToString(), holes));
-                var lists = new Lists(whole.ToString(), holes);
-                script.Accept(lists);
-                walker.HasUnknownStart |= lists.HasUnknown;
-                script.Accept(walker);
-                walker.Hash(script.ScriptTokenStream);
-                return;
-            }
-            var error = errors.MinBy(e => e.Offset)!;
-            first ??= error;
-            // Most likely the last part before the error caused it. The parser can also blame
-            // the start of what a later part does not fit into.
-            bool HasMore(int i) => forms[i] + 1 < Forms.Length
-                // Without its first word, nothing tells what a statement does.
-                && !(Forms[forms[i] + 1] == "" && StartsStatement(parts, i));
-            var at = Array.FindLastIndex(starts, s => s <= error.Offset);
-            if (at < 0 || !HasMore(at))
-                at = Enumerable.Range(at + 1, forms.Length - at - 1).Where(HasMore).Append(-1).First();
-            if (at < 0)
+            while (open.TryPeek(out var changes, out _) && !changes.MoveNext())
+                open.Dequeue();
+            if (open.Count == 0 || isTried.Count >= MaxAttempts)
                 break;
-            forms[at]++;
+            next = open.Peek().Current;
         }
         walker.Report("parse_error", $"syntax error {first!.Number}; this SQL input is not analyzed", first.Line);
+    }
+
+    /// <summary>
+    /// Most likely the last part before the error caused it. The parser can also blame the
+    /// start of what a later part does not fit into.
+    /// </summary>
+    private static IEnumerable<int[]> Changes(string[] parts, int[] forms, int last)
+    {
+        foreach (var part in new[] { last, last + 1, last - 1 }.Where(p => p >= 0 && p < forms.Length))
+        {
+            for (var form = 0; form < Forms.Length; form++)
+            {
+                // Without its first word, nothing tells what a statement does.
+                if (form == forms[part] || (Forms[form] == "" && StartsStatement(parts, part)))
+                    continue;
+                var changed = (int[])forms.Clone();
+                changed[part] = form;
+                yield return changed;
+            }
+        }
+    }
+
+    /// <returns>
+    /// Null when there is no error. Otherwise also the last part before it, and its position
+    /// without what stands for the parts.
+    /// </returns>
+    private static (ParseError Error, int Last, int Position)? Attempt(string[] parts, int[] forms, Walker walker)
+    {
+        var whole = new StringBuilder(parts[0]);
+        var holes = new List<(int Start, int End)>();
+        for (var i = 0; i < forms.Length; i++)
+        {
+            holes.Add((whole.Length, whole.Length + Forms[forms[i]].Length));
+            whole.Append(Forms[forms[i]]).Append(parts[i + 1]);
+        }
+        using var reader = new StringReader(whole.ToString());
+        var script = new TSql160Parser(initialQuotedIdentifiers: true).Parse(reader, out var errors);
+        if (errors.MinBy(e => e.Offset) is { } error)
+        {
+            var added = holes.Where(h => h.Start < error.Offset).Sum(h => Math.Min(h.End, error.Offset) - h.Start);
+            return (error, holes.FindLastIndex(h => h.Start <= error.Offset), error.Offset - added);
+        }
+        walker.HasUnknownStart = Enumerable.Range(0, forms.Length).Any(i => StartsStatement(parts, i));
+        walker.HasUnknownClauses = forms.Any(f => Forms[f] == "")
+            || script.ScriptTokenStream.Any(t => t.TokenType == TSqlTokenType.Identifier && t.Text.IndexOf(Walker.Unknown, StringComparison.Ordinal) > 0);
+        script.Accept(new CutNames(whole.ToString(), holes));
+        var lists = new Lists(whole.ToString(), holes);
+        script.Accept(lists);
+        walker.HasUnknownStart |= lists.HasUnknown;
+        script.Accept(walker);
+        walker.Hash(script.ScriptTokenStream);
+        return null;
     }
 
     /// <summary>
@@ -153,8 +187,14 @@ internal static partial class TSqlAnalyzer
             var end = node.StartOffset + node.FragmentLength;
             HasUnknown |= holes.Exists(h => h.Start >= node.StartOffset
                 && (h.Start < end || string.IsNullOrWhiteSpace(text[end..h.Start]))
-                // What is inside of an expression adds none.
-                && !node.CommonTableExpressions.Any(e => h.Start >= e.QueryExpression.StartOffset && h.End <= e.QueryExpression.StartOffset + e.QueryExpression.FragmentLength));
+                && !node.CommonTableExpressions.Any(e => IsInside(h, e)));
+        }
+
+        /// <summary>Between the parentheses of an expression, where a part adds no other expression.</summary>
+        private bool IsInside((int Start, int End) hole, CommonTableExpression expression)
+        {
+            var query = expression.QueryExpression.StartOffset;
+            return (hole.Start >= query || string.IsNullOrWhiteSpace(text[hole.End..query])) && hole.End < expression.StartOffset + expression.FragmentLength;
         }
     }
 
@@ -549,10 +589,10 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
 
     public override void ExplicitVisit(UpdateSpecification node)
     {
-        // `SET …` can go on with a FROM. The value of `SET x = … WHERE` is only a value.
-        var sets = node.SetClauses;
-        var isOpen = node.FromClause is null
-            && (sets.OfType<AssignmentSetClause>().Any(a => a.Column is { } column && HasUnknown(column)) || (node.WhereClause is null && IsUnknown(sets[^1].ScriptTokenStream[sets[^1].LastTokenIndex].Text)));
+        // A part at the end can go on with a FROM, also one that stands for the whole list.
+        var last = node.SetClauses[^1];
+        var isOpen = node.FromClause is null && (last is AssignmentSetClause { Column: { } column } && last.FragmentLength == Unknown.Length + "=1".Length && HasUnknown(column)
+            || (node.WhereClause is null && last.ScriptTokenStream[last.LastTokenIndex] is { TokenType: TSqlTokenType.Identifier } end && IsUnknown(end.Text)));
         Write(node.Target, node.FromClause, isOpen || HasUnknown(node.FromClause));
         node.AcceptChildren(this);
     }
