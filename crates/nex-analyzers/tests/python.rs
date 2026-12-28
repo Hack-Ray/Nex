@@ -1557,3 +1557,50 @@ def f():
         ],
     )]);
 }
+
+#[test]
+fn inherited_table_args_and_session_loader_options_are_not_lost() {
+    cases(&[(
+        r#"from sqlalchemy.orm import DeclarativeBase, Session, joinedload
+class Base(DeclarativeBase):
+    __table_args__ = {"schema": "sales"}
+class Order(Base):
+    __tablename__ = "orders"
+def direct(s: Session):
+    s.get(Order, 1)
+def loaded(s: Session):
+    s.get(Order, 1, options=[joinedload(Order.items)])
+def one(s: Session):
+    s.get_one(Order, 1, options=[joinedload(Order.items)])
+"#,
+        &[
+            "7 direct bound: SELECT * FROM \"sales\".\"orders\"",
+            "9 loaded ? unsupported_database_call",
+            "9 loaded bound: SELECT * FROM \"sales\".\"orders\"",
+            "11 one ? unsupported_database_call",
+            "11 one bound: SELECT * FROM \"sales\".\"orders\"",
+        ],
+    )]);
+}
+
+#[test]
+fn django_get_and_aggregate_keep_gaps_for_nested_relations() {
+    cases(&[(
+        r#"from django.db import models
+from django.db.models import Q, Sum
+class Order(models.Model):
+    class Meta:
+        db_table = "orders"
+def lookup():
+    Order.objects.get(Q(customer__name="x"))
+def total():
+    Order.objects.aggregate(total=Sum("items__price"))
+"#,
+        &[
+            "7 lookup ? unsupported_database_call",
+            "7 lookup bound: SELECT * FROM \"orders\"",
+            "9 total ? unsupported_database_call",
+            "9 total bound: SELECT * FROM \"orders\"",
+        ],
+    )]);
+}

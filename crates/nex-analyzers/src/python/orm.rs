@@ -146,7 +146,12 @@ impl<'a> Walker<'_, 'a> {
         }
         let name = self.field(id, "__tablename__")?;
         let name = self.constant(&name)?;
-        if let Some(args) = self.field(id, "__table_args__") {
+        let order = self.state.order(id);
+        let args = order
+            .classes
+            .iter()
+            .find_map(|&class| self.field(class, "__table_args__"));
+        if let Some(args) = args {
             let options = match single(&args)? {
                 Ty::Tuple(parts) => single(parts.last()?)?,
                 other => other,
@@ -163,7 +168,6 @@ impl<'a> Walker<'_, 'a> {
                 }
             }
         }
-        let order = self.state.order(id);
         for &class in &order.classes {
             if let Some(metadata) = self.field(class, "metadata") {
                 let Ty::Orm(Orm::Metadata(schema)) = single(&metadata)? else {
@@ -320,6 +324,12 @@ impl<'a> Walker<'_, 'a> {
             "bulk_save_objects" => "objects",
             _ => "instance",
         };
+        if matches!(name, "get" | "get_one" | "merge")
+            && (call.arguments.is_open || call.arguments.get(("options", usize::MAX)).is_some())
+        {
+            // Loader options may read related tables even for a single identity.
+            self.mapped(name, call.line);
+        }
         let mut value = call.arguments.first_of(key, 0);
         if matches!(name, "add_all" | "bulk_save_objects") {
             value = self.items(&value);
@@ -375,31 +385,33 @@ impl<'a> Walker<'_, 'a> {
 
     fn check_predicate(&mut self, model: &Target, name: &str, call: &Call<'a>) {
         let Some(args) = call.syntax else { return };
-        if matches!(
+        if !matches!(
             name,
             "filter"
+                | "filter_by"
                 | "where"
                 | "having"
                 | "exclude"
+                | "get"
+                | "aget"
+                | "aggregate"
+                | "aaggregate"
                 | "order_by"
                 | "group_by"
                 | "returning"
                 | "distinct"
-        ) && args
+                | "values"
+                | "values_list"
+                | "update"
+                | "aupdate"
+        ) {
+            return;
+        }
+        let mut expressions = args
             .args
             .iter()
-            .any(|expr| !self.local_operand(expr, model))
-        {
-            self.mapped(name, call.line);
-        }
-        if matches!(
-            name,
-            "filter" | "filter_by" | "exclude" | "get" | "aget" | "where" | "values" | "update"
-        ) && args
-            .keywords
-            .iter()
-            .any(|kw| !matches!(&kw.value, Expr::Name(_)) && !self.local_operand(&kw.value, model))
-        {
+            .chain(args.keywords.iter().map(|kw| &kw.value));
+        if expressions.any(|expr| !self.local_operand(expr, model)) {
             self.mapped(name, call.line);
         }
     }
@@ -465,6 +477,7 @@ impl<'a> Walker<'_, 'a> {
                         | "first"
                         | "last"
                         | "count"
+                        | "aggregate"
                         | "exists"
                         | "get_or_create"
                         | "update_or_create"
