@@ -96,32 +96,52 @@ internal sealed class TextValue
 
     /// <summary>
     /// The same SQL with a new line wherever another source line goes on, so that each object
-    /// is found where it is written. Only a space between two words can become one.
+    /// is found where it is written. If a word or a quoted text goes on there, the new line
+    /// comes after it. It replaces a space or stands next to a mark that is always alone.
     /// </summary>
     public TextValue Broken()
     {
-        var parts = _parts.ToList();
+        const string Alone = ",;()";
+        var parts = new List<Part>();
         var end = "";
         var depth = 0;
-        for (var i = 0; i < parts.Count; i++)
+        // The source line of the line that is written now, and whether it has a word yet.
+        var (row, hasWord) = (0, false);
+        var last = '\n';
+        foreach (var part in _parts)
         {
-            var text = parts[i].Text;
-            if (i > 0 && end == "" && parts[i].Line != parts[i - 1].Line && parts[i - 1].Text is [.. var before, ' '] && !string.IsNullOrWhiteSpace(before))
-                parts[i - 1] = parts[i - 1] with { Text = before + "\n" };
-            else if (i > 0 && end == "" && parts[i].Line != parts[i - 1].Line && text is [' ', .. var after] && !string.IsNullOrWhiteSpace(after) && parts[i - 1].Text is not [.., '\n'])
-            {
-                parts[i - 1] = parts[i - 1] with { Text = parts[i - 1].Text + "\n" };
-                parts[i] = parts[i] with { Text = after };
-            }
-            // Where quotes and comments end. Two quotes inside of a text end it and start it again.
+            var (text, line, start) = (part.Text, part.Line, 0);
             for (var at = 0; at < text.Length; at++)
             {
+                var now = text[at];
+                if (last == '\n' || (last == '\r' && now != '\n'))
+                    (row, hasWord) = (line, false);
+                // The part has no line of its own before this, so it still is at its first one.
+                if (line != row && end == "" && hasWord && now is not (Hole or '\r' or '\n')
+                    && (last == ' ' || now == ' ' || Alone.Contains(last) || Alone.Contains(now)))
+                {
+                    (row, hasWord) = (line, false);
+                    if (last == ' ' && at == start)
+                        parts[^1] = parts[^1] with { Text = parts[^1].Text[..^1] + "\n" };
+                    else
+                        parts.Add(part with { Text = text[start..(last == ' ' ? at - 1 : at)] + "\n" });
+                    start = at;
+                    if (last != ' ' && now == ' ')
+                    {
+                        start++;
+                        last = '\n';
+                        continue;
+                    }
+                }
+                hasWord |= !char.IsWhiteSpace(now);
+                // Where quotes and comments end. Two quotes inside of a text end it and start it again.
                 var rest = text.AsSpan(at);
+                var length = 1;
                 if (end == "*/" && rest.StartsWith("/*"))
-                    (depth, at) = (depth + 1, at + 1);
+                    (depth, length) = (depth + 1, 2);
                 else if (end != "" && rest.StartsWith(end))
                 {
-                    at += end.Length - 1;
+                    length = end.Length;
                     if (--depth <= 0)
                         end = "";
                 }
@@ -137,11 +157,17 @@ internal sealed class TextValue
                         _ => "",
                     };
                     depth = 1;
-                    at += end is "\n" or "*/" ? 1 : 0;
+                    length = end is "\n" or "*/" ? 2 : 1;
                 }
+                at += length - 1;
+                last = text[at];
+                if (last == '\n' && part.HasSourceLines)
+                    line++;
             }
+            if (start < text.Length)
+                parts.Add(part with { Text = text[start..] });
         }
-        return new(parts);
+        return new(parts is [] ? _parts : parts);
     }
 
     public string Text => string.Concat(_parts.Select(p => p.Text));
@@ -230,7 +256,7 @@ internal sealed class TextValue
             // A variable of the same method usually holds the SQL itself, line by line.
             if (expression is IdentifierNameSyntax && model.GetSymbolInfo(expression).Symbol is ILocalSymbol local)
                 return FixedValue(local) is { } fixedText ? Next(fixedText) : null;
-            if (model.GetConstantValue(expression) is { HasValue: true } constant)
+            if (model.GetConstantValue(expression) is { HasValue: true } constant && !IsEnum(expression, model))
                 return constant.Value switch
                 {
                     null => One(""),
@@ -264,6 +290,9 @@ internal sealed class TextValue
             return all;
         }
     }
+
+    /// <summary>Its constant is a number, but a text gets its name.</summary>
+    public static bool IsEnum(ExpressionSyntax expression, SemanticModel model) => model.GetTypeInfo(expression).Type?.TypeKind == TypeKind.Enum;
 
     private static Part LiteralPart(SyntaxToken token, string value, SourceFile file)
     {
