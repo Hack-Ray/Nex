@@ -881,3 +881,88 @@ fn given_one_of_several_jobs_fails_then_the_worker_never_finishes() {
     let output = String::from_utf8(out.stdout).unwrap();
     assert!(!output.contains(r#""type":"end""#), "{output}");
 }
+
+/// U+FDD0 stands for a part of the text that the program does not show.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn text_with_unknown_parts_keeps_the_names_that_are_written() {
+    expect(&[
+        // Values, conditions, numbers and whole clauses.
+        ("SELECT * FROM Orders WHERE Id = \u{fdd0} AND Name LIKE '%\u{fdd0}%'", &["1 - READS Orders"]),
+        ("SELECT TOP \u{fdd0} * FROM Orders WHERE \u{fdd0}", &["1 - READS Orders"]),
+        ("SELECT * FROM Orders WHERE 1 = 1 \u{fdd0}", &["1 - READS Orders"]),
+        ("SELECT \u{fdd0} FROM dbo.a WHERE x IN (\u{fdd0}) ORDER BY \u{fdd0}", &["1 - READS dbo.a"]),
+        ("EXEC dbo.SaveOrder '\u{fdd0}', \u{fdd0}", &["1 - EXECUTES dbo.SaveOrder"]),
+        ("INSERT dbo.a VALUES (\u{fdd0});\nDELETE dbo.b WHERE i = \u{fdd0}", &["1 - WRITES dbo.a", "2 - WRITES dbo.b"]),
+        // Names with such a part are no names.
+        ("SELECT * FROM dbo.Orders_\u{fdd0}", &[]),
+        ("SELECT * FROM dbo.Orders\u{fdd0}", &[]),
+        ("SELECT * FROM [dbo].[\u{fdd0}Orders] JOIN dbo.b ON 1 = 1", &["1 - READS dbo.b"]),
+        ("SELECT * FROM \u{fdd0}.Orders", &[]),
+        ("SELECT * FROM \u{fdd0}.dbo.Orders", &[]),
+        ("EXEC \u{fdd0} 1", &[]),
+        ("CREATE TABLE dbo.\u{fdd0} (i int REFERENCES dbo.b(i))", &["1 - REFERENCES dbo.b"]),
+        // The other clause can say what `o` is, and the first part what `c` is.
+        ("UPDATE o SET x = 1 \u{fdd0}", &["1 - maybe WRITES o"]),
+        ("UPDATE dbo.o SET x = 1 \u{fdd0}", &["1 - WRITES dbo.o"]),
+        ("\u{fdd0} SELECT * FROM c JOIN dbo.d ON 1 = 1", &["1 - READS dbo.d", "1 - maybe READS c"]),
+        ("UPDATE o SET x = 1 FROM \u{fdd0}", &["1 - maybe WRITES o"]),
+        ("DELETE o FROM \u{fdd0} WHERE x = 1", &["1 - maybe WRITES o"]),
+        ("UPDATE o SET x = 1 FROM dbo.a \u{fdd0} WHERE x = 1", &["1 - READS dbo.a", "1 - maybe WRITES o"]),
+        ("UPDATE o SET x = 1 FROM dbo.a a JOIN \u{fdd0} ON 1 = 1", &["1 - READS dbo.a", "1 - maybe WRITES o"]),
+        ("UPDATE o SET \u{fdd0} WHERE i = 1", &["1 - maybe WRITES o"]),
+        ("UPDATE o SET y = 1, x = \u{fdd0}", &["1 - maybe WRITES o"]),
+        ("UPDATE o SET x = \u{fdd0} WHERE i = \u{fdd0}", &["1 - WRITES o"]),
+        ("WITH a AS (SELECT 1 x)\u{fdd0} SELECT * FROM c", &["1 - maybe READS c"]),
+        ("WITH \u{fdd0} AS (SELECT 1 x) SELECT * FROM c", &["1 - maybe READS c"]),
+        ("WITH a AS (SELECT * FROM dbo.b WHERE i = \u{fdd0}) SELECT * FROM a, c", &["1 - READS c", "1 - READS dbo.b"]),
+        // Another part that needs a different form does not make them whole.
+        ("SELECT * FROM dbo.Orders\u{fdd0} WHERE Total > 5 \u{fdd0}", &[]),
+        ("SELECT * FROM dbo.Orders\u{fdd0} WHERE Total > 5 \u{fdd0} ORDER BY Id", &[]),
+        ("SELECT * FROM [dbo].[Orders\u{fdd0}] WHERE Total > 5 \u{fdd0}", &[]),
+        ("SELECT * FROM \u{fdd0}Orders WHERE Total > 5 \u{fdd0}", &[]),
+        ("SELECT * FROM \u{fdd0}[Orders] WHERE Total > 5 \u{fdd0}", &[]),
+        ("SELECT * FROM \u{fdd0} o JOIN dbo.a ON 5 > 5 \u{fdd0}", &["1 - READS dbo.a"]),
+        ("SELECT * FROM Shop.\u{fdd0}.Orders WHERE Total > 5 \u{fdd0}", &[]),
+        ("DELETE FROM dbo.Orders\u{fdd0} WHERE Id = 5 \u{fdd0}", &[]),
+        ("EXEC dbo.Save\u{fdd0} 1 \u{fdd0}", &[]),
+        ("SELECT dbo.f\u{fdd0}(1) WHERE 5 > 5 \u{fdd0}", &[]),
+        // These go on after a whole name.
+        ("SELECT * FROM [dbo].[Orders]\u{fdd0} WHERE Total > 5 \u{fdd0}", &["1 - READS dbo.Orders"]),
+        ("SELECT * FROM dbo.Orders WHERE 1 = 1\u{fdd0} ORDER BY Id\u{fdd0}", &["1 - READS dbo.Orders"]),
+        // An optional end after other values, which the parser blames on what is before it.
+        ("SELECT * FROM dbo.a WHERE Id = \u{fdd0} AND Status = 5 \u{fdd0}", &["1 - READS dbo.a"]),
+        ("UPDATE dbo.a SET x = \u{fdd0} WHERE y = 5 \u{fdd0}", &["1 - WRITES dbo.a"]),
+        ("DELETE FROM dbo.a WHERE x = \u{fdd0} AND n = '\u{fdd0}' AND y > 5 \u{fdd0} \u{fdd0}", &["1 - WRITES dbo.a"]),
+        ("INSERT dbo.a SELECT \u{fdd0}, x FROM dbo.b WHERE x = \u{fdd0} AND y = 5 \u{fdd0} ORDER BY \u{fdd0}", &["1 - READS dbo.b", "1 - WRITES dbo.a"]),
+        ("SELECT * FROM dbo.a WHERE x = 5 \u{fdd0}; SELECT TOP \u{fdd0} * FROM dbo.b WHERE x = \u{fdd0} AND y = 5 \u{fdd0}", &["1 - READS dbo.a", "1 - READS dbo.b"]),
+        // These parts say nothing about names elsewhere.
+        ("WITH a AS (SELECT * FROM b WHERE 1 = 1 \u{fdd0}) SELECT * FROM a, c", &["1 - READS b", "1 - READS c"]),
+        ("WITH a AS (\u{fdd0} SELECT * FROM b) SELECT * FROM a, c", &["1 - READS b", "1 - READS c"]),
+        ("WITH a AS (SELECT * FROM b \u{fdd0}), \u{fdd0} SELECT * FROM c", &["1 - ? parse_error: syntax error 46010; this SQL input is not analyzed"]),
+        ("UPDATE o SET x = '\u{fdd0}'", &["1 - WRITES o"]),
+        ("UPDATE o SET \u{fdd0} = 'x' WHERE i = \u{fdd0}", &["1 - WRITES o"]),
+        ("UPDATE o SET \u{fdd0}=1 WHERE i = 1", &["1 - WRITES o"]),
+        ("DELETE o FROM dbo.a a WHERE x = '\u{fdd0}'", &["1 - READS dbo.a", "1 - WRITES o"]),
+        ("DELETE o FROM dbo.a a JOIN dbo.b b ON a.x = '\u{fdd0}'", &["1 - READS dbo.a", "1 - READS dbo.b", "1 - WRITES o"]),
+        // A part right after a value can still bring clauses.
+        ("UPDATE o SET x = 5\u{fdd0}", &["1 - maybe WRITES o"]),
+        ("UPDATE o SET x = @v\u{fdd0}", &["1 - maybe WRITES o"]),
+        ("UPDATE o SET x = 5\u{fdd0} WHERE i = 1", &["1 - maybe WRITES o"]),
+        ("UPDATE o SET x = 1 OUTPUT inserted.i \u{fdd0} WHERE i = 1", &["1 - maybe WRITES o"]),
+        ("DELETE o OUTPUT deleted.i \u{fdd0} WHERE i = 1", &["1 - maybe WRITES o"]),
+        ("UPDATE o SET \u{fdd0} = @\u{fdd0} WHERE i = @i", &["1 - WRITES o"]),
+        ("UPDATE o SET \u{fdd0} = @\u{fdd0}", &["1 - WRITES o"]),
+        ("UPDATE o SET x = x + \u{fdd0} WHERE i = 1", &["1 - WRITES o"]),
+        ("UPDATE o SET x = f(\u{fdd0}) WHERE i = 1", &["1 - WRITES o"]),
+        ("UPDATE o SET x = 1 OUTPUT inserted.i\u{fdd0}", &["1 - maybe WRITES o"]),
+        ("DELETE o OUTPUT deleted.i\u{fdd0}", &["1 - maybe WRITES o"]),
+        ("DELETE o FROM dbo.a a JOIN dbo.b b ON a.x = 5\u{fdd0}", &["1 - READS dbo.a", "1 - READS dbo.b", "1 - maybe WRITES o"]),
+        ("UPDATE o SET x = 1 FROM dbo.a a JOIN dbo.b b ON a.x = @v\u{fdd0}", &["1 - READS dbo.a", "1 - READS dbo.b", "1 - maybe WRITES o"]),
+        // The current database is not the one of the source.
+        ("USE \u{fdd0}; SELECT * FROM dbo.a", &["1 - ? unknown_database: the current database is unknown after a skipped batch with USE"]),
+        // No form makes this valid.
+        ("SELECT * FROM dbo.a\nWHERE ) \u{fdd0}", &["2 - ? parse_error: syntax error 46010; this SQL input is not analyzed"]),
+        ("\u{fdd0} dbo.a SET x = 1", &["1 - ? parse_error: syntax error 46010; this SQL input is not analyzed"]),
+    ]);
+}

@@ -163,7 +163,12 @@ Unconfirmed:
 | `EXECUTES`、`READS`、`WRITES` | ADO.NET 執行的預存程序，以及 SQL 文字使用的物件 |
 | `BUILD_CANDIDATE` | 專案引用另一個專案或 DLL。更換後可能需要重新建置，不代表一定會呼叫 |
 
-- **預存程序** `CommandType.StoredProcedure` 加上常數名稱時建立 `EXECUTES`，常數可來自字面值、`const`、串接、`nameof`、只指派一次的區域變數，以及在宣告處給值的 `readonly` 欄位。`CommandType.Text` 的內容交給 SQL Server 分析器，證據仍指向 `.cs`。名稱或內容不固定時列為 `dynamic_sql`。
+- **預存程序** `CommandType.StoredProcedure` 加上常數名稱時建立 `EXECUTES`，常數可來自字面值、`const`、串接、`nameof`、只指派一次的區域變數，以及在宣告處給值的 `readonly` 欄位。`CommandType.Text` 的內容交給 SQL Server 分析器，證據仍指向 `.cs`。程序名稱不固定時列為 `dynamic_sql`。
+- **組成的 SQL** 同一個方法內以 `=` 與 `+=` 分段組成的區域變數依執行順序還原，也支援串接、`$""`、`string.Concat`、`string.Format`、`Environment.NewLine` 與 `?:`。行號指向寫出該段文字的那一行。
+  - 只有部分固定時，名稱完整寫死的物件照常建立關係，另外列一筆 `dynamic_sql`。名稱本身含有或緊接不固定的部分時不建立關係，例如 `"dbo.Orders_" + year`。不固定的部分可以是值、條件、數字或整個子句，都不符合語法時列為 `parse_error`。
+  - 不固定的子句可能為資料表取別名，因此這時沒寫 schema 的 `UPDATE`、`DELETE` 目標不建立關係，來源中有同名物件時列為缺口。寫在值的位置時只當作值，例如 `SET Qty = … WHERE`，不考慮它自己帶入 `FROM`。開頭不固定時，沒寫 schema 的名稱也是，因為它可能是 CTE。
+  - 分支與迴圈的每種內容都分析，因此可能包含執行時不會同時出現的組合。每個值最多保留 16 種內容，超過時分析保留的部分，另外列一筆 `dynamic_sql`。
+  - `StringBuilder`、`Replace` 等方法的結果、欄位與 property 的組合、以 `ref`、`out` 傳出或在巢狀函式中修改的變數、呼叫端給參數的值，以及 enum 的值，都視為不固定。
 - **看不到內容的 SQL 呼叫** 無法確認實際執行內容時，以下呼叫列為 `unsupported_database_call`。能對應到掃描來源的方法仍建立 `CALLS`，不論是否有它的 DLL。
   - 在已辨識的連線上執行 SQL 的擴充方法與 Dapper 的 `CommandDefinition`。有 `using Dapper;` 但未還原提供者時，若連線型別未寫命名空間且以 `Connection` 結尾（例如 `FbConnection`），即使其他類別也定義了 `Execute`，仍會標示這個缺口。寫明命名空間時，除內建提供者外也辨識 `FirebirdSql.Data.FirebirdClient.FbConnection`，其他未知型別不單憑名稱結尾判定。
   - Enterprise Library 的 `GetStoredProcCommand`（含以 `var` 接收命令）、LINQ to SQL 的 `ExecuteCommand` 與 `ExecuteQuery`（含在衍生類別中省略 `this` 的呼叫）、NHibernate 的 `CreateSQLQuery`。未還原套件時，依接收物件的型別（例如 `Database`、`DataContext`、`ISession`）判斷。若型別明確指定其他命名空間（例如 `Other.ISession`），不列為缺口。型別名稱不可得時參考匯入的命名空間與建立物件的工廠，無從辨識時可能漏報。

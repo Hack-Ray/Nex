@@ -708,3 +708,46 @@ fn declared_helpers_lead_to_their_callers() {
     sandbox.write(config, &usual);
     assert_eq!(sandbox.scan(), before);
 }
+
+/// Only names that are written completely lead somewhere. The rest stays a gap.
+#[test]
+#[ignore = "needs the .NET workers"]
+fn sql_that_is_put_together_leads_to_what_it_names() {
+    let sandbox = shop();
+    sandbox.write("Client/Data/Data.csproj", &client(""));
+    sandbox.write(
+        "Client/Data/Orders.cs",
+        r#"using System.Data.SqlClient;
+class Orders
+{
+    void Load(bool open)
+    {
+        var sql = "SELECT Id";
+        sql += " FROM dbo.Orders";
+        if (open)
+            sql += " WHERE Status = 1";
+        new SqlCommand(sql);
+    }
+    void Save(string id) { new SqlCommand("EXEC dbo.SaveOrder '" + id + "'"); }
+    void Archive(string year) { new SqlCommand($"DELETE FROM dbo.Orders{year}"); }
+}
+"#,
+    );
+    sandbox.ok(&["bind", "local", "db"]);
+    let mut gaps = sandbox.scan();
+    gaps.retain(|l| l.contains("Data/Orders.cs"));
+    let part = "dynamic_sql: only parts of the text of SqlCommand are constant";
+    assert_eq!(
+        gaps,
+        [12, 13].map(|line| format!("local Data/Orders.cs:{line} {part}"))
+    );
+    let mut found = sandbox.refs(&["db::dbo.Orders", "--depth", "9"]);
+    found.retain(|line| line.contains("Data/Orders.cs"));
+    assert_eq!(
+        found,
+        [
+            "1 Data/Orders.Load(System.Boolean) READS dbo/orders Data/Orders.cs:7",
+            "2 Data/Orders.Save(System.String) EXECUTES dbo/saveorder Data/Orders.cs:12",
+        ]
+    );
+}
