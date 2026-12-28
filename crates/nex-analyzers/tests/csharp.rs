@@ -2538,7 +2538,7 @@ fn declared_methods_next_to_others_of_a_derived_class_are_gaps() {
         format!("class Mid : DbHelper {{ {over} public void RunSql(string s, int timeout = 30) {{ }} }} class Dao : Mid {{ {over} }} {call}"),
         format!("class Mid : DbHelper {{ {over} public void RunSql(string s, params object[] all) {{ }} }} class Low : Mid {{ {over} }} class Dao : Low {{ {over} }} {call}"),
         // The method of the interface does not tell whether the base has one.
-        format!("using static Tools; static class Tools {{ public static void RunSql(string s) {{ }} }} interface IKnown {{ void RunSql(string s); }} class Dao : DbHelper, IKnown {{ void IKnown.RunSql(string s) {{ }} void M() {{ RunSql(\"SELECT 1\"); }} }}"),
+        "using static Tools; static class Tools { public static void RunSql(string s) { } } interface IKnown { void RunSql(string s); } class Dao : DbHelper, IKnown { void IKnown.RunSql(string s) { } void M() { RunSql(\"SELECT 1\"); } }".to_owned(),
     ];
     for name in ["Shop.Data.DbHelper", "DbHelper"] {
         for code in &codes {
