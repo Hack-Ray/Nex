@@ -69,7 +69,7 @@ mod tests {
         ] {
             assert!(is_system(name), "{name}");
         }
-        // The last ones run a text that can use objects of a source.
+        // The last ones can run a text or script that uses objects of a source.
         for name in [
             "",
             "sp_",
@@ -77,7 +77,13 @@ mod tests {
             "sp_rename_orders",
             "sp_executesql",
             "sp_add_jobstep",
+            "sp_addscriptexec",
+            "sp_changearticle",
+            "sp_execute",
+            "sp_syscollector_create_collection_item",
+            "sp_syscollector_update_collection_item",
             "xp_cmdshell",
+            "xp_sqlmaint",
         ] {
             assert!(!is_system(name), "{name}");
         }

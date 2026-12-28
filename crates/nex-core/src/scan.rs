@@ -1258,8 +1258,13 @@ impl Scan<'_> {
                 return ambiguous(listed(all));
             }
         }
-        // Only now, because a source can define a procedure with the same name.
-        if name.is_system(rules) {
+        // Only now, because a source can define a procedure with the same name. A call that
+        // names the database can mean that one even if its source is not bound.
+        let may_be_own = name.database.is_some()
+            && entries
+                .iter()
+                .any(|entry| name.allows_schema(rules, &entry.object.schema));
+        if name.is_system(rules) && !may_be_own {
             return Ok((Found::System, Vec::new()));
         }
         let known = |database| index.knows(source, rules, database);
@@ -1312,11 +1317,15 @@ impl<'a> Name<'a> {
 
     /// System procedures can be called without a schema or in the default one.
     fn is_system(&self, rules: &dyn DatabaseRules) -> bool {
-        let default = rules.normalize(rules.default_schema());
-        let mut schemas = self.schemas.iter();
         self.targets.iter().any(|kind| kind == "procedure")
-            && (self.schemas.is_empty() || schemas.any(|s| rules.normalize(s) == default))
+            && self.allows_schema(rules, rules.default_schema())
             && rules.is_system_procedure(&rules.normalize(self.name))
+    }
+
+    fn allows_schema(&self, rules: &dyn DatabaseRules, schema: &str) -> bool {
+        let schema = rules.normalize(schema);
+        let mut schemas = self.schemas.iter();
+        self.schemas.is_empty() || schemas.any(|s| rules.normalize(s) == schema)
     }
 
     fn shown(&self, kind: &str) -> String {

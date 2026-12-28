@@ -2,12 +2,19 @@
 #
 # From the titles of the reference pages in docs/relational-databases/system-stored-procedures
 # of https://github.com/MicrosoftDocs/sql-docs at d681d0ee486bd4ea6ec581e39266a10ae1036da4.
-# Only names without a schema or in sys. Not here, because they run a text or command that they
-# are given and so can hide a dependency:
+# (c) Microsoft, licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
+# Changed: only names without a schema or in sys, and not those that can run SQL, a command or
+# a script that they are given, now or later, because these can hide a dependency:
 # - Reported as dynamic_sql by the worker: sp_cursoropen, sp_cursorprepare, sp_cursorprepexec,
 #   sp_executesql, sp_prepare, sp_prepexec.
-# - Still gaps like any other name: sp_add_jobstep, sp_execute_external_script,
-#   sp_execute_remote, sp_prepexecrpc, sp_send_dbmail, sp_update_jobstep, xp_cmdshell.
+# - Gaps like any other name:
+#   sp_add_jobstep, sp_addarticle, sp_addmergearticle, sp_addmergepublication,
+#   sp_addpublication, sp_addscriptexec, sp_changearticle, sp_changemergearticle,
+#   sp_changemergepublication, sp_changepublication, sp_create_openrowset_statistics,
+#   sp_cursorexecute, sp_execute, sp_execute_external_script, sp_execute_remote, sp_oamethod,
+#   sp_prepexecrpc, sp_register_custom_scripting, sp_repladdcolumn, sp_repldropcolumn,
+#   sp_send_dbmail, sp_syscollector_create_collection_item,
+#   sp_syscollector_update_collection_item, sp_update_jobstep, xp_cmdshell, xp_sqlmaint.
 sp_add_agent_parameter
 sp_add_agent_profile
 sp_add_alert
@@ -35,7 +42,6 @@ sp_add_targetservergroup
 sp_add_targetsvrgrp_member
 sp_add_trusted_assembly
 sp_addapprole
-sp_addarticle
 sp_adddistpublisher
 sp_adddistributiondb
 sp_adddistributor
@@ -47,16 +53,13 @@ sp_addlinkedsrvlogin
 sp_addlogin
 sp_addlogreader_agent
 sp_addmergealternatepublisher
-sp_addmergearticle
 sp_addmergefilter
 sp_addmergepartition
-sp_addmergepublication
 sp_addmergepullsubscription
 sp_addmergepullsubscription_agent
 sp_addmergepushsubscription_agent
 sp_addmergesubscription
 sp_addmessage
-sp_addpublication
 sp_addpublication_snapshot
 sp_addpullsubscription
 sp_addpullsubscription_agent
@@ -66,7 +69,6 @@ sp_addqueued_artinfo
 sp_addremotelogin
 sp_addrole
 sp_addrolemember
-sp_addscriptexec
 sp_addserver
 sp_addsrvrolemember
 sp_addsubscriber
@@ -137,7 +139,6 @@ sp_change_log_shipping_secondary_database
 sp_change_log_shipping_secondary_primary
 sp_change_subscription_properties
 sp_change_users_login
-sp_changearticle
 sp_changearticlecolumndatatype
 sp_changedbowner
 sp_changedistpublisher
@@ -146,13 +147,10 @@ sp_changedistributor_password
 sp_changedistributor_property
 sp_changedynamicsnapshot_job
 sp_changelogreader_agent
-sp_changemergearticle
 sp_changemergefilter
-sp_changemergepublication
 sp_changemergepullsubscription
 sp_changemergesubscription
 sp_changeobjectowner
-sp_changepublication
 sp_changepublication_snapshot
 sp_changeqreader_agent
 sp_changereplicationserverpasswords
@@ -184,7 +182,6 @@ sp_copysnapshot
 sp_copysubscription
 sp_create_change_event_stream_group
 sp_create_event_stream_group
-sp_create_openrowset_statistics
 sp_create_plan_guide
 sp_create_plan_guide_from_handle
 sp_create_removable
@@ -192,7 +189,6 @@ sp_createstats
 sp_cursor
 sp_cursor_list
 sp_cursorclose
-sp_cursorexecute
 sp_cursorfetch
 sp_cursoroption
 sp_cursorunprepare
@@ -313,7 +309,6 @@ sp_enumdsn
 sp_enumeratependingschemachanges
 sp_estimate_data_compression_savings
 sp_estimated_rowsize_reduction_for_vardecimal
-sp_execute
 sp_expired_subscription_cleanup
 sp_external_policy_refresh
 sp_filestream_force_garbage_collection
@@ -506,7 +501,6 @@ sp_oacreate
 sp_oadestroy
 sp_oageterrorinfo
 sp_oagetproperty
-sp_oamethod
 sp_oasetproperty
 sp_oastop
 sp_password
@@ -543,7 +537,6 @@ sp_refresh_parameter_encryption
 sp_refreshsqlmodule
 sp_refreshsubscriptions
 sp_refreshview
-sp_register_custom_scripting
 sp_registercustomresolver
 sp_reinitmergepullsubscription
 sp_reinitmergesubscription
@@ -558,11 +551,9 @@ sp_removedbreplication
 sp_removedistpublisherdbreplication
 sp_rename
 sp_renamedb
-sp_repladdcolumn
 sp_replcmds
 sp_replcounters
 sp_repldone
-sp_repldropcolumn
 sp_replflush
 sp_replication_agent_checkup
 sp_replicationdboption
@@ -625,7 +616,6 @@ sp_statistics
 sp_stop_job
 sp_stored_procedures
 sp_subscription_cleanup
-sp_syscollector_create_collection_item
 sp_syscollector_create_collection_set
 sp_syscollector_create_collector_type
 sp_syscollector_delete_collection_item
@@ -641,7 +631,6 @@ sp_syscollector_set_warehouse_database_name
 sp_syscollector_set_warehouse_instance_name
 sp_syscollector_start_collection_set
 sp_syscollector_stop_collection_set
-sp_syscollector_update_collection_item
 sp_syscollector_update_collection_set
 sp_syscollector_update_collector_type
 sp_syscollector_upload_collection_set
@@ -750,5 +739,4 @@ xp_logininfo
 xp_msver
 xp_revokelogin
 xp_sprintf
-xp_sqlmaint
 xp_sscanf

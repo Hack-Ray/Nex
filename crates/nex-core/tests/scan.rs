@@ -712,6 +712,41 @@ fn given_a_system_procedure_then_gap_only_if_a_source_may_define_it() {
 }
 
 #[test]
+fn given_a_system_procedure_in_an_unbound_source_then_a_call_with_its_database_is_a_gap() {
+    let sandbox = Sandbox::new();
+    sandbox.write("db/1.fsql", "use shop\ndefine procedure sp_help");
+    sandbox.write(
+        "app/1.fsql",
+        "EXECUTES shop/main.sp_help\nEXECUTES shop/sp_help\nEXECUTES shop/sp_helper\nEXECUTES main.sp_help",
+    );
+    sandbox.add("db", "db");
+    sandbox.add("db2", "db2");
+    sandbox.open().bind("local", "db2").unwrap();
+    let unconfirmed = "no source confirms that it is this database";
+    let unknown = format!("local 1.fsql:3 cross_database: shop..sp_helper; {unconfirmed}");
+    assert_eq!(
+        gaps(&sandbox.scan(&registry())),
+        [
+            format!("local 1.fsql:1 cross_database: shop.main.sp_help; {unconfirmed}"),
+            format!("local 1.fsql:2 cross_database: shop..sp_help; {unconfirmed}"),
+            unknown.clone(),
+        ]
+    );
+    assert!(sandbox.graph().edges.is_empty());
+
+    // The one of another schema or database is not meant.
+    sandbox.write(
+        "db/1.fsql",
+        "use shop\ndefine procedure x.sp_help\nuse audit\ndefine procedure sp_help",
+    );
+    sandbox.write(
+        "app/1.fsql",
+        "\n\nEXECUTES shop/sp_helper\nEXECUTES shop/main.sp_help",
+    );
+    assert_eq!(gaps(&sandbox.scan(&registry())), [unknown]);
+}
+
+#[test]
 fn given_long_detail_then_cut_it_between_characters() {
     let sandbox = Sandbox::new();
     sandbox.write("app/a.fcode", "fn a\n???");

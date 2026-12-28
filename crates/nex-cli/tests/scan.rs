@@ -589,6 +589,69 @@ EXEC [dbo].[sp_addextendedproperty] N'a'
     assert_eq!(places, ["calls.sql:16", "calls.sql:17"]);
 }
 
+/// The database of a call comes from its text or from the folder of the script.
+#[test]
+#[ignore = "needs the .NET worker"]
+fn system_procedures_of_named_databases_can_be_those_of_a_source() {
+    let worker = env::var(WORKER).expect("set NEX_SQL_WORKER to the built worker");
+    let sandbox = Sandbox::new();
+    let gaps = || -> Vec<String> {
+        let json = sandbox.ok(&["scan", "--json"], Some(&worker));
+        let report: Value = serde_json::from_str(&json).unwrap();
+        let all = report["gaps"].as_array().unwrap().iter();
+        all.map(|g| {
+            let text = |key: &str| g[key].as_str().unwrap().to_owned();
+            let place = format!("{}:{}", text("file"), g["line"]);
+            format!("{place} {}: {}", text("code"), text("detail"))
+        })
+        .collect()
+    };
+    let define = "CREATE PROCEDURE dbo.sp_rename AS SELECT 1";
+    sandbox.write("Database/procs/SaveOrder.sql", "");
+    sandbox.write("Database/tables.sql", &format!("USE Shop\nGO\n{define}"));
+    sandbox.write(
+        "Client/calls.sql",
+        "EXEC Shop.dbo.sp_rename\nEXEC Shop..sp_rename\nEXEC Shop.dbo.sp_help",
+    );
+    fs::create_dir_all(sandbox.0.join("Other")).unwrap();
+    let add = ["add", "../Other", "--as", "db2", "--allow-external"];
+    sandbox.ok(&add, None);
+    sandbox.ok(&["bind", "local", "db2"], None);
+    let unconfirmed = "no source confirms that it is this database";
+    assert_eq!(
+        gaps(),
+        [
+            format!("calls.sql:1 cross_database: Shop.dbo.sp_rename; {unconfirmed}"),
+            format!("calls.sql:2 cross_database: Shop..sp_rename; {unconfirmed}"),
+        ]
+    );
+    sandbox.ok(&["bind", "local", "db"], None);
+    assert_eq!(gaps(), [""; 0]);
+    let refs = sandbox.ok(&["refs", "dbo.sp_rename"], None);
+    assert_eq!(refs.lines().count(), 2, "{refs}");
+
+    for folder in ["Sales", "Users"] {
+        fs::create_dir_all(sandbox.0.join("Database").join(folder)).unwrap();
+    }
+    sandbox.write("Client/calls.sql", "");
+    sandbox.write("Database/tables.sql", "");
+    sandbox.write("Database/Users/own.sql", define);
+    sandbox.write(
+        "Database/Sales/calls.sql",
+        "EXEC sp_addextendedproperty\nEXEC dbo.sp_rename\nEXEC Users.dbo.sp_rename\nEXEC sp_archive_orders\nGO\nCREATE TABLE dbo.Orders (Id int)",
+    );
+    let folders = ["database", "db", "sqlserver", "--database-from-folder"];
+    sandbox.ok(&folders, None);
+    // In Sales the name means the system procedure, in Users the one of the source.
+    assert_eq!(
+        gaps(),
+        ["Sales/calls.sql:4 not_found: Sales..sp_archive_orders"]
+    );
+    let refs = sandbox.ok(&["refs", "dbo.sp_rename"], None);
+    assert_eq!(refs.lines().count(), 1, "{refs}");
+    assert!(refs.trim_end().ends_with("\tSales/calls.sql:3"), "{refs}");
+}
+
 /// Both databases have the same names, and a SQL Server source can also be bound to the
 /// PostgreSQL one by mistake.
 #[test]
