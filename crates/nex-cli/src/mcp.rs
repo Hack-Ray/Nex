@@ -5,6 +5,7 @@ use nex_core::{
     error::{Error, Result},
     impact::published_impact,
     status::{status, State},
+    timing::step,
     workspace::Workspace,
 };
 use serde_json::{json, Map, Value};
@@ -130,7 +131,7 @@ fn call(workspace: &Workspace, name: &str, args: &Value) -> Result<Value> {
                 .snapshot
                 .as_ref()
                 .ok_or_else(|| Error::new("not_scanned", "run nex scan first"))?;
-            let graph = workspace.graph_at(snapshot.id)?;
+            let graph = step("graph", || workspace.graph_at(snapshot.id))?;
             if name == "nex_refs" {
                 possible = possible_users(workspace, &graph, args, depth)?;
             }
