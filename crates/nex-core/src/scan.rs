@@ -1021,6 +1021,7 @@ impl Scan<'_> {
                             self.edge(from, &object, "ALTERS", file, line);
                             Some(object)
                         }
+                        Found::System => outer.clone(),
                         Found::Missing(code, detail) => {
                             self.gap(from, code, detail, file, line);
                             outer.clone()
@@ -1081,6 +1082,7 @@ impl Scan<'_> {
                     self.edge(&object, owner(r.from), &r.kind, file, line);
                 }
                 Found::One(object) => self.edge(owner(r.from), &object, &r.kind, file, line),
+                Found::System => {}
                 // Once per caller, not for every use of a library that nobody scans.
                 Found::Missing("unknown_package", _) if !unknown.insert((r.from, &r.package)) => {}
                 Found::Missing(code, detail) => self.gap(owner(r.from), code, detail, file, line),
@@ -1115,7 +1117,7 @@ impl Scan<'_> {
                 let known = describe(self.config, object);
                 (others.len() == 1 || (is_default && schemas.is_empty())) && others.contains(&known)
             }
-            Found::Missing(..) => false,
+            Found::System | Found::Missing(..) => false,
         };
         if agrees(&first, &others, schemas) {
             return Ok(first);
@@ -1256,6 +1258,15 @@ impl Scan<'_> {
                 return ambiguous(listed(all));
             }
         }
+        // Only now, because a source can define a procedure with the same name. A call that
+        // names the database can mean that one even if its source is not bound.
+        let may_be_own = name.database.is_some()
+            && entries
+                .iter()
+                .any(|entry| name.allows_schema(rules, &entry.object.schema));
+        if name.is_system(rules) && !may_be_own {
+            return Ok((Found::System, Vec::new()));
+        }
         let known = |database| index.knows(source, rules, database);
         Ok(match name.database {
             Some(database) if !known(database) => unconfirmed(),
@@ -1269,6 +1280,8 @@ impl Scan<'_> {
 
 enum Found {
     One(Object),
+    /// A procedure of the database itself.
+    System,
     /// Finding code and detail.
     Missing(&'static str, String),
 }
@@ -1300,6 +1313,19 @@ impl<'a> Name<'a> {
             targets: &r.targets,
             arguments: r.arguments.as_ref(),
         }
+    }
+
+    /// System procedures can be called without a schema or in the default one.
+    fn is_system(&self, rules: &dyn DatabaseRules) -> bool {
+        self.targets.iter().any(|kind| kind == "procedure")
+            && self.allows_schema(rules, rules.default_schema())
+            && rules.is_system_procedure(&rules.normalize(self.name))
+    }
+
+    fn allows_schema(&self, rules: &dyn DatabaseRules, schema: &str) -> bool {
+        let schema = rules.normalize(schema);
+        let mut schemas = self.schemas.iter();
+        self.schemas.is_empty() || schemas.any(|s| rules.normalize(s) == schema)
     }
 
     fn shown(&self, kind: &str) -> String {

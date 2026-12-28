@@ -9,6 +9,12 @@ pub trait DatabaseRules {
     fn folds_case(&self) -> bool {
         self.normalize("A") == self.normalize("a")
     }
+
+    /// Whether the database itself has a procedure with this normalized name. A call of it
+    /// is no gap when no source defines one.
+    fn is_system_procedure(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 /// Snapshots do not keep rules, but names in PostgreSQL need more of them than others:

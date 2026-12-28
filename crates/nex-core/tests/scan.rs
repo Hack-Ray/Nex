@@ -26,6 +26,9 @@ impl DatabaseRules for FakeSql {
     fn normalize(&self, id: &str) -> String {
         id.to_lowercase()
     }
+    fn is_system_procedure(&self, name: &str) -> bool {
+        name == "sp_help"
+    }
 }
 
 impl SourceAnalyzer for FakeSql {
@@ -94,7 +97,7 @@ impl FakeSql {
                         uncertain: rest == ["?"],
                         from,
                         kind: (*edge).into(),
-                        targets: vec!["table".into(), "routine".into()],
+                        targets: vec!["table".into(), "routine".into(), "procedure".into()],
                         database: database.or(selected.clone()),
                         schemas: schema.into_iter().collect(),
                         name,
@@ -659,6 +662,88 @@ fn given_uncertain_reference_then_gap_only_if_the_object_exists() {
         ]
     );
     assert!(sandbox.graph().edges.is_empty());
+}
+
+#[test]
+fn given_a_system_procedure_then_gap_only_if_a_source_may_define_it() {
+    let sandbox = Sandbox::new();
+    sandbox.write("app/1.fsql", "define table orders");
+    sandbox.write(
+        "app/2.fsql",
+        "EXECUTES sp_help\nEXECUTES main.SP_HELP\nEXECUTES n/sp_help\nEXECUTES n/main.sp_help\nEXECUTES x.sp_help\nEXECUTES sp_helper",
+    );
+    let others = [
+        "local 2.fsql:5 not_found: x.sp_help",
+        "local 2.fsql:6 not_found: sp_helper",
+    ];
+    assert_eq!(gaps(&sandbox.scan(&registry())), others);
+    assert!(sandbox.graph().edges.is_empty());
+
+    // One in another schema can only be meant when the call names no schema.
+    sandbox.write("app/1.fsql", "define procedure y.sp_help");
+    assert_eq!(
+        gaps(&sandbox.scan(&registry())),
+        [
+            "local 2.fsql:1 ambiguous: sp_help may be local::y.sp_help",
+            "local 2.fsql:3 ambiguous: n..sp_help may be local::y.sp_help",
+            others[0],
+            others[1],
+        ]
+    );
+
+    sandbox.write("app/1.fsql", "define procedure sp_help");
+    let unconfirmed = "no source confirms that it is this database";
+    assert_eq!(
+        gaps(&sandbox.scan(&registry())),
+        [
+            format!("local 2.fsql:3 cross_database: n..sp_help; {unconfirmed}"),
+            format!("local 2.fsql:4 cross_database: n.main.sp_help; {unconfirmed}"),
+            others[0].into(),
+            others[1].into(),
+        ]
+    );
+    assert_eq!(
+        edges(&sandbox.graph()),
+        [
+            "2.fsql EXECUTES sp_help 2.fsql:1",
+            "2.fsql EXECUTES sp_help 2.fsql:2",
+        ]
+    );
+}
+
+#[test]
+fn given_a_system_procedure_in_an_unbound_source_then_a_call_with_its_database_is_a_gap() {
+    let sandbox = Sandbox::new();
+    sandbox.write("db/1.fsql", "use shop\ndefine procedure sp_help");
+    sandbox.write(
+        "app/1.fsql",
+        "EXECUTES shop/main.sp_help\nEXECUTES shop/sp_help\nEXECUTES shop/sp_helper\nEXECUTES main.sp_help",
+    );
+    sandbox.add("db", "db");
+    sandbox.add("db2", "db2");
+    sandbox.open().bind("local", "db2").unwrap();
+    let unconfirmed = "no source confirms that it is this database";
+    let unknown = format!("local 1.fsql:3 cross_database: shop..sp_helper; {unconfirmed}");
+    assert_eq!(
+        gaps(&sandbox.scan(&registry())),
+        [
+            format!("local 1.fsql:1 cross_database: shop.main.sp_help; {unconfirmed}"),
+            format!("local 1.fsql:2 cross_database: shop..sp_help; {unconfirmed}"),
+            unknown.clone(),
+        ]
+    );
+    assert!(sandbox.graph().edges.is_empty());
+
+    // The one of another schema or database is not meant.
+    sandbox.write(
+        "db/1.fsql",
+        "use shop\ndefine procedure x.sp_help\nuse audit\ndefine procedure sp_help",
+    );
+    sandbox.write(
+        "app/1.fsql",
+        "\n\nEXECUTES shop/sp_helper\nEXECUTES shop/main.sp_help",
+    );
+    assert_eq!(gaps(&sandbox.scan(&registry())), [unknown]);
 }
 
 #[test]
