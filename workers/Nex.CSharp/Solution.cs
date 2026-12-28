@@ -143,12 +143,19 @@ internal sealed partial class Solution
     {
         // Without a namespace nothing tells where the type would be.
         var missing = SqlCalls.Select(c => c.Type).Where(t => t.Contains('.')).Distinct()
-            .Where(t => Enumerable.Range(0, MaxArity + 1).All(n => u.Compilation.GetTypesByMetadataName(n == 0 ? t : $"{t}`{n}").IsEmpty));
+            .Where(t => !Prefixes(t).Any(p => Enumerable.Range(0, MaxArity + 1).Any(n => !u.Compilation.GetTypesByMetadataName(n == 0 ? p : $"{p}`{n}").IsEmpty)));
         // Projects never use each other in a circle here.
         var references = u.Compilation.References.Select(r => r is CompilationReference { Compilation: var other } && _byCompilation.TryGetValue(other, out var used)
             ? WithDeclared(used).ToMetadataReference(r.Properties.Aliases, r.Properties.EmbedInteropTypes) : r);
         return u.Compilation.WithReferences([.. references, .. missing.Select(t => _declaredTypes.GetOrAdd(t, Declare))]);
     })).Value;
+
+    /// <summary>`Shop.Outer.Sql` can also be a class inside of `Shop.Outer`. Then it is not missing.</summary>
+    private static IEnumerable<string> Prefixes(string type)
+    {
+        for (var end = type.Length; end > 0; end = type.LastIndexOf('.', end - 1))
+            yield return type[..end];
+    }
 
     /// <summary>The settings have no type arguments, so `Shop.Repository` is also `Shop.Repository&lt;T&gt;`.</summary>
     private const int MaxArity = 4;
