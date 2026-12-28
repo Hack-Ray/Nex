@@ -930,6 +930,18 @@ fn text_with_unknown_parts_keeps_the_names_that_are_written() {
         // These go on after a whole name.
         ("SELECT * FROM [dbo].[Orders]\u{fdd0} WHERE Total > 5 \u{fdd0}", &["1 - READS dbo.Orders"]),
         ("SELECT * FROM dbo.Orders WHERE 1 = 1\u{fdd0} ORDER BY Id\u{fdd0}", &["1 - READS dbo.Orders"]),
+        // An optional end after other values, which the parser blames on what is before it.
+        ("SELECT * FROM dbo.a WHERE Id = \u{fdd0} AND Status = 5 \u{fdd0}", &["1 - READS dbo.a"]),
+        ("UPDATE dbo.a SET x = \u{fdd0} WHERE y = 5 \u{fdd0}", &["1 - WRITES dbo.a"]),
+        ("DELETE FROM dbo.a WHERE x = \u{fdd0} AND n = '\u{fdd0}' AND y > 5 \u{fdd0} \u{fdd0}", &["1 - WRITES dbo.a"]),
+        ("INSERT dbo.a SELECT \u{fdd0}, x FROM dbo.b WHERE x = \u{fdd0} AND y = 5 \u{fdd0} ORDER BY \u{fdd0}", &["1 - READS dbo.b", "1 - WRITES dbo.a"]),
+        ("SELECT * FROM dbo.a WHERE x = 5 \u{fdd0}; SELECT TOP \u{fdd0} * FROM dbo.b WHERE x = \u{fdd0} AND y = 5 \u{fdd0}", &["1 - READS dbo.a", "1 - READS dbo.b"]),
+        // These parts say nothing about names elsewhere.
+        ("WITH a AS (SELECT * FROM b WHERE 1 = 1 \u{fdd0}) SELECT * FROM a, c", &["1 - READS b", "1 - READS c"]),
+        ("WITH a AS (\u{fdd0} SELECT * FROM b) SELECT * FROM a, c", &["1 - READS b", "1 - READS c"]),
+        ("WITH a AS (SELECT * FROM b \u{fdd0}), \u{fdd0} SELECT * FROM c", &["1 - ? parse_error: syntax error 46010; this SQL input is not analyzed"]),
+        ("UPDATE o SET x = '\u{fdd0}'", &["1 - WRITES o"]),
+        ("UPDATE o SET \u{fdd0} = 'x' WHERE i = \u{fdd0}", &["1 - WRITES o"]),
         // The current database is not the one of the source.
         ("USE \u{fdd0}; SELECT * FROM dbo.a", &["1 - ? unknown_database: the current database is unknown after a skipped batch with USE"]),
         // No form makes this valid.
