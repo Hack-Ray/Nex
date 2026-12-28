@@ -230,9 +230,20 @@ internal sealed partial class Commands
                     ParameterSyntax one => (one.Type, one.Ancestors().OfType<InvocationExpressionSyntax>().FirstOrDefault()?.Expression),
                     SingleVariableDesignationSyntax { Parent: DeclarationExpressionSyntax one } => (one.Type, one.Ancestors().OfType<InvocationExpressionSyntax>().FirstOrDefault()?.Expression),
                     SingleVariableDesignationSyntax { Parent: DeclarationPatternSyntax one } => (one.Type, null),
+                    // `var (helper, count) = Make()`, also in `foreach`.
+                    SingleVariableDesignationSyntax one => (null, one.Ancestors().Select(n => n switch
+                    {
+                        AssignmentExpressionSyntax all => all.Right,
+                        ForEachVariableStatementSyntax all => all.Expression,
+                        _ => null,
+                    }).FirstOrDefault(e => e is not null)),
+                    FromClauseSyntax one => (one.Type, one.Expression),
+                    LetClauseSyntax one => (null, one.Expression),
+                    JoinClauseSyntax one => (one.Type, one.InExpression),
                     _ => ((TypeSyntax?)null, (ExpressionSyntax?)null),
                 };
-                if (In(named) is { } found)
+                // `Make(out var helper)` and `Use(helper => ...)` get it from a parameter.
+                if ((In(named) ?? In((reference.GetSyntax() as MethodDeclarationSyntax)?.ParameterList)) is { } found)
                     return found;
                 if (named is null or { IsVar: true } && source is not null && Origin(source, type, steps + 1) is { } earlier)
                     return earlier;

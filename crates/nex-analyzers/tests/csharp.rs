@@ -2151,7 +2151,7 @@ fn declared_names_count_where_they_are_written() {
     let calls = [declare("Shop.Data.DbHelper", &["RunSql"], 0)];
     let run = "RunSql(\"SELECT 1\");";
     let member = |using: &str| {
-        format!("{using} class Session {{ public DbHelper Field, Other; public DbHelper Property {{ get; set; }} public static DbHelper Make() => null; }} class Base : DbHelper {{ protected DbHelper Own; }} interface IBase : DbHelper {{ }}")
+        format!("{using} class Session {{ public DbHelper Field, Other; public DbHelper Property {{ get; set; }} public static DbHelper Make() => null; public static (DbHelper, int) Pair() => default; public static System.Collections.Generic.List<(DbHelper, int)> Pairs() => null; public static System.Collections.Generic.List<DbHelper> All() => null; public static void Out(out DbHelper h) => h = null; public static System.Func<DbHelper> Lazy() => null; }} class Base : DbHelper {{ protected DbHelper Own; }} interface IBase : DbHelper {{ }}")
     };
     let bodies = [
         format!("new Session().Field.{run}"),
@@ -2161,6 +2161,14 @@ fn declared_names_count_where_they_are_written() {
         format!("var h = Session.Make(); h.{run}"),
         format!("var s = new Session(); var h = s.Other; h.{run}"),
         format!("Base b = null; b.{run}"),
+        format!("var (h, n) = Session.Pair(); h.{run}"),
+        format!("foreach (var (h, n) in Session.Pairs()) h.{run}"),
+        format!("var all = from h in Session.All() select h.{run}"),
+        format!("var all = from n in new[] {{ 1 }} let h = Session.Make() select h.{run}"),
+        format!("var all = from n in new[] {{ 1 }} join h in Session.All() on n equals 1 select h.{run}"),
+        format!("Session.All().ForEach(h => h.{});", run.trim_end_matches(';')),
+        format!("Session.Out(out var h); h.{run}"),
+        format!("Session.Lazy()().{run}"),
         format!("IBase b = null; b.{run}"),
         format!("void F<T>(T b) where T : Base {{ b.{run} }}"),
     ];
@@ -2174,7 +2182,7 @@ fn declared_names_count_where_they_are_written() {
     for (i, (own, other, body, _)) in cases.iter().enumerate() {
         files.push((
             format!("s{i}/A.cs"),
-            format!("{own} class A {{ void M() {{\n{body}\n}} }}"),
+            format!("using System.Linq; {own} class A {{ void M() {{\n{body}\n}} }}"),
         ));
         files.push((format!("s{i}/Session.cs"), member(other)));
         files.push((format!("s{i}/Shop.csproj"), SHOP.1.to_owned()));
