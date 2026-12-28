@@ -162,7 +162,7 @@ impl GapFilter<'_> {
             gaps = in_file(graph, config, file, gaps)?;
         }
         if let Some(code) = self.code {
-            let codes: BTreeSet<_> = graph.gaps.iter().map(|gap| code_of(gap)).collect();
+            let codes: BTreeSet<_> = graph.gaps.iter().map(code_of).collect();
             if !codes.contains(code) {
                 let known: Vec<_> = codes.into_iter().collect();
                 let message = format!(
