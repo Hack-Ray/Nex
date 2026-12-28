@@ -472,6 +472,39 @@ fn parameters_of_other_drivers_are_reported() {
 
 #[test]
 #[ignore = "needs the .NET worker"]
+fn a_script_starts_in_the_given_database_until_it_names_another_one() {
+    let unit = |text: &str| Unit {
+        file: "Sales/sample.sql".into(),
+        text: text.into(),
+        database: Some("Sales".into()),
+        ..Unit::default()
+    };
+    let units = [
+        unit("CREATE TABLE dbo.Orders (i int)\nGO\nSELECT * FROM Users.dbo.Account\nGO\nUSE Archive\nGO\nSELECT * FROM dbo.Orders"),
+        unit("SELECT * FROM dbo.Orders\nGO\nUSE $(Other)\nGO\nSELECT * FROM dbo.Orders"),
+    ];
+    let results = worker().analyze(&units).unwrap();
+    assert_eq!(
+        describe(&results[0]),
+        [
+            "1 define table Sales/dbo.Orders",
+            "3 - READS Users/dbo.Account",
+            "7 - READS Archive/dbo.Orders",
+        ]
+    );
+    // A database that cannot be read is unknown. It is not the first one again.
+    assert_eq!(
+        describe(&results[1]),
+        [
+            "1 - READS Sales/dbo.Orders",
+            "3 - ? parse_error: syntax error 46010; this part is not analyzed",
+            "5 - ? unknown_database: the current database is unknown after a skipped batch with USE",
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
 fn empty_parts_of_names_are_left_out() {
     expect(&[
         (

@@ -454,7 +454,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "nex-analyzers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nex-core",
  "pg_query",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "nex-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nex-analyzers",
  "nex-core",
@@ -479,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "nex-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nex-store",
  "rusqlite",
@@ -491,7 +491,7 @@ dependencies = [
 
 [[package]]
 name = "nex-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rusqlite",
 ]

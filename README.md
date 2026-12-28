@@ -39,7 +39,7 @@ db  /work/Database  [external]
 | `nex relocate <來源> <新路徑>` | 資料夾搬移後更新路徑，保留 ID 與綁定 |
 | `nex remove <來源>` | 移除設定與相關綁定，不刪除來源的檔案 |
 | `nex bind <來源> <資料庫來源>` | 指定來源使用的資料庫。每個來源一個，再次執行會改用新的資料庫 |
-| `nex database <來源> <種類>` | 指定來源的 `.sql` 是 `sqlserver`（預設）或 `postgresql` |
+| `nex database <來源> <種類>` | 指定來源的 `.sql` 是 `sqlserver`（預設）或 `postgresql`。SQL Server 可加 `--database-from-folder`，見[資料夾名稱](#sql-server-腳本) |
 | `nex doctor` | 檢查遺失或重複的路徑與損壞的綁定，並提示修正指令。不修改設定，有問題時結束碼不是 0 |
 
 - **外部路徑** 位於工作區以外的資料夾需要核准。在終端機執行會詢問，預設為否。腳本或 `--json` 不會等待輸入，請確認路徑後加上 `--allow-external`。
@@ -100,6 +100,7 @@ Unconfirmed:
 - **內建程序** `sp_addextendedproperty`、`sp_xml_preparedocument` 等系統程序在來源中找不到時不列為缺口，未帶 schema、`dbo.`、`sys.`、`Demo..` 與 `Demo.dbo.` 的寫法都適用。判斷依據是 Microsoft 文件中的[名稱清單](crates/nex-analyzers/src/sqlserver/procedures.txt)，不是 `sp_` 開頭，因此找不到的 `dbo.sp_archive_orders` 仍列為 `not_found`。來源中有同名程序時照常建立關係，寫明 `sys.` 時除外。以文字傳入的物件名稱（例如 `sp_rename N'dbo.Orders'`）不分析。會執行傳入文字的程序仍列為缺口：`sp_executesql` 等列為 `dynamic_sql`，`sp_add_jobstep`、`sp_send_dbmail`、`sp_execute_remote`、`sp_execute_external_script` 與 `xp_cmdshell` 等依一般名稱處理。
 - **範圍** 腳本中的名稱只在該來源與它綁定的資料庫中尋找。沒寫 schema 時，預存程序先找自己的 schema 再找 `dbo`，其他地方只接受唯一且位於 `dbo` 的物件。
 - **資料庫名稱** `Demo.dbo.Orders` 只對應以 `USE Demo` 或 `CREATE TABLE Demo.dbo.Orders` 等寫法確認建立在 `Demo` 的物件，否則列為缺口。同一來源的物件最好全部都寫同一個 `USE`，或全部不寫，兩者都視為同一個資料庫。寫法混合或有多個資料庫時，同名物件會分開記錄。沒寫資料庫的引用只對應同樣沒寫資料庫的物件，其他資料庫也有同名物件時列為缺口。
+- **資料夾名稱** 腳本依 `資料庫/schema/…` 分資料夾而沒有寫 `USE` 時，用 `nex add ../Database --as db --database-from-folder` 加入，已加入的來源用 `nex database db sqlserver --database-from-folder`。來源的第一層資料夾名稱就是其中 `.sql` 檔案的資料庫，腳本中的 `USE` 與完整名稱優先，直接放在來源根目錄的檔案維持原本行為。預設關閉，因為第一層也可能是 `Tables`、`Procs` 之類的分類。再執行一次 `nex database db sqlserver` 但不加選項就會關閉。來源因此有多個資料庫時，程式與根目錄腳本中沒寫資料庫的名稱（例如 `dbo.Orders`）無法確認屬於哪一個，會列為 `ambiguous` 並附上候選，寫成 `Sales.dbo.Orders` 才會建立關係。改變後請重新掃描。`nex impact` 與改變前的快照比較時，原本混在一起的同名物件會列為刪除與新增。開啟後 `.nex/config.toml` 會多一個 `database_from_folder` 欄位，不認識它的舊版會停止並回報設定無效。
 - **略過** 不讀取 `.git`、`.nex`、`.xscanner`、`bin`、`obj` 與 `node_modules`，也不跟隨連結。各種語言都一樣，因此放在 `bin` 的 Python 檔案也不分析。來源包含另一個來源時，每個檔案只分析一次。
 - **檔案** 支援 UTF-8，以及有 BOM 的 UTF-16。其他編碼與超過 32 MiB 的檔案會列為缺口。
 - **失敗** 來源遺失、設定損壞、worker 中斷，或 worker 的檔案在掃描中遺失、損壞或被更換時不發布，上一份快照仍可查詢。`.nex/index.db` 損壞時會另建新的索引，舊檔改名為 `index.db.damaged`，原有快照無法再用。無法判斷是否損壞時會停止並提示處理方式。索引被鎖定、磁碟已滿或權限不足不算損壞，排除後再掃描即可。沒有設定也找不到 worker 時仍會發布，該語言的檔案全部列為缺口。`NEX_SQL_WORKER` 或 `NEX_CSHARP_WORKER` 指向不存在的檔案時直接失敗。
@@ -145,7 +146,7 @@ Unconfirmed:
 - **psql 與 pg_dump** 可以直接分析 `pg_dump` 的輸出，`COPY … FROM stdin` 的資料會略過。`\copy` 視為讀寫，`\connect` 之後的物件屬於該資料庫，`\i` 列為 `included_file`，被引入的檔案若在來源內會單獨分析。用 `:name` 變數組成的物件名稱列為 `dynamic_sql`。`\if` 的每個分支都分析。
 - **與 SQL Server 並存** 不同種類的物件不會互相對應，即使名稱相同或綁定錯誤。C# 中 Npgsql 執行的 SQL 目前列為 `unknown_database_kind`。Python 的 SQL 見 [Python 程式](#python-程式)。
 - **改變種類** 該來源的檔案會重新分析。`nex impact` 列出 `database_kind_changed`，不把原有物件當作刪除。
-- **舊版 nex** 指定 `postgresql` 後，`.nex/config.toml` 會多一個 `database_kind` 欄位。不認識它的舊版會停止並回報設定無效，不會改寫檔案。只用 SQL Server 時檔案內容與以前相同。
+- **舊版 nex** 指定 `postgresql` 後，`.nex/config.toml` 會多一個 `database_kind` 欄位。不認識它的舊版會停止並回報設定無效，不會改寫檔案。只用 SQL Server 且沒有開啟 `--database-from-folder` 時，檔案內容與以前相同。
 - **未涵蓋** 以下目前不分析，也不會列為缺口：序列（`nextval`、`OWNED BY`）、型別與 domain 的使用、`%ROWTYPE`、權限、`COMMENT`、`LOCK`、`ALTER ROLE`、`ALTER DATABASE` 或 `ALTER SYSTEM` 設定的 `search_path`、不加括號的欄位式函式呼叫（`row.func`）、自訂運算子與運算子類別背後的函式、文字中的物件名稱（`'orders'::regclass`、`to_regclass`、`pg_get_serial_sequence`）、PL/pgSQL 的 `INTO` 與 `FETCH` 目標註標中的函式、函式外的 `DROP`、函式內資料表與 View 以外的 `DROP`、publication 的 `FOR ALL TABLES` 與 `TABLES IN SCHEMA`，以及 `search_path` 把 `pg_temp` 放在最後的情形，此時同名的資料表其實優先於暫存表。索引、RLS 與 `CREATE STATISTICS` 的運算式只列出呼叫的函式，並算在檔案上。觸發程序用 `REFERENCING` 命名的資料表只有和函式寫在同一個檔案時才能排除。
 
 #### C# 專案

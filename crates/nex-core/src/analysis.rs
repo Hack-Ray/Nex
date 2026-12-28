@@ -90,6 +90,8 @@ pub struct Unit {
     /// How parameters are written, for example `@name`, `:name`, `%s` or `?`.
     /// Empty when the text has none.
     pub parameters: String,
+    /// The database that the text starts in, when the settings tell it.
+    pub database: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

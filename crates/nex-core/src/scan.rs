@@ -335,7 +335,11 @@ pub(crate) fn source_version(
     SourceVersion {
         id: id.to_owned(),
         alias: config.name(id).to_owned(),
-        location: location(root, config.database_kind(id)),
+        location: location(
+            root,
+            config.database_kind(id),
+            config.database_from_folder(id),
+        ),
         database: config.database_of(id).map(str::to_owned),
         repository: revision.repository.to_owned(),
         commit: revision.commit,
@@ -343,12 +347,15 @@ pub(crate) fn source_version(
     }
 }
 
-/// Where the files are and, unless it is the usual one, for which kind of database.
-fn location(root: &Path, kind: &str) -> String {
+/// Where the files are and, unless they are the usual ones, their database settings.
+fn location(root: &Path, kind: &str, from_folder: bool) -> String {
     let path = root.as_os_str().as_encoded_bytes();
     let mut location = Fingerprint::new("location").with(path);
     if kind != DEFAULT_KIND {
         location.add(kind);
+    }
+    if from_folder {
+        location.add("database_from_folder");
     }
     location.finish()
 }
@@ -603,7 +610,11 @@ impl Scan<'_> {
             index: position,
             embedded: None,
         };
+        let names_database =
+            analyzer.database().is_some() && self.config.database_from_folder(source);
+        let folder = entry.file.split_once('/').filter(|_| names_database);
         let mut unit = Unit {
+            database: folder.map(|(folder, _)| folder.to_owned()),
             file: entry.file,
             text,
             ..Unit::default()
@@ -654,6 +665,9 @@ impl Scan<'_> {
     fn unit_key(&self, index: usize, unit: &Unit, text: &String) -> Option<String> {
         let mut key = self.key(index)?;
         key.add_all([&unit.file, &unit.parameters, text]);
+        if let Some(database) = &unit.database {
+            key.add(database);
+        }
         Some(key.finish())
     }
 

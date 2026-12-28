@@ -5,4 +5,4 @@ resolver = "2"
 # The version of nex and its workers. A release changes this line, and
 # `cargo check --workspace` then updates Cargo.lock. Commit both, or builds with --locked fail.
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
