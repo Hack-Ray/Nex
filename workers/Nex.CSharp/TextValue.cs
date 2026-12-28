@@ -227,12 +227,10 @@ internal sealed class TextValue
             List<Part> One(string text) => [new Part(text, line, false)];
             List<Part>? Next(ExpressionSyntax inner) => Read(inner, model, depth + 1);
 
+            if (Inner(expression, model) is { } same)
+                return Next(same);
             switch (expression)
             {
-                case ParenthesizedExpressionSyntax inner:
-                    return Next(inner.Expression);
-                case PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression } sure:
-                    return Next(sure.Operand);
                 case LiteralExpressionSyntax { Token: var token } when token.Value is string:
                     return [LiteralPart(token, token.ValueText, file)];
                 case InterpolatedStringExpressionSyntax interpolated:
@@ -299,6 +297,27 @@ internal sealed class TextValue
             }
             return all;
         }
+    }
+
+    /// <summary>What has the same value as the expression: `(s)`, `s!`, `(string)s` or `s as string` of a text.</summary>
+    public static ExpressionSyntax? Inner(ExpressionSyntax expression, SemanticModel model)
+    {
+        switch (expression)
+        {
+            case ParenthesizedExpressionSyntax inner:
+                return inner.Expression;
+            case PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression } sure:
+                return sure.Operand;
+        }
+        var cast = expression switch
+        {
+            CastExpressionSyntax to => to.Expression,
+            BinaryExpressionSyntax { RawKind: (int)SyntaxKind.AsExpression } to => to.Left,
+            _ => null,
+        };
+        // Another type can have a conversion that makes a new text.
+        return cast is not null && model.GetTypeInfo(expression).Type?.SpecialType == SpecialType.System_String
+            && model.GetTypeInfo(cast).Type?.SpecialType == SpecialType.System_String ? cast : null;
     }
 
     /// <summary>Its constant is a number, but a text gets its name.</summary>
@@ -371,6 +390,7 @@ internal sealed class TextValue
             {
                 case MemberAccessExpressionSyntax access when access.Name == node:
                 case ParenthesizedExpressionSyntax:
+                case PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression }:
                 case TupleExpressionSyntax:
                     node = node.Parent;
                     continue;

@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -421,9 +422,23 @@ internal sealed partial class Commands(Solution solution, SourceFile file, FileR
         return true;
     }
 
-    private bool IsSql(ExpressionSyntax expression) => TextValue.Of(expression, model, file, solution) is { } value
-        ? SqlText.Is(value.Text)
-        : _flow.Of(expression).All.Any(t => SqlText.Is(t.Text));
+    private bool IsSql(ExpressionSyntax expression)
+    {
+        // `"SELECT ...".Replace(...)` still is SQL.
+        while (TextValue.Inner(expression, model) is { } same || IsChangedText(expression, out same))
+            expression = same;
+        return TextValue.Of(expression, model, file, solution) is { } value
+            ? SqlText.Is(value.Text)
+            : _flow.Of(expression).All.Any(t => SqlText.Is(t.Text));
+    }
+
+    private bool IsChangedText(ExpressionSyntax expression, [NotNullWhen(true)] out ExpressionSyntax? text)
+    {
+        text = expression is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax access }
+            && model.GetSymbolInfo(expression).Symbol is IMethodSymbol { IsStatic: false, ReturnType.SpecialType: SpecialType.System_String, ContainingType.SpecialType: SpecialType.System_String }
+            ? access.Expression : null;
+        return text is not null;
+    }
 
     private void Unsupported(string name, int? owner, int line) =>
         result.Report(owner, "unsupported_database_call", $"{name} runs SQL in code that is not analyzed", line);

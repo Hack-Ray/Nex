@@ -12,6 +12,8 @@ internal static partial class SqlText
     private const string Part = @"(?>\[[^\]]+\]|""[^""]+""|[\w@#$\uFDD0]+)";
     private const string Name = "(?>" + Part + @"(?: ?\.{1,3} ?" + Part + ")*)";
     private const string Top = @"(?:top ?(?:\([^)]*\)|\d+|\uFDD0) ?(?:percent )?)?";
+    /// <summary>`UPDATE Orders AS o SET`. The words are for sentences such as `Update files and set x = 1`.</summary>
+    private const string Alias = @"(?:(?:as )?(?!(?:with|and|or|to|then) )" + Part + " )?";
     private const string Kinds = "(?:table|proc|procedure|function|trigger|(?:columnstore )?index|schema|synonym|type|sequence)";
     private const string Lists = @"(?: ?(?:with ?)?\([^)]*\)){0,2}";
     private const string Switches = "(?:nocount|xact_abort|quoted_identifier|ansi_nulls|ansi_padding|ansi_warnings|arithabort|concat_null_yields_null|identity_insert " + Name + ")";
@@ -46,13 +48,14 @@ internal static partial class SqlText
         + @"select\b ?(?:.*?\bfrom\b ?(?:\(|" + Part + @")|(?:distinct )?" + Top + @"(?:[\d@*'(-]|(?:case|null)\b|next value for\b|" + Name + @"\())"
         + @"|insert " + Top + @"(?:into )?" + Name + Lists + @" ?(?:output\b.*?)?(?:values ?[(\uFDD0]|\(? ?select\b|exec\b|execute\b|default values\b)"
         + @"|insert into " + Name + Lists + @" ?\uFDD0"
-        + @"|update " + Top + Name + @" (?:with ?\([^)]*\) ?)?set (?:[^=]*=|\uFDD0)"
+        + @"|update " + Top + Name + " " + Alias + @"(?:with ?\([^)]*\) ?)?set (?:[^=]*=|\uFDD0)"
         + @"|delete " + Top + @"(?:from\b ?" + Name + @"|" + Name + @" (?:with ?\([^)]*\) ?)?(?:from|where)\b ?" + Part + @")"
         + @"|merge " + Top + @"(?:into )?" + Name + @"(?>.*?\busing\b).*?\bon\b"
         + @"|with xmlnamespaces ?\("
-        + @"|with " + Part + @" ?(?:\([^)]*\) ?)?as ?\("
-        + @"|exec(?:ute)?\b ?(?:\(|" + Name + @"(?! ?:(?!\w)))"
-        + @"|(?:create|alter|create or alter|drop) (?:(?:unique|clustered|nonclustered) )*" + Kinds + @" (?:if exists )?" + Name
+        + @"|with (?:recursive )?" + Part + @" ?(?:\([^)]*\) ?)?as ?\("
+        + @"|exec(?:ute)?\b ?(?:\(|" + Name + @"(?!:(?!\w)| :(?![\w\uFDD0])))"
+        + @"|call " + Name + @"\("
+        + @"|(?:create|alter|create or alter|drop) (?:(?:unique|clustered|nonclustered|temp|temporary) )*" + Kinds + @" (?:if exists )?" + Name
         + @"|(?:create|alter|create or alter) view " + Name + @" ?(?:\([^)]*\) ?)?(?:with|as)\b"
         + @"|drop view (?:if exists )?" + Name
         + @"|truncate table " + Name

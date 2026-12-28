@@ -2168,6 +2168,19 @@ new SqlCommand(p, c);",
             "var s = \"SELECT 1\"; string.Concat(s += \", 2\", new SqlCommand(s, c));",
             &["3 sqlserver \"SELECT 1, 2\" [3]"],
         ),
+        // The same text in another form.
+        (
+            "string s = \"SELECT 1\"; new SqlCommand(s!, c); new SqlCommand((string)s, c); new SqlCommand(s as string, c);",
+            &["3 sqlserver \"SELECT 1\" [3]", "3 sqlserver \"SELECT 1\" [3]", "3 sqlserver \"SELECT 1\" [3]"],
+        ),
+        (
+            "string s = \"SELECT 1\"; s += \", 2\"; new SqlCommand(s!, c); new SqlCommand((string)s, c);",
+            &["3 sqlserver \"SELECT 1, 2\" [3]", "3 sqlserver \"SELECT 1, 2\" [3]"],
+        ),
+        (
+            "object o = p; new SqlCommand(\"SELECT 1 \" + (string)o, c);",
+            &[&three, "3 sqlserver \"SELECT 1 ?\" [3]"],
+        ),
         // A number brings no clause, also as text. A format can.
         (
             "int n = p.Length; long? m = n; new SqlCommand(\"UPDATE a SET x = @x\" + n + \" WHERE i = @i\" + m + n.ToString(), c);",
@@ -2452,6 +2465,12 @@ fn sql_for_a_method_that_is_not_here_is_a_gap() {
         "USE Shop\\nDELETE FROM Orders",
         "EXEC dbo.SaveOrder :id, :name",
         "Select count(1) from Orders",
+        "WITH RECURSIVE c AS (SELECT 1 x) SELECT x FROM c",
+        "CALL save_order(1)",
+        "CREATE TEMP TABLE t (id int)",
+        "CREATE TEMPORARY TABLE t (id int)",
+        "UPDATE orders AS o SET x = 1 WHERE o.id = 1",
+        "UPDATE orders o SET x = 1 WHERE o.id = 1",
     ];
     let text = [
         "Select a file",
@@ -2471,6 +2490,12 @@ fn sql_for_a_method_that_is_not_here_is_a_gap() {
         "Drop table failed",
         "Execute failed",
         "Execute failed: System.Exception",
+        "Execute failed:",
+        "Call me later",
+        "Call me(later)",
+        "Create temp table failed",
+        "With recursive calls (as before)",
+        "Update files and set x = 1",
         "While 5 files remain",
         "If (needed) select more",
         "Declare your cursor",
@@ -2526,6 +2551,27 @@ fn sql_for_a_method_that_is_not_here_is_a_gap() {
         ("Lib.Run(\"Update failed \" + p);".into(), false),
         ("Lib.Run(\"Insert failed, values \" + p);".into(), false),
         ("Lib.Run(p);".into(), false),
+        ("Lib.Run(\"EXEC dbo.SaveOrder :\" + p);".into(), true),
+        ("Lib.Run(\"Execute failed:\" + p);".into(), false),
+        ("Lib.Run(\"Execute failed: \" + p);".into(), false),
+        (
+            format!("Lib.Run(\"{one}\".Replace(\"1\", p).Trim());"),
+            true,
+        ),
+        (
+            format!("var s = \"{one}\"; s += p; Lib.Run(s.Replace(\"1\", p));"),
+            true,
+        ),
+        (format!("Lib.Run(p.Replace(\"1\", \"{one}\"));"), false),
+        (format!("var s = \"{one}\"; Lib.Run((string)s);"), true),
+        (format!("var s = \"{one}\"; Lib.Run(s!);"), true),
+        (format!("var s = \"{one}\"; Lib.Run((s as string)!);"), true),
+        (
+            format!("var s = \"{one}\"; s += p; Lib.Run((string)s!);"),
+            true,
+        ),
+        // The conversion can make any text.
+        (format!("Lib.Run((string)new Text(\"{one}\"));"), false),
         (format!("System.Console.WriteLine(\"{one}\");"), false),
         (format!("string.Format(\"{one} {{0}}\", p).Trim();"), false),
         (
@@ -2544,7 +2590,7 @@ fn sql_for_a_method_that_is_not_here_is_a_gap() {
     let code = |body: &str| {
         with_connection(body).replace(
             "SqlConnection c;",
-            "SqlConnection c; void Own(string s, int i = 0) { }",
+            "SqlConnection c; class Text { public Text(string s) { } public static explicit operator string(Text t) => null; } void Own(string s, int i = 0) { }",
         )
     };
     let code: Vec<_> = cases.iter().map(|(body, _)| code(body)).collect();

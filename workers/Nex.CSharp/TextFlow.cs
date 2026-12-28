@@ -83,12 +83,10 @@ internal sealed class TextFlow(Solution solution, SourceFile file, SemanticModel
         Texts Next(ExpressionSyntax inner) => Read(inner, whole, state, depth + 1);
         Texts Join(IEnumerable<Texts> parts) => parts.Aggregate(Texts.Of(TextValue.Of("", line)), (all, part) => all.Then(part));
 
+        if (TextValue.Inner(expression, model) is { } same)
+            return Next(same);
         switch (expression)
         {
-            case ParenthesizedExpressionSyntax inner:
-                return Next(inner.Expression);
-            case PostfixUnaryExpressionSyntax { RawKind: (int)SyntaxKind.SuppressNullableWarningExpression } sure:
-                return Next(sure.Operand);
             case LiteralExpressionSyntax { Token: { Value: string } token }:
                 return Texts.Of(TextValue.Literal(token, token.ValueText, file));
             case InterpolatedStringExpressionSyntax interpolated:
