@@ -34,7 +34,11 @@ internal sealed partial class Commands
                 isExplained = true;
                 continue;
             }
-            var types = forms.OfType<IParameterSymbol>().Select(TypeOfOne).Append(model.GetTypeInfo(text).Type).ToList();
+            var argumentType = model.GetTypeInfo(text);
+            var types = forms.OfType<IParameterSymbol>().Select(TypeOfOne).ToList();
+            // A value type can supply the SQL through an implicit conversion to string.
+            if (argumentType.ConvertedType?.SpecialType != SpecialType.System_String)
+                types.Add(argumentType.Type);
             // The text of a command is found where the command gets it.
             var isCommand = types.Exists(IsCommand);
             if (!isCommand && types.Exists(IsNoText))
@@ -88,7 +92,7 @@ internal sealed partial class Commands
     /// <summary>For example the connection that another form of the method gets first.</summary>
     private static bool IsNoText(ITypeSymbol? type) => type is not null
         && (Is(type, "Connection") || Is(type, "Transaction") || type.TypeKind == TypeKind.Delegate
-            || (type.IsValueType && !type.Name.EndsWith("InterpolatedStringHandler", StringComparison.Ordinal)));
+            || (type.IsValueType && NotNull(type).TypeKind != TypeKind.Error && !type.Name.EndsWith("InterpolatedStringHandler", StringComparison.Ordinal)));
 
     // ---- Types ---------------------------------------------------------------------------
 
@@ -104,11 +108,14 @@ internal sealed partial class Commands
         var users = receiver is null ? Around() : model.GetTypeInfo(receiver).Type is { } known ? [NotNull(known)] : [];
         if (methods.Count > 0)
             return methods.TrueForAll(m => IsOf(declared, m, users, node));
-        if (users.SelectMany(u => Bases(u).Concat(u.AllInterfaces)).Any(t => IsNamed(t, declared, node)))
+        var receiverAt = receiver is null ? node : model.GetSymbolInfo(receiver).Symbol?.DeclaringSyntaxReferences
+            .FirstOrDefault()?.GetSyntax() ?? receiver;
+        if (users.Any(user => IsNamedInHierarchy(user, declared, receiverAt)))
             return true;
         return receiver is null
-            ? _scope.Value.Statics.Any(type => IsWritten(type, declared, node))
-            : IsUnknownName(receiver) && IsWritten(WithoutAlias(receiver), declared, node);
+            ? ScopeUsings(node).Any(u => u.Alias is null && u.StaticKeyword != default
+                && IsWritten(u.NamespaceOrType.ToString(), declared, u))
+            : IsUnknownName(receiver) && IsWritten(WithoutAlias(receiver), declared, receiver);
     }
 
     private bool IsOf(string declared, IMethodSymbol method, IEnumerable<ITypeSymbol> users, SyntaxNode at)
@@ -128,6 +135,25 @@ internal sealed partial class Commands
         var owner = method.ContainingType.OriginalDefinition;
         return method.ReducedFrom is null && users.Any(user => Bases(user).Any(t => SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner))
             && Bases(user).TakeWhile(t => !SymbolEqualityComparer.Default.Equals(t.OriginalDefinition, owner)).Any(t => IsNamed(t, declared, at)));
+    }
+
+    private bool IsNamedInHierarchy(ITypeSymbol type, string declared, SyntaxNode at)
+    {
+        var derived = type;
+        foreach (var one in Bases(type))
+        {
+            var baseSites = one.TypeKind == TypeKind.Error && !SymbolEqualityComparer.Default.Equals(one, type)
+                ? derived.DeclaringSyntaxReferences.Select(r => r.GetSyntax()).OfType<TypeDeclarationSyntax>()
+                    .SelectMany(d => d.BaseList?.Types ?? default)
+                    .Where(b => SymbolEqualityComparer.Default.Equals(
+                        model.Compilation.GetSemanticModel(b.SyntaxTree).GetTypeInfo(b.Type).Type, one))
+                    .Select(b => (SyntaxNode)b.Type).ToList()
+                : [];
+            if (baseSites.Count == 0 ? IsNamed(one, declared, at) : baseSites.Any(site => IsNamed(one, declared, site)))
+                return true;
+            derived = one;
+        }
+        return type.AllInterfaces.Any(i => IsNamed(i, declared, at));
     }
 
     private static IEnumerable<ITypeSymbol> Bases(ITypeSymbol type)
@@ -168,8 +194,11 @@ internal sealed partial class Commands
         if (isWhole || !declared.EndsWith("." + written, StringComparison.Ordinal))
             return false;
         var space = declared[..^(written.Length + 1)];
-        return _scope.Value.Namespaces.Contains(space) || at.Ancestors().OfType<BaseNamespaceDeclarationSyntax>()
-            .Any(n => model.GetDeclaredSymbol(n)?.ToDisplayString() is { } around && (around == space || around.StartsWith(space + ".", StringComparison.Ordinal)));
+        return ScopeUsings(at).Any(u => u.Alias is null && u.StaticKeyword == default
+                && u.NamespaceOrType.ToString().Replace("global::", "") == space)
+            || at.Ancestors().OfType<BaseNamespaceDeclarationSyntax>()
+                .Any(n => model.Compilation.GetSemanticModel(n.SyntaxTree).GetDeclaredSymbol(n)?.ToDisplayString() is { } around
+                    && (around == space || around.StartsWith(space + ".", StringComparison.Ordinal)));
     }
 
     /// <summary>`Shop.Repository&lt;int&gt;` becomes `Shop.Repository`.</summary>
@@ -186,13 +215,18 @@ internal sealed partial class Commands
     }
 
     /// <summary>A name such as `Data.DbHelper` that starts with nothing that has a value.</summary>
-    private bool IsUnknownName(ExpressionSyntax expression) => expression switch
-    {
-        MemberAccessExpressionSyntax access => IsUnknownName(access.Expression),
-        AliasQualifiedNameSyntax => true,
-        SimpleNameSyntax => model.GetSymbolInfo(expression).Symbol is null or INamespaceOrTypeSymbol,
-        _ => false,
-    };
+    private bool IsUnknownName(ExpressionSyntax expression) =>
+        model.GetSymbolInfo(expression).Symbol switch
+        {
+            ITypeSymbol { TypeKind: not TypeKind.Error } => false,
+            not (null or INamespaceOrTypeSymbol) => false,
+            _ => expression switch
+            {
+                MemberAccessExpressionSyntax access => IsUnknownName(access.Expression),
+                AliasQualifiedNameSyntax or SimpleNameSyntax => true,
+                _ => false,
+            },
+        };
 
     /// <summary>`D.DbHelper` after `using D = Shop.Data` is `Shop.Data.DbHelper`.</summary>
     private string WithoutAlias(ExpressionSyntax receiver)
@@ -207,18 +241,20 @@ internal sealed partial class Commands
             CompilationUnitSyntax file => (file.Usings, Start: "global::"),
             _ => default,
         }).SelectMany(u => u.Usings.Select(one => (Using: one, u.Start)));
-        var shared = _scope.Value.Shared.Select(one => (Using: one, Start: "global::"));
+        var shared = _globalUsings.Value.Select(one => (Using: one, Start: "global::"));
         var (found, start) = own.Concat(shared).FirstOrDefault(u => u.Using.Alias?.Name.Identifier.ValueText == first);
         return found is null ? written : start + found.NamespaceOrType.ToString().Replace("global::", "") + written[first.Length..].Replace("::", ".");
     }
 
-    /// <summary>What `using` makes available in this file, also from other files of the project.</summary>
-    private readonly Lazy<(HashSet<string> Namespaces, List<string> Statics, List<UsingDirectiveSyntax> Shared)> _scope = new(() =>
-    {
-        var own = model.SyntaxTree.GetRoot().DescendantNodes(n => n is CompilationUnitSyntax or BaseNamespaceDeclarationSyntax).OfType<UsingDirectiveSyntax>();
-        var shared = model.Compilation.SyntaxTrees.Where(t => t != model.SyntaxTree)
-            .SelectMany(t => t.GetCompilationUnitRoot().Usings.Where(u => u.GlobalKeyword != default)).ToList();
-        var all = own.Concat(shared).Where(u => u.Alias is null).ToLookup(u => u.StaticKeyword != default, u => u.NamespaceOrType.ToString().Replace("global::", ""));
-        return (all[false].ToHashSet(StringComparer.Ordinal), all[true].ToList(), shared);
-    });
+    private IEnumerable<UsingDirectiveSyntax> ScopeUsings(SyntaxNode at) =>
+        at.Ancestors().SelectMany(n => n switch
+        {
+            BaseNamespaceDeclarationSyntax space => space.Usings,
+            CompilationUnitSyntax file => file.Usings,
+            _ => default,
+        }).Concat(_globalUsings.Value);
+
+    private readonly Lazy<List<UsingDirectiveSyntax>> _globalUsings = new(() =>
+        model.Compilation.SyntaxTrees.SelectMany(t => t.GetCompilationUnitRoot().Usings)
+            .Where(u => u.GlobalKeyword != default).ToList());
 }
