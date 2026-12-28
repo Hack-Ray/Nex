@@ -16,6 +16,7 @@ internal sealed record Request(
     int? Id,
     string? Language,
     string? DatabaseKind,
+    string? Database,
     string? Source,
     string? Path,
     string? File,

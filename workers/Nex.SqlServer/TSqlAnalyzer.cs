@@ -13,9 +13,10 @@ internal static partial class TSqlAnalyzer
     public const string Language = "tsql";
     public const string DatabaseKind = "sqlserver";
 
-    public static Result Analyze(int id, string text, string parameters)
+    /// <param name="database">The database that the text starts in, or null when it is unknown.</param>
+    public static Result Analyze(int id, string text, string parameters, string? database)
     {
-        var walker = new Walker();
+        var walker = new Walker(database);
         if (parameters is "" or "@name")
         {
             try
@@ -28,7 +29,7 @@ internal static partial class TSqlAnalyzer
                 // A defect that one file triggers must not hide all others.
                 // The message of the exception could quote the file.
                 Console.Error.WriteLine($"nex-sql-worker: file {id}: {error.GetType()}\n{error.StackTrace}");
-                walker = new Walker();
+                walker = new Walker(database);
                 walker.Report("analysis_failed", "the SQL analyzer cannot process this file", 1);
             }
         }
@@ -154,7 +155,7 @@ internal static partial class TSqlAnalyzer
     private static partial Regex RepeatedBatch();
 }
 
-internal sealed class Walker : TSqlFragmentVisitor
+internal sealed class Walker(string? database) : TSqlFragmentVisitor
 {
     private const string DefaultSchema = "dbo";
     private static readonly string[] Tables = ["table", "view", "synonym"];
@@ -182,7 +183,7 @@ internal sealed class Walker : TSqlFragmentVisitor
 
     // Table references that a write already covers.
     private readonly HashSet<TSqlFragment> _handled = [];
-    private string? _database;
+    private string? _database = database;
     private bool _databaseUnknown;
     private string? _newSchema;
     private int? _owner;

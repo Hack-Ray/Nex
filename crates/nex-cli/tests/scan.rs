@@ -203,6 +203,125 @@ fn given_program_that_is_no_worker_then_scan_fails_without_a_snapshot() {
     assert!(!sandbox.0.join("Client/.nex/index.db").exists());
 }
 
+#[test]
+fn folders_name_databases_only_when_the_settings_say_so() {
+    let sandbox = Sandbox::new();
+    let config = || fs::read_to_string(sandbox.0.join("Client/.nex/config.toml")).unwrap();
+    let usual = config();
+    let error = |args: &[&str]| {
+        let out = sandbox.run(args, None);
+        assert!(!out.status.success(), "{args:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    sandbox.ok(&["bind", "local", "db"], None);
+    let bound = config();
+    sandbox.ok(&["scan"], None);
+
+    let folders = "--database-from-folder";
+    let add = ["add", "../Database", "--as", "db", folders];
+    let advice = "nex database db sqlserver --database-from-folder";
+    assert!(error(&add).contains(advice));
+    assert_eq!(config(), bound);
+
+    let set = ["database", "db", "sqlserver", folders];
+    let changed = sandbox.ok(&set, None);
+    assert!(changed.starts_with("Changed db  "), "{changed}");
+    assert!(changed.contains("[database from folder]"), "{changed}");
+    assert!(sandbox.ok(&set, None).starts_with("Unchanged db"));
+    assert!(sandbox.ok(&add, None).starts_with("Unchanged db"));
+    let list: Value = serde_json::from_str(&sandbox.ok(&["sources", "--json"], None)).unwrap();
+    assert_eq!(list["sources"][0]["database"], "db");
+    assert_eq!(list["sources"][0]["database_from_folder"], false);
+    assert_eq!(list["sources"][1]["database_from_folder"], true);
+    let status = sandbox.ok(&["status"], None);
+    assert!(
+        status.contains("The sources or bindings changed"),
+        "{status}"
+    );
+
+    sandbox.ok(&["database", "db", "sqlserver"], None);
+    assert_eq!(config(), bound);
+    sandbox.ok(&["database", "local", "sqlserver", folders], None);
+    assert!(config().contains("database_from_folder = true"));
+    sandbox.ok(&["database", "local", "sqlserver"], None);
+    assert_eq!(config(), bound);
+    sandbox.ok(&["remove", "db"], None);
+    let mut add = add.to_vec();
+    add.push("--allow-external");
+    assert!(sandbox.ok(&add, None).contains("[database from folder]"));
+    assert_ne!(config(), usual);
+
+    // Nothing is stored for a database that cannot use it.
+    let before = config();
+    let refused = "only for sqlserver, not for postgresql";
+    assert!(error(&["database", "db", "postgresql", folders]).contains(refused));
+    let postgres = ["add", "..", "--as", "x", "--database", "postgresql", folders];
+    assert!(error(&postgres).contains(refused));
+    assert!(error(&["scan", folders]).contains("does not apply to scan"));
+    assert_eq!(config(), before);
+    sandbox.write(
+        "Client/.nex/config.toml",
+        "version = 1\ndatabase_kind = \"postgresql\"\ndatabase_from_folder = true\n",
+    );
+    assert!(error(&["sources"]).contains("database_from_folder is only for sqlserver"));
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn real_worker_takes_databases_from_folders() {
+    let worker = env::var(WORKER).expect("set NEX_SQL_WORKER to the built worker");
+    let worker = Some(worker.as_str());
+    let sandbox = Sandbox::new();
+    for folder in ["Sales", "Users"] {
+        fs::create_dir_all(sandbox.0.join("Database").join(folder)).unwrap();
+    }
+    sandbox.write("Database/procs/SaveOrder.sql", "");
+    sandbox.write("Database/tables.sql", "CREATE TABLE dbo.Loose (Id int)");
+    sandbox.write(
+        "Database/Sales/tables.sql",
+        "CREATE TABLE dbo.Orders (Id int)\nGO\nCREATE TABLE dbo.Log (Id int)",
+    );
+    sandbox.write(
+        "Database/Users/save.sql",
+        "CREATE TABLE dbo.Log (Id int)\nGO\nCREATE PROCEDURE dbo.SaveOrder AS\nINSERT INTO Sales.dbo.Orders (Id) SELECT Id FROM dbo.Log",
+    );
+    sandbox.write(
+        "Database/Users/archive.sql",
+        "USE Archive\nGO\nCREATE TABLE dbo.Orders (Id int)",
+    );
+    let scan = || -> Value {
+        let report = sandbox.ok(&["scan", "--json"], worker);
+        serde_json::from_str(&report).unwrap()
+    };
+    let before = scan();
+    assert_eq!(before["gaps"].as_array().unwrap().len(), 1);
+    assert_eq!(before["gaps"][0]["code"], "cross_database");
+
+    let folders = ["database", "db", "sqlserver", "--database-from-folder"];
+    sandbox.ok(&folders, None);
+    let after = scan();
+    assert_eq!(after["gaps"], serde_json::json!([]));
+    // The files outside of all folders are as before; those inside are analyzed again.
+    let sql = &after["analyzers"][0];
+    assert_eq!((&sql["analyzed"], &sql["reused"]), (&4.into(), &1.into()));
+    let deps = sandbox.ok(&["deps", "dbo.SaveOrder"], None);
+    for relation in [
+        ":users:dbo:saveorder\tWRITES\t",
+        ":sales:dbo:orders\tUsers/save.sql:4",
+        ":users:dbo:saveorder\tREADS\t",
+        ":users:dbo:log\tUsers/save.sql:4",
+    ] {
+        assert!(deps.contains(relation), "{relation}: {deps}");
+    }
+    assert_eq!(deps.lines().count(), 2, "{deps}");
+
+    // Back again, every saved result still counts.
+    sandbox.ok(&["database", "db", "sqlserver"], None);
+    let back = scan();
+    assert_eq!(back["gaps"], before["gaps"]);
+    assert_eq!(back["analyzers"][0]["analyzed"], 0);
+}
+
 /// Run with `-- --ignored` after building the worker; see README.md.
 #[test]
 #[ignore = "needs the .NET worker"]

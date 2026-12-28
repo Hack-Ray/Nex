@@ -39,7 +39,7 @@ db  /work/Database  [external]
 | `nex relocate <來源> <新路徑>` | 資料夾搬移後更新路徑，保留 ID 與綁定 |
 | `nex remove <來源>` | 移除設定與相關綁定，不刪除來源的檔案 |
 | `nex bind <來源> <資料庫來源>` | 指定來源使用的資料庫。每個來源一個，再次執行會改用新的資料庫 |
-| `nex database <來源> <種類>` | 指定來源的 `.sql` 是 `sqlserver`（預設）或 `postgresql` |
+| `nex database <來源> <種類>` | 指定來源的 `.sql` 是 `sqlserver`（預設）或 `postgresql`。SQL Server 可加 `--database-from-folder`，見[資料夾名稱](#sql-server-腳本) |
 | `nex doctor` | 檢查遺失或重複的路徑與損壞的綁定，並提示修正指令。不修改設定，有問題時結束碼不是 0 |
 
 - **外部路徑** 位於工作區以外的資料夾需要核准。在終端機執行會詢問，預設為否。腳本或 `--json` 不會等待輸入，請確認路徑後加上 `--allow-external`。
@@ -99,6 +99,7 @@ Unconfirmed:
 - **缺口** 無法確認的依賴不會猜測，會列出代碼、檔案與行號，例如動態 SQL、語法錯誤、連結的伺服器、找不到的物件，以及不只一個可能的名稱。說明不含腳本原文，只有物件或變數名稱。`x.value('(/a)[1]', 'int')` 這類寫法視為 xml 欄位的方法，只有來源中也定義同名函式時才列為缺口。完整清單用 `nex scan --json`。
 - **範圍** 腳本中的名稱只在該來源與它綁定的資料庫中尋找。沒寫 schema 時，預存程序先找自己的 schema 再找 `dbo`，其他地方只接受唯一且位於 `dbo` 的物件。
 - **資料庫名稱** `Demo.dbo.Orders` 只對應以 `USE Demo` 或 `CREATE TABLE Demo.dbo.Orders` 等寫法確認建立在 `Demo` 的物件，否則列為缺口。同一來源的物件最好全部都寫同一個 `USE`，或全部不寫，兩者都視為同一個資料庫。寫法混合或有多個資料庫時，同名物件會分開記錄。沒寫資料庫的引用只對應同樣沒寫資料庫的物件，其他資料庫也有同名物件時列為缺口。
+- **資料夾名稱** 腳本依 `資料庫/schema/…` 分資料夾而沒有寫 `USE` 時，用 `nex add ../Database --as db --database-from-folder` 加入，已加入的來源用 `nex database db sqlserver --database-from-folder`。來源的第一層資料夾名稱就是其中 `.sql` 檔案的資料庫，腳本中的 `USE` 與完整名稱優先，直接放在來源根目錄的檔案維持原本行為。預設關閉，因為第一層也可能是 `Tables`、`Procs` 之類的分類。再執行一次 `nex database db sqlserver` 但不加選項就會關閉。改變後請重新掃描。`nex impact` 與改變前的快照比較時，原本混在一起的同名物件會列為刪除與新增。開啟後 `.nex/config.toml` 會多一個 `database_from_folder` 欄位，不認識它的舊版會停止並回報設定無效。
 - **略過** 不讀取 `.git`、`.nex`、`.xscanner`、`bin`、`obj` 與 `node_modules`，也不跟隨連結。各種語言都一樣，因此放在 `bin` 的 Python 檔案也不分析。來源包含另一個來源時，每個檔案只分析一次。
 - **檔案** 支援 UTF-8，以及有 BOM 的 UTF-16。其他編碼與超過 32 MiB 的檔案會列為缺口。
 - **失敗** 來源遺失、設定損壞、worker 中斷，或 worker 的檔案在掃描中遺失、損壞或被更換時不發布，上一份快照仍可查詢。`.nex/index.db` 損壞時會另建新的索引，舊檔改名為 `index.db.damaged`，原有快照無法再用。無法判斷是否損壞時會停止並提示處理方式。索引被鎖定、磁碟已滿或權限不足不算損壞，排除後再掃描即可。沒有設定也找不到 worker 時仍會發布，該語言的檔案全部列為缺口。`NEX_SQL_WORKER` 或 `NEX_CSHARP_WORKER` 指向不存在的檔案時直接失敗。

@@ -38,6 +38,9 @@ pub struct Config {
     /// which is better than reading the scripts as those of another database.
     #[serde(default)]
     pub(crate) database_kind: Option<String>,
+    /// Of [`LOCAL`], like [`Source::database_from_folder`].
+    #[serde(default)]
+    pub(crate) database_from_folder: bool,
     #[serde(default)]
     pub(crate) sources: Vec<Source>,
     #[serde(default)]
@@ -54,6 +57,10 @@ pub(crate) struct Source {
     /// Which SQL its `.sql` files have, unless it is [`DEFAULT_KIND`].
     #[serde(default)]
     pub database_kind: Option<String>,
+    /// The first folder in the path of a `.sql` file names its database, until the script
+    /// names another one. Only for SQL Server.
+    #[serde(default)]
+    pub database_from_folder: bool,
 }
 
 /// Both sides are source IDs, so aliases and paths can change freely.
@@ -92,6 +99,12 @@ impl Config {
             if !KINDS.iter().any(|(known, _)| known == kind) {
                 return Err(invalid(format!("database_kind {kind:?} is not known")));
             }
+        }
+        let folders = self.sources.iter();
+        let mut folders = folders.map(|s| (&s.database_kind, s.database_from_folder));
+        let local = (&self.database_kind, self.database_from_folder);
+        if folders.any(is_unsupported) || is_unsupported(local) {
+            return Err(invalid("database_from_folder is only for sqlserver"));
         }
         let mut ids = HashSet::new();
         let mut aliases = HashSet::from([LOCAL.to_owned()]);
@@ -151,12 +164,14 @@ impl Config {
                 .map(|b| [("source", b.source.as_str()), ("database", &b.database)]),
         )?;
         set_kind(document.as_table_mut(), &self.database_kind);
+        set_from_folder(document.as_table_mut(), self.database_from_folder);
         let list = document
             .get_mut("sources")
             .and_then(Item::as_array_of_tables_mut);
         if let Some(list) = list {
             for (table, source) in list.iter_mut().zip(&self.sources) {
                 set_kind(table, &source.database_kind);
+                set_from_folder(table, source.database_from_folder);
             }
         }
         let text = document.to_string();
@@ -208,11 +223,38 @@ impl Config {
         kind.map_or(DEFAULT_KIND, String::as_str)
     }
 
+    /// Whether the first folder in the path of a `.sql` file names its database.
+    pub fn database_from_folder(&self, id: &str) -> bool {
+        match id {
+            LOCAL => self.database_from_folder,
+            _ => {
+                let mut sources = self.sources.iter();
+                sources.any(|s| s.id == id && s.database_from_folder)
+            }
+        }
+    }
+
     pub(crate) fn database_of(&self, id: &str) -> Option<&str> {
         self.bindings
             .iter()
             .find(|b| b.source == id)
             .map(|b| b.database.as_str())
+    }
+}
+
+/// Only the SQL Server analyzer starts with a database that the script does not name.
+fn is_unsupported((kind, from_folder): (&Option<String>, bool)) -> bool {
+    from_folder && kind.as_deref().is_some_and(|kind| kind != DEFAULT_KIND)
+}
+
+fn set_from_folder(table: &mut Table, value: bool) {
+    const KEY: &str = "database_from_folder";
+    let known = table.get(KEY).and_then(Item::as_bool);
+    if known.unwrap_or_default() != value {
+        match value {
+            true => table[KEY] = Item::Value(true.into()),
+            false => drop(table.remove(KEY)),
+        }
     }
 }
 
