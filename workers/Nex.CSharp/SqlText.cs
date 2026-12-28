@@ -9,16 +9,20 @@ namespace Nex.CSharp;
 internal static partial class SqlText
 {
     /// <summary>A name in one or more parts. U+FDD0 stands for what is not known.</summary>
-    private const string Part = @"(?:\[[^\]]+\]|""[^""]+""|[\w@#$\uFDD0]+)";
-    private const string Name = Part + @"(?:\s*\.{1,3}\s*" + Part + @")*";
-    private const string Top = @"(?:top\s*(?:\([^)]*\)|\d+|\uFDD0)\s*(?:percent\s+)?)?";
-    private const string Kinds = "(?:table|view|proc|procedure|function|trigger|index|schema|synonym|type|sequence)";
+    private const string Part = @"(?>\[[^\]]+\]|""[^""]+""|[\w@#$\uFDD0]+)";
+    private const string Name = "(?>" + Part + @"(?: ?\.{1,3} ?" + Part + ")*)";
+    private const string Top = @"(?:top ?(?:\([^)]*\)|\d+|\uFDD0) ?(?:percent )?)?";
+    private const string Kinds = "(?:table|proc|procedure|function|trigger|(?:columnstore )?index|schema|synonym|type|sequence)";
+    private const string Lists = @"(?: ?(?:with ?)?\([^)]*\)){0,2}";
+    private const string Switches = "(?:nocount|xact_abort|quoted_identifier|ansi_nulls|ansi_padding|ansi_warnings|arithabort|concat_null_yields_null|identity_insert " + Name + ")";
 
     private const RegexOptions Options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
 
     public static bool Is(string text)
     {
-        text = Start().Replace(Hidden().Replace(text, "''"), "");
+        text = Hidden().Replace(text, m => m.Value[0] == '\'' ? "''" : " ");
+        // One space each keeps the patterns below simple and fast.
+        text = Space().Replace(Start().Replace(text, ""), " ");
         if (!Statement().IsMatch(text) || Sentence().IsMatch(text))
             return false;
         // `Delete file from server` is like `DELETE o FROM Orders`. People write a sentence
@@ -30,31 +34,41 @@ internal static partial class SqlText
     [GeneratedRegex(@"'[^']*'|--[^\r\n]*|/\*[\s\S]*?\*/")]
     private static partial Regex Hidden();
 
-    [GeneratedRegex(@"\A[\s;('\uFEFF]+")]
+    [GeneratedRegex(@"\s+")]
+    private static partial Regex Space();
+
+    /// <summary>What can come before the statement that tells.</summary>
+    [GeneratedRegex(@"\A(?:[\s;('\uFEFF]+|use\s+" + Part + @"(?:\s*;|\s+go\s)|begin\s+(?=(?:select|insert|update|delete|merge|exec|execute|declare|set|if|begin)\b))+", Options)]
     private static partial Regex Start();
 
     [GeneratedRegex(@"\A(?:"
-        + @"select\b\s*(?:[\s\S]*?\bfrom\s*(?:\(|" + Part + @")|(?:distinct\s+)?" + Top + @"(?:[\d@*'(]|" + Name + @"\())"
-        + @"|insert\s+" + Top + @"(?:into\s+)?" + Name + @"\s*(?:\([^)]*\)\s*)?(?:with\s*\([^)]*\)\s*)?(?:output\b[\s\S]*?)?(?:values\s*\(|select\b|exec\b|execute\b|default\s+values\b)"
-        + @"|update\s+" + Top + Name + @"\s+(?:with\s*\([^)]*\)\s*)?set\s+[^=]*="
-        + @"|delete\s+" + Top + @"(?:from\s*" + Name + @"|" + Name + @"\s+(?:from|where)\s*" + Part + @")"
-        + @"|merge\s+" + Top + @"(?:into\s+)?" + Name + @"[\s\S]*?\busing\b[\s\S]*?\bon\b"
-        + @"|with\s+" + Part + @"\s*(?:\([^)]*\)\s*)?as\s*\("
-        + @"|exec(?:ute)?\s*(?:\(|" + Name + @")"
-        + @"|(?:create|alter|create\s+or\s+alter|drop)\s+(?:(?:unique|clustered|nonclustered)\s+)*" + Kinds + @"\s+(?:if\s+exists\s+)?" + Name
-        + @"|truncate\s+table\s+" + Name
-        + @"|declare\s+@\w+\s"
-        + @"|set\s+(?:@\w+\s*=|(?:nocount|xact_abort|quoted_identifier|ansi_nulls)\s+(?:on|off)\b|transaction\s+isolation\b)"
-        + @"|if\s+(?:not\s+)?exists\s*\("
-        + @"|begin\s+(?:tran|transaction|try)\b"
+        + @"select\b ?(?:.*?\bfrom\b ?(?:\(|" + Part + @")|(?:distinct )?" + Top + @"(?:[\d@*'(-]|(?:case|null)\b|next value for\b|" + Name + @"\())"
+        + @"|insert " + Top + @"(?:into )?" + Name + Lists + @" ?(?:output\b.*?)?(?:values ?\(|\(? ?select\b|exec\b|execute\b|default values\b)"
+        + @"|update " + Top + Name + @" (?:with ?\([^)]*\) ?)?set [^=]*="
+        + @"|delete " + Top + @"(?:from\b ?" + Name + @"|" + Name + @" (?:from|where)\b ?" + Part + @")"
+        + @"|merge " + Top + @"(?:into )?" + Name + @".*?\busing\b.*?\bon\b"
+        + @"|with xmlnamespaces ?\("
+        + @"|with " + Part + @" ?(?:\([^)]*\) ?)?as ?\("
+        + @"|exec(?:ute)?\b ?(?:\(|" + Name + @"(?! ?:))"
+        + @"|(?:create|alter|create or alter|drop) (?:(?:unique|clustered|nonclustered) )*" + Kinds + @" (?:if exists )?" + Name
+        + @"|(?:create|alter|create or alter) view " + Name + @" ?(?:\([^)]*\) ?)?(?:with|as)\b"
+        + @"|drop view (?:if exists )?" + Name
+        + @"|truncate table " + Name
+        + @"|bulk insert " + Name + @" from\b"
+        + @"|\{ ?(?:\? ?= ?)?call " + Name
+        + @"|declare (?:@\w+ |" + Part + @" (?:\w+ )*cursor\b)"
+        + @"|set (?:@\w+ ?=|" + Switches + @" (?:on|off)\b|(?:rowcount|lock_timeout) [\d@-]|dateformat \w|transaction isolation\b)"
+        + @"|(?:if|while) (?:not )?(?:exists ?\(|object_id ?\(|col_length ?\(|\( ?select\b|\(? ?@|\d+ ?[=<>])"
+        + @"|begin (?:tran|transaction|try)\b"
         + @")", Options)]
     private static partial Regex Statement();
 
     /// <summary>An article where SQL has a name. `a` can also be an alias.</summary>
-    [GeneratedRegex(@"\b(?:select|insert|into|update|delete|from|execute|table|view|function|procedure|index|type)\s+(?:(?:an|the|your|this|these)\s+\w"
-        + @"|a\s+(?!(?:from|as|set|where|with|join|inner|left|right|full|cross|outer|order|group|union|except|intersect|having|output|values|for|on|option)\b)\w)", Options)]
+    [GeneratedRegex(@"\b(?:select|insert|into|update|delete|from|execute|table|view|function|procedure|index|type) (?:(?:an|the|your|this|these) \w"
+        + @"|a (?!(?:from|as|set|where|with|join|inner|left|right|full|cross|outer|order|group|union|except|intersect|having|output|values|for|on|option|select|exec)\b)\w)", Options)]
     private static partial Regex Sentence();
 
-    [GeneratedRegex(@"[=*@\[;]|\w\.\w|\b(?:From|Into|Set|Where|Values|Using|As|Exec|Table|Procedure|FROM|INTO|SET|WHERE|VALUES|USING|AS|TABLE|PROCEDURE)\b.*\S")]
+    [GeneratedRegex(@"[=*@\[;]|\w\.\w|\b(?:From|Into|Set|Where|Values|Using|As|Exec|Table|Procedure|FROM|INTO|SET|WHERE|VALUES|USING|AS|TABLE|PROCEDURE)\b.*\S"
+        + @"|(?i:\bvalues ?\(|\b(?:order|group) by\b|\b(?:count|sum|min|max) ?\()")]
     private static partial Regex Evidence();
 }

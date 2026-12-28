@@ -100,6 +100,17 @@ impl Workspace {
         nex_store::read(self.root(), id).map_err(crate::status::unreadable)
     }
 
+    /// The files that this publication was made from, with their source. Older ones do not
+    /// tell them.
+    pub fn files_at(&self, id: i64) -> Result<Vec<(String, String)>> {
+        let snapshot =
+            nex_store::snapshot(self.root(), Some(id)).map_err(crate::status::unreadable)?;
+        let files = snapshot
+            .and_then(|s| s.version)
+            .map_or_else(Vec::new, |v| v.files);
+        Ok(files.into_iter().map(|f| (f.source, f.file)).collect())
+    }
+
     pub fn open(start: &Path) -> Result<Self> {
         Ok(Self {
             root: canonical(&crate::find_root(start)?)?,

@@ -134,7 +134,7 @@ fn call(workspace: &Workspace, name: &str, args: &Value) -> Result<Value> {
             if name == "nex_refs" {
                 possible = possible_users(workspace, &graph, args, depth)?;
             }
-            graph_query(workspace, &graph, name, args, depth)?
+            graph_query(workspace, snapshot.id, &graph, name, args, depth)?
         };
         (report, data)
     };
@@ -167,6 +167,7 @@ fn possible_users(
 // Argument names and types have already been checked against the tool schema.
 fn graph_query(
     workspace: &Workspace,
+    snapshot: i64,
     graph: &nex_core::Graph,
     name: &str,
     args: &Value,
@@ -198,7 +199,7 @@ fn graph_query(
                 code: args["code"].as_str(),
                 object: args["object"].as_str(),
             };
-            let gaps = filter.gaps(graph, &workspace.config()?)?;
+            let gaps = filter.gaps(graph, &workspace.config()?, || workspace.files_at(snapshot))?;
             let row = |gap: &nex_core::Gap| {
                 json!({
                     "from": gap.from, "reference": gap.reference, "file": gap.file, "line": gap.line
