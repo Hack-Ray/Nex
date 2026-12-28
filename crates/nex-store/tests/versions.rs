@@ -197,7 +197,8 @@ const OLD_INDEX: &str = "
         file TEXT NOT NULL, line INTEGER NOT NULL CHECK (line > 0),
         FOREIGN KEY (snapshot, src) REFERENCES objects(snapshot, id));
     INSERT INTO snapshots DEFAULT VALUES;
-    INSERT INTO objects VALUES (1, 'local:demo:method::::old', 'local', 'demo', 'method', '', '', '', 'old');";
+    INSERT INTO objects VALUES (1, 'local:demo:method::::old', 'local', 'demo', 'method', '', '', '', 'old');
+    INSERT INTO gaps VALUES (1, 'local:demo:method::::old', 'ambiguous: a may be b or c', 'a.demo', 2);";
 
 #[test]
 fn an_index_of_an_older_nex_is_readable_and_grows() {
@@ -208,6 +209,9 @@ fn an_index_of_an_older_nex_is_readable_and_grows() {
     drop(db);
     assert_eq!(latest(root).unwrap().1.objects[0].name, "old");
     let old = snapshot(root, None).unwrap().unwrap();
+    // It has no table for them.
+    assert_eq!(old.graph.gaps[0].reference, "ambiguous: a may be b or c");
+    assert!(old.graph.gaps[0].candidates.is_empty());
     assert!(old.version.is_none() && old.info.created.is_none());
     assert!(latest_version(root).unwrap().unwrap().1.is_none());
     assert!(Analyses::open(root).get("a").is_none());
@@ -223,7 +227,9 @@ fn an_index_of_an_older_nex_is_readable_and_grows() {
         .map(|s| s.created.is_some())
         .collect();
     assert_eq!(known, [false, true, false, true]);
-    assert_eq!(read(root, 1).unwrap().objects[0].name, "old");
+    let old = read(root, 1).unwrap();
+    assert_eq!(old.objects[0].name, "old");
+    assert!(old.gaps[0].candidates.is_empty());
     for i in 0..KEPT {
         save(root, &format!("n{i}"), &[], &[]);
     }
