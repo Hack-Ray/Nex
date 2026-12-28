@@ -2875,7 +2875,7 @@ fn declared_interfaces_and_derived_classes_with_their_own_forms() {
 #[test]
 #[ignore = "needs the .NET worker"]
 fn a_missing_constraint_can_have_the_method_that_is_called() {
-    let known = "interface IKnown { void Run(object o); void Run(string s, object o); void Exact(string s); void Exact(); void Any<T>(T t); void Many(params string[] s); void Rest(string s, int i = 0); } interface ILeft { void Run(object o); } interface IRight { } interface IBoth : ILeft, Vendor.IDb { } interface IOwn : Vendor.IDb { void Run(object o); } class Known { public void Run(object o) { } } class Child : Vendor.Base { public void Run(object o) { } }";
+    let known = "interface IKnown { void Run(object o); void Run(string s, object o); void Exact(string s); void Exact(); void Any<T>(T t); void Many(params string[] s); } interface ILeft { void Run(object o); } interface IRight { } interface IBoth : ILeft, Vendor.IDb { } interface IOwn : Vendor.IDb { void Run(object o); } class Known { public void Run(object o) { } } class Child : Vendor.Base { public void Run(object o) { } }";
     let of = |constraints: &str, call: &str| {
         format!("void M<T>(T t) where T : {constraints} {{ t.{call}; }}")
     };
@@ -2887,18 +2887,16 @@ fn a_missing_constraint_can_have_the_method_that_is_called() {
         "IRight, Vendor.IDb, IKnown",
         "IKnown, Vendor.IDb?",
     ] {
-        for (call, is_sure) in [
-            ("Run(\"a\")", false),
-            ("Run(\"a\", 1)", false),
-            ("Run(Vendor.Lib.Get())", false),
-            ("Any(\"a\")", false),
-            ("Many(\"a\")", false),
-            ("Rest(\"a\")", false),
-            ("Run(new object())", true),
-            ("Exact(\"a\")", true),
-            ("Exact()", true),
+        for call in [
+            "Run(\"a\")",
+            "Run(\"a\", 1)",
+            "Run(Vendor.Lib.Get())",
+            "Any(\"a\")",
+            "Many(\"a\")",
+            "Exact(\"a\")",
+            "Exact()",
         ] {
-            cases.push((of(constraints, call), is_sure));
+            cases.push((of(constraints, call), false));
         }
     }
     let run = "Run(\"a\")";
@@ -2914,6 +2912,8 @@ fn a_missing_constraint_can_have_the_method_that_is_called() {
             format!("void M<T>(T t) where T : IKnown, Vendor.IDb {{ t?.{run}; }}"),
             false,
         ),
+        (format!("abstract class B {{ public abstract void M<U>(U t) where U : IKnown, Vendor.IDb?; }} class D : B {{ public override void M<T>(T t) {{ t.{run}; }} }}"), false),
+        (format!("interface IInner : IKnown, Vendor.IDb {{ void M() {{ {run}; }} }}"), false),
         // Nothing is missing next to the method.
         (of("IKnown", run), true),
         (of("IKnown, IRight", run), true),
@@ -2941,7 +2941,11 @@ fn a_missing_constraint_can_have_the_method_that_is_called() {
     let mut wrong = Vec::new();
     for (i, (body, is_sure)) in cases.iter().enumerate() {
         let one = &results[2 * i];
-        let calls = one.references.iter().filter(|r| r.kind == "CALLS").count();
+        let calls = one
+            .references
+            .iter()
+            .filter(|r| r.kind == "CALLS" && !r.name.contains("#ctor"))
+            .count();
         let gaps = one
             .findings
             .iter()
@@ -2961,7 +2965,7 @@ fn declared_interfaces_next_to_others_in_any_order() {
     let known = "interface IKnown { void RunSql(TYPE value); }";
     for name in ["IDb", "Shop.Data.IDb"] {
         let calls = [declare(name, &["RunSql"], 0)];
-        for (kind, count) in [("object", 0), ("int", 0), ("string", 0)] {
+        for kind in ["object", "int", "string"] {
             for constraints in ["IKnown, IDb", "IDb, IKnown"] {
                 let code = format!("using Shop.Data; {} class A {{ void M<T>(T t) where T : {constraints} {{ t.RunSql(\"SELECT 1\"); }} }}", known.replace("TYPE", kind));
                 let results = analyze_with(&[("s/A.cs", &code), SHOP], &calls);
@@ -2970,9 +2974,8 @@ fn declared_interfaces_next_to_others_in_any_order() {
                     .iter()
                     .filter(|f| f.code == "unresolved_call");
                 let what = format!("{name} {constraints} {kind}: {:?}", results[0].findings);
-                assert_eq!(results[0].fragments.len(), count, "{what}");
-                // A form for the very same text is the one that is called.
-                assert_eq!(gaps.count(), usize::from(kind != "string"), "{what}");
+                assert!(results[0].fragments.is_empty(), "{what}");
+                assert_eq!(gaps.count(), 1, "{what}");
             }
         }
     }

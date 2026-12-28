@@ -281,14 +281,15 @@ internal sealed class CodeWalker : CSharpSyntaxWalker
 
     private void Called(InvocationExpressionSyntax node, IMethodSymbol? method, SymbolInfo info, string? name, int line)
     {
-        var isDeclared = _commands.IsDeclared(node, method, info, _owner, line);
+        var hasRival = method is not null && _solution.Members.Find(method, _unit) is not null && _commands.HasMissingRival(node, method);
+        var isDeclared = _commands.IsDeclared(node, method, info, hasRival, _owner, line);
         var type = UnknownReceiver(node.Expression);
         if (!isDeclared && (_commands.IsUnknownCall(node, method, info, _owner, line)
                 || _commands.GetsSql(node, method, info, name is not null && CanBeScanned(name, type), _owner, line)))
             return;
         if (method is not null)
         {
-            if (_solution.Members.Find(method, _unit) is not null && _commands.HasMissingRival(node, method))
+            if (hasRival)
                 _result.Report(_owner, "unresolved_call", $"nothing shows which {name} is meant; a constraint or base interface is missing", line);
             else
                 Refer(method, line);
