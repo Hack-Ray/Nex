@@ -1849,6 +1849,7 @@ fn declared_namespaces_tell_equal_names_apart() {
             ("using Other.Data;", "DbHelper.RunSql(\"SELECT 1\");", &[]),
             ("", "DbHelper.RunSql(\"SELECT 1\");", &[]),
             ("", "Other.Data.DbHelper.RunSql(\"SELECT 1\");", &[]),
+            ("using Shop;", "Data.DbHelper.RunSql(\"SELECT 1\");", &[]),
             (
                 "using Shop;",
                 "global::Data.DbHelper.RunSql(\"SELECT 1\");",

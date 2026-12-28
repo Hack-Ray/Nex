@@ -194,8 +194,9 @@ internal sealed partial class Commands
         if (isWhole || !declared.EndsWith("." + written, StringComparison.Ordinal))
             return false;
         var space = declared[..^(written.Length + 1)];
-        return ScopeUsings(at).Any(u => u.Alias is null && u.StaticKeyword == default
-                && u.NamespaceOrType.ToString().Replace("global::", "") == space)
+        // A namespace import exposes its types, but not its child namespace names.
+        return (!written.Contains('.') && ScopeUsings(at).Any(u => u.Alias is null && u.StaticKeyword == default
+                && u.NamespaceOrType.ToString().Replace("global::", "") == space))
             || at.Ancestors().OfType<BaseNamespaceDeclarationSyntax>()
                 .Any(n => model.Compilation.GetSemanticModel(n.SyntaxTree).GetDeclaredSymbol(n)?.ToDisplayString() is { } around
                     && (around == space || around.StartsWith(space + ".", StringComparison.Ordinal)));
