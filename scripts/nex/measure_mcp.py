@@ -67,9 +67,22 @@ class Session:
         self.process.wait()
 
 
+def place(one):
+    return one.get("kind", "gap"), one["file"], one["line"]
+
+
+def answers_of(project):
+    """Where the notes in the files of the project say that something is used or not known."""
+    notes = project.all_expected()
+    return {
+        "nex_refs": sorted((kind, file, line) for _, kind, target, file, line in notes if target == "dbo.table1"),
+        "nex_gaps": sorted((kind, file, line) for _, kind, _, file, line in notes if kind == "gap"),
+    }
+
+
 def measure(options, folder):
     root = folder / "project"
-    Project(root, options.size)
+    expected = answers_of(Project(root, options.size))
     client = root / "Client"
     git = ["git", "-c", "user.name=measure", "-c", "user.email=measure@localhost", "-c", "core.autocrlf=false"]
     for command in ([*git, "init", "-q"], [*git, "add", "."], [*git, "commit", "-qm", "synthetic"]):
@@ -90,6 +103,8 @@ def measure(options, folder):
                         answer, wall, steps = session.query(name)
                         if answers.setdefault(name, answer) != answer:
                             sys.exit(f"{program} answers {name} differently")
+                        if name in expected and (found := sorted(place(one) for one in answer["data"])) != expected[name]:
+                            sys.exit(f"{program} answers {name} wrongly at {sorted(set(found) ^ set(expected[name]))}")
                         if answer["stale"]:
                             sys.exit(f"{program} calls an unchanged project stale")
                         results.append({"program": program, "query": name, "is_first": number == 0,
@@ -114,6 +129,8 @@ def main():
     if options.json:
         options.json.write_text(json.dumps(results, indent=1))
     steps = list(dict.fromkeys(step for r in results for step in r["steps"]))
+    if not steps:
+        sys.exit("no build tells its steps with NEX_TIMING")
     print("Median of all queries but the first of each kind (lowest–highest), in ms.\n")
     print("| query | program | wall | " + " | ".join(steps) + " |")
     print("| --- | --- | ---: |" + " ---: |" * len(steps))

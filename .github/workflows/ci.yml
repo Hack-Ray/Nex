@@ -72,6 +72,12 @@ jobs:
         env:
           NEX_CSHARP_WORKER: ${{ github.workspace }}/target/csharp-worker/nex-csharp-worker${{ matrix.exe }}
           NEX_SQL_WORKER: ${{ github.workspace }}/target/sql-worker/nex-sql-worker${{ matrix.exe }}
+      # The same for the answers of `nex mcp`.
+      - name: Test the measurement of MCP
+        run: '"$(command -v python3 || command -v python)" scripts/nex/measure_mcp.py --nex target/debug/nex${{ matrix.exe }} --size 5 --runs 1 --queries 2'
+        env:
+          NEX_CSHARP_WORKER: ${{ github.workspace }}/target/csharp-worker/nex-csharp-worker${{ matrix.exe }}
+          NEX_SQL_WORKER: ${{ github.workspace }}/target/sql-worker/nex-sql-worker${{ matrix.exe }}
 
   package:
     uses: ./.github/workflows/package.yml
