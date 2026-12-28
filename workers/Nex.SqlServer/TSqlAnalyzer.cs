@@ -132,6 +132,10 @@ internal static partial class TSqlAnalyzer
         var lists = new Lists(whole.ToString(), holes);
         script.Accept(lists);
         walker.HasUnknownStart |= lists.HasUnknown;
+        walker.Whole = whole.ToString();
+        walker.Parts = holes.Where(h => !script.ScriptTokenStream.Any(t => t.TokenType is TSqlTokenType.AsciiStringLiteral or TSqlTokenType.UnicodeStringLiteral
+            or TSqlTokenType.SingleLineComment or TSqlTokenType.MultilineComment
+            && t.Offset < h.Start && t.Offset + t.Text.Length > h.End)).ToList();
         script.Accept(walker);
         walker.Hash(script.ScriptTokenStream);
         return null;
@@ -327,6 +331,12 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
 
     /// <summary>What an UPDATE or DELETE writes to may be an alias from a clause that is not here.</summary>
     public bool HasUnknownClauses { get; set; }
+
+    /// <summary>The text with what stands for the unknown parts, to look at what is next to one.</summary>
+    public string Whole { get; set; } = "";
+
+    /// <summary>Where the unknown parts are, without those in a quoted text or a comment.</summary>
+    public IReadOnlyList<(int Start, int End)> Parts { get; set; } = [];
 
     private const string DefaultSchema = "dbo";
     private static readonly string[] Tables = ["table", "view", "synonym"];
@@ -589,17 +599,13 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
 
     public override void ExplicitVisit(UpdateSpecification node)
     {
-        // A part at the end can go on with a FROM, also one that stands for the whole list.
-        var last = node.SetClauses[^1];
-        var isOpen = node.FromClause is null && (last is AssignmentSetClause { Column: { } column } && last.FragmentLength == Unknown.Length + "=1".Length && HasUnknown(column)
-            || (node.WhereClause is null && last.ScriptTokenStream[last.LastTokenIndex] is { TokenType: TSqlTokenType.Identifier } end && IsUnknown(end.Text)));
-        Write(node.Target, node.FromClause, isOpen || HasUnknown(node.FromClause));
+        Write(node.Target, node.FromClause, CanSayTarget(node, node.SetClauses[^1]));
         node.AcceptChildren(this);
     }
 
     public override void ExplicitVisit(DeleteSpecification node)
     {
-        Write(node.Target, node.FromClause, HasUnknown(node.FromClause));
+        Write(node.Target, node.FromClause, CanSayTarget(node, node.Target));
         node.AcceptChildren(this);
     }
 
@@ -745,8 +751,21 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
                 canBeAlias is { } isUnknown && (isUnknown || HasUnknownClauses) && source == named && name.Identifiers.Count == 1);
     }
 
-    private static bool HasUnknown(TSqlFragment? node) => node is not null
-        && Enumerable.Range(node.FirstTokenIndex, node.LastTokenIndex - node.FirstTokenIndex + 1).Any(i => IsUnknown(node.ScriptTokenStream[i].Text));
+    /// <summary>
+    /// Whether an unknown part is in the FROM of a statement or can bring one, after `last` or
+    /// an OUTPUT. What stands for the part does not tell: `5` and a part can look like `50`.
+    /// </summary>
+    private bool CanSayTarget(UpdateDeleteSpecificationBase node, TSqlFragment last)
+    {
+        static int End(TSqlFragment? of) => of is null ? 0 : of.StartOffset + of.FragmentLength;
+        if (node.FromClause is { } from)
+            return Parts.Any(p => p.Start >= from.StartOffset && p.Start <= End(from));
+        var end = Math.Max(End(last), Math.Max(End(node.OutputClause), End(node.OutputIntoClause)));
+        if (node.WhereClause is null)
+            return Parts.Any(p => p.Start >= node.StartOffset && p.End >= end && (p.Start <= end || string.IsNullOrWhiteSpace(Whole[end..p.Start])));
+        // Before a WHERE, a part that is a value of its own is only that.
+        return Parts.Any(p => p.End == end && (p.Start == last.StartOffset || char.IsLetterOrDigit(Whole[p.Start - 1]) || "_@#$'\")]".Contains(Whole[p.Start - 1])));
+    }
 
     /// <summary>The table behind an alias or expression, or null when it is not certain.</summary>
     private Target? Follow(TableReference source, Scope? scope)
