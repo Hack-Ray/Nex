@@ -143,11 +143,15 @@ internal sealed partial class Solution
     {
         // Without a namespace nothing tells where the type would be.
         var missing = SqlCalls.Select(c => c.Type).Where(t => t.Contains('.')).Distinct()
-            .Where(t => !Prefixes(t).Any(p => Enumerable.Range(0, MaxArity + 1).Any(n => !u.Compilation.GetTypesByMetadataName(n == 0 ? p : $"{p}`{n}").IsEmpty)));
+            .Where(t => !Prefixes(t).Any(p => Enumerable.Range(0, MaxArity + 1).Any(n => !u.Compilation.GetTypesByMetadataName(n == 0 ? p : $"{p}`{n}").IsEmpty)))
+            .Order(StringComparer.Ordinal).ToList();
+        // `Shop.Outer.Sql` is inside of `Shop.Outer` if that is declared too.
+        var outer = missing.Where(t => !Prefixes(t).Skip(1).Any(missing.Contains))
+            .Select(t => string.Join(' ', missing.Where(n => n == t || n.StartsWith(t + ".", StringComparison.Ordinal))));
         // Projects never use each other in a circle here.
         var references = u.Compilation.References.Select(r => r is CompilationReference { Compilation: var other } && _byCompilation.TryGetValue(other, out var used)
             ? WithDeclared(used).ToMetadataReference(r.Properties.Aliases, r.Properties.EmbedInteropTypes) : r);
-        return u.Compilation.WithReferences([.. references, .. missing.Select(t => _declaredTypes.GetOrAdd(t, Declare))]);
+        return u.Compilation.WithReferences([.. references, .. outer.Select(t => _declaredTypes.GetOrAdd(t, Declare))]);
     })).Value;
 
     /// <summary>`Shop.Outer.Sql` can also be a class inside of `Shop.Outer`. Then it is not missing.</summary>
@@ -160,18 +164,22 @@ internal sealed partial class Solution
     /// <summary>The settings have no type arguments, so `Shop.Repository` is also `Shop.Repository&lt;T&gt;`.</summary>
     private const int MaxArity = 4;
 
-    private static MetadataReference Declare(string type)
+    /// <param name="types">The name of a class, and after spaces those of classes inside of it.</param>
+    private static MetadataReference Declare(string types)
     {
-        var end = type.LastIndexOf('.');
-        var name = type[(end + 1)..];
-        var forms = Enumerable.Range(0, MaxArity + 1).Select(n =>
-        {
-            var parameters = n == 0 ? "" : $"<{string.Join(", ", Enumerable.Range(0, n).Select(i => $"T{i}"))}>";
-            return $"public class @{name}{parameters} {{ }}";
-        });
-        var code = $"namespace {string.Join('.', type[..end].Split('.').Select(p => "@" + p))} {{ {string.Join(' ', forms)} }}";
-        return CSharpCompilation.Create("nex.declared." + type, [CSharpSyntaxTree.ParseText(code)], Platform.Framework,
+        var all = types.Split(' ');
+        var end = all[0].LastIndexOf('.');
+        var inner = all.Skip(1).Select(t => t[(all[0].Length + 1)..].Split('.')).ToList();
+        var code = $"namespace {string.Join('.', all[0][..end].Split('.').Select(p => "@" + p))} {{ {Classes(all[0][(end + 1)..], inner)} }}";
+        return CSharpCompilation.Create("nex.declared." + all[0], [CSharpSyntaxTree.ParseText(code)], Platform.Framework,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)).ToMetadataReference();
+
+        static string Classes(string name, IEnumerable<string[]> inner)
+        {
+            var members = inner.GroupBy(path => path[0], path => path[1..]).Select(g => Classes(g.Key, g.Where(path => path.Length > 0)));
+            var forms = Enumerable.Range(1, MaxArity).Select(n => $"public class @{name}<{string.Join(", ", Enumerable.Range(0, n).Select(i => $"T{i}"))}> {{ }}");
+            return $"public class @{name} {{ {string.Concat(members)} }} {string.Concat(forms)}";
+        }
     }
 
     public SourceFile? File(SyntaxTree tree) => _byTree.GetValueOrDefault(tree).File;

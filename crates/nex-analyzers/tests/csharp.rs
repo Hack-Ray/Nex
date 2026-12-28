@@ -2364,3 +2364,71 @@ fn declared_interfaces_and_derived_classes_with_their_own_forms() {
         assert_eq!(results[2 * i].fragments.len(), 1, "{body}");
     }
 }
+
+/// Each code is a project with `using Shop.Data`. `Vendor` is missing too.
+fn declared_in(calls: &[SqlCall], cases: &[(&str, usize)]) {
+    let files: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (code, _))| {
+            [
+                (format!("s{i}/A.cs"), format!("using Shop.Data; {code}")),
+                (format!("s{i}/Shop.csproj"), SHOP.1.to_owned()),
+            ]
+        })
+        .collect();
+    let files: Vec<_> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let results = analyze_with(&files, calls);
+    for (i, (code, count)) in cases.iter().enumerate() {
+        assert_eq!(results[2 * i].fragments.len(), *count, "{code}");
+    }
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_methods_come_after_those_of_a_derived_class() {
+    let cases = [
+        // It may fit, since nothing tells the type of the second argument.
+        ("class Dao : DbHelper { public void RunSql(string name, object o) { } } class A { void M() { new Dao().RunSql(\"SELECT 1\", Vendor.Make()); } }", 0),
+        ("class Dao : DbHelper { public void RunSql(string name, object o) { } void M() { RunSql(\"SELECT 1\", Vendor.Make()); } }", 0),
+        ("class Dao : DbHelper { public void RunSql<T>(string name, T o) { } void M() { RunSql(\"SELECT 1\", Vendor.Make()); } }", 0),
+        ("class Dao : DbHelper { public void RunSql(string name, params int[] o) { } void M() { RunSql(\"SELECT 1\", 1, Vendor.Make()); } }", 0),
+        ("class Dao : DbHelper { void M() { RunSql(\"SELECT 1\", Vendor.Make()); void RunSql(string name, object o) { } } }", 0),
+        // These hide the others even if they do not fit.
+        ("class Dao : DbHelper { void M() { RunSql(\"SELECT 1\"); void RunSql(int id) { } } }", 0),
+        ("class Dao : DbHelper { class In { void RunSql(int id) { } void M() { RunSql(\"SELECT 1\"); } } }", 0),
+        // It cannot fit.
+        ("class Dao : DbHelper { public void RunSql(int id) { } void M() { RunSql(\"SELECT 1\"); } }", 1),
+        ("class Dao : DbHelper { public void RunSql(string name, object o) { } void M() { RunSql(\"SELECT 1\"); } }", 1),
+        ("class Dao : DbHelper { public void RunSql(string name, int id) { } void M() { RunSql(\"SELECT 1\", \"x\"); } }", 1),
+        ("class Dao : DbHelper { public void RunSql(string name, int id) { } void M() { RunSql(\"SELECT 1\", other: 1); } }", 1),
+        ("class Dao : DbHelper { class In { void M() { RunSql(\"SELECT 1\"); } } }", 1),
+    ];
+    for name in ["Shop.Data.DbHelper", "DbHelper"] {
+        declared_in(&[declare(name, &["RunSql"], 0)], &cases);
+    }
+}
+
+#[test]
+#[ignore = "needs the .NET worker"]
+fn declared_types_in_nullable_constraints_and_in_other_types() {
+    let calls = [
+        declare("Shop.Data.DbHelper", &["RunSql"], 0),
+        declare("Shop.Outer", &["RunSql"], 0),
+        declare("Shop.Outer.Sql", &["RunSql"], 0),
+        declare("Shop.Outer.Deep.Sql", &["RunSql"], 0),
+    ];
+    let run = "RunSql(\"SELECT 1\");";
+    let codes = [
+        format!("class A {{ void M<T>(T t) where T : DbHelper? {{ t.{run} }} }}"),
+        format!("class A {{ void M<T>(T t) where T : class, DbHelper? {{ t.{run} }} }}"),
+        format!("class A {{ void M<T>(T t) where T : Shop.Data.DbHelper? {{ t.{run} }} }}"),
+        format!("class B {{ public virtual void M<T>(T t) where T : class, DbHelper {{ }} }} class A : B {{ public override void M<T>(T t) {{ t.{run} }} }}"),
+        format!("class A {{ void M() {{ Shop.Outer.{run} }} }}"),
+        format!("class A {{ void M() {{ Shop.Outer.Sql.{run} }} }}"),
+        format!("class A {{ void M() {{ Shop.Outer.Deep.Sql.{run} }} }}"),
+        format!("class A {{ void M(Shop.Outer.Sql s) {{ s.{run} }} }}"),
+    ];
+    let cases: Vec<_> = codes.iter().map(|code| (code.as_str(), 1)).collect();
+    declared_in(&calls, &cases);
+}
