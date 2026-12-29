@@ -18,6 +18,9 @@ internal sealed class TextValue
     /// <summary>Stands for a part that is not known. No text has it: Unicode reserves it for use inside of programs.</summary>
     private const char Hole = '\uFDD0';
 
+    /// <summary>Stands for a number that is not known. It brings no names or clauses.</summary>
+    private const char Number = '\uFDD1';
+
     private readonly List<Part> _parts;
 
     private TextValue(List<Part> parts) => _parts = parts;
@@ -26,9 +29,11 @@ internal sealed class TextValue
 
     public static TextValue Unknown(int line) => Of(Hole.ToString(), line);
 
+    public static TextValue UnknownNumber(int line) => Of(Number.ToString(), line);
+
     public static TextValue Literal(SyntaxToken token, string text, SourceFile file) => new([LiteralPart(token, text, file)]);
 
-    public bool IsWhole => !Text.Contains(Hole);
+    public bool IsWhole => !Text.AsSpan().ContainsAny(Hole, Number);
 
     /// <summary>Whether anything of it is known that can matter.</summary>
     public bool IsKnown => Text.Any(char.IsLetter);
@@ -45,11 +50,16 @@ internal sealed class TextValue
     {
         if (_parts is [{ Text: "" }])
             return other;
-        // Two parts that are not known are one.
-        var rest = _parts[^1].Text.EndsWith(Hole) && other._parts[0].Text.StartsWith(Hole)
-            ? other._parts.Skip(1).Prepend(other._parts[0] with { Text = other._parts[0].Text[1..] })
-            : other._parts;
-        return new([.. _parts, .. rest.Where(p => p.Text.Length > 0)]);
+        var (first, rest) = (_parts, other._parts);
+        // Two parts that are not known are one. It is a number only if both are.
+        if (first[^1].Text is [.., (Hole or Number) and var end] && rest[0].Text is [(Hole or Number) and var start, ..])
+        {
+            if (end == Hole || start == Number)
+                rest = [rest[0] with { Text = rest[0].Text[1..] }, .. rest.Skip(1)];
+            else
+                first = [.. first.SkipLast(1), first[^1] with { Text = first[^1].Text[..^1] }];
+        }
+        return new([.. first.Where(p => p.Text.Length > 0), .. rest.Where(p => p.Text.Length > 0)]);
     }
 
     /// <summary>
@@ -117,7 +127,7 @@ internal sealed class TextValue
                 if (last == '\n' || (last == '\r' && now != '\n'))
                     (row, hasWord) = (line, false);
                 // The part has no line of its own before this, so it still is at its first one.
-                if (line != row && end == "" && hasWord && now is not (Hole or '\r' or '\n')
+                if (line != row && end == "" && hasWord && now is not (Hole or Number or '\r' or '\n')
                     && (last == ' ' || now == ' ' || Alone.Contains(last) || Alone.Contains(now)))
                 {
                     (row, hasWord) = (line, false);

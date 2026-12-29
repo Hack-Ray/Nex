@@ -48,10 +48,15 @@ internal static partial class TSqlAnalyzer
     /// <summary>Stands for a part that the program around the text did not show.</summary>
     private const char Hole = '\uFDD0';
 
+    /// <summary>Such a part of which the program shows that it is a number.</summary>
+    private const char Number = '\uFDD1';
+
     /// <summary>
     /// What such a part can be: a value or name, a condition, a number, or whole clauses.
     /// </summary>
     private static readonly string[] Forms = [Walker.Unknown, Walker.Unknown + "=1", "0", ""];
+
+    private const int NumberForm = 2;
 
     private const int MaxAttempts = 200;
 
@@ -61,20 +66,21 @@ internal static partial class TSqlAnalyzer
     /// </summary>
     private static void ParseParts(string text, Walker walker)
     {
-        var parts = text.Split(Hole);
+        var parts = text.Split(Hole, Number);
+        var isNumber = text.Where(c => c is Hole or Number).Select(c => c == Number).ToArray();
         var isTried = new HashSet<string>();
         // The furthest one comes first, then the one that was found first.
         var open = new PriorityQueue<IEnumerator<int[]>, (int Position, int Order)>();
         ParseError? first = null;
-        var next = new int[parts.Length - 1];
+        var next = Array.ConvertAll(isNumber, n => n ? NumberForm : 0);
         while (true)
         {
             if (isTried.Add(string.Join(',', next)))
             {
-                if (Attempt(parts, next, walker) is not { } failed)
+                if (Attempt(parts, next, isNumber, walker) is not { } failed)
                     return;
                 first ??= failed.Error;
-                open.Enqueue(Changes(parts, next, failed.Last).GetEnumerator(), (-failed.Position, isTried.Count));
+                open.Enqueue(Changes(parts, next, isNumber, failed.Last).GetEnumerator(), (-failed.Position, isTried.Count));
             }
             while (open.TryPeek(out var changes, out _) && !changes.MoveNext())
                 open.Dequeue();
@@ -89,9 +95,9 @@ internal static partial class TSqlAnalyzer
     /// Most likely the last part before the error caused it. The parser can also blame the
     /// start of what a later part does not fit into.
     /// </summary>
-    private static IEnumerable<int[]> Changes(string[] parts, int[] forms, int last)
+    private static IEnumerable<int[]> Changes(string[] parts, int[] forms, bool[] isNumber, int last)
     {
-        foreach (var part in new[] { last, last + 1, last - 1 }.Where(p => p >= 0 && p < forms.Length))
+        foreach (var part in new[] { last, last + 1, last - 1 }.Where(p => p >= 0 && p < forms.Length && !isNumber[p]))
         {
             for (var form = 0; form < Forms.Length; form++)
             {
@@ -109,7 +115,7 @@ internal static partial class TSqlAnalyzer
     /// Null when there is no error. Otherwise also the last part before it, and its position
     /// without what stands for the parts.
     /// </returns>
-    private static (ParseError Error, int Last, int Position)? Attempt(string[] parts, int[] forms, Walker walker)
+    private static (ParseError Error, int Last, int Position)? Attempt(string[] parts, int[] forms, bool[] isNumber, Walker walker)
     {
         var whole = new StringBuilder(parts[0]);
         var holes = new List<(int Start, int End)>();
@@ -126,14 +132,14 @@ internal static partial class TSqlAnalyzer
             return (error, holes.FindLastIndex(h => h.Start <= error.Offset), error.Offset - added);
         }
         walker.HasUnknownStart = Enumerable.Range(0, forms.Length).Any(i => StartsStatement(parts, i));
-        walker.HasUnknownClauses = forms.Any(f => Forms[f] == "")
-            || script.ScriptTokenStream.Any(t => t.TokenType == TSqlTokenType.Identifier && t.Text.IndexOf(Walker.Unknown, StringComparison.Ordinal) > 0);
+        walker.Omitted = [.. holes.Where((h, i) => !isNumber[i] && h.Start == h.End).Select(h => h.Start),
+            .. script.ScriptTokenStream.Where(t => t.TokenType == TSqlTokenType.Identifier && t.Text.IndexOf(Walker.Unknown, StringComparison.Ordinal) > 0).Select(t => t.Offset)];
         script.Accept(new CutNames(whole.ToString(), holes));
         var lists = new Lists(whole.ToString(), holes);
         script.Accept(lists);
         walker.HasUnknownStart |= lists.HasUnknown;
         walker.Whole = whole.ToString();
-        walker.Parts = holes.Where(h => !script.ScriptTokenStream.Any(t => t.TokenType is TSqlTokenType.AsciiStringLiteral or TSqlTokenType.UnicodeStringLiteral
+        walker.Clauses = holes.Where((h, i) => !isNumber[i] && !script.ScriptTokenStream.Any(t => t.TokenType is TSqlTokenType.AsciiStringLiteral or TSqlTokenType.UnicodeStringLiteral
             or TSqlTokenType.SingleLineComment or TSqlTokenType.MultilineComment
             && t.Offset < h.Start && t.Offset + t.Text.Length > h.End)).ToList();
         script.Accept(walker);
@@ -207,7 +213,7 @@ internal static partial class TSqlAnalyzer
 
     private static void Parse(string text, Walker walker)
     {
-        if (text.Contains(Hole))
+        if (text.AsSpan().ContainsAny(Hole, Number))
         {
             ParseParts(text, walker);
             return;
@@ -329,14 +335,17 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
     /// <summary>A name without a schema may be a common table expression that is not here.</summary>
     public bool HasUnknownStart { get; set; }
 
-    /// <summary>What an UPDATE or DELETE writes to may be an alias from a clause that is not here.</summary>
-    public bool HasUnknownClauses { get; set; }
+    /// <summary>
+    /// Where an unknown part was left out, or goes on with a name. It can be a clause that
+    /// says what an UPDATE or DELETE writes to.
+    /// </summary>
+    public IReadOnlyList<int> Omitted { get; set; } = [];
 
     /// <summary>The text with what stands for the unknown parts, to look at what is next to one.</summary>
     public string Whole { get; set; } = "";
 
-    /// <summary>Where the unknown parts are, without those in a quoted text or a comment.</summary>
-    public IReadOnlyList<(int Start, int End)> Parts { get; set; } = [];
+    /// <summary>Where the unknown parts are that can be clauses: no number, and not in a quoted text or a comment.</summary>
+    public IReadOnlyList<(int Start, int End)> Clauses { get; set; } = [];
 
     private const string DefaultSchema = "dbo";
     private static readonly string[] Tables = ["table", "view", "synonym"];
@@ -748,7 +757,7 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
             Report("ambiguous_target", $"{Join(name)} does not stand for exactly one table", name.StartLine);
         else if (found.Name is { } table)
             Refer("WRITES", Tables, table, name.StartLine,
-                canBeAlias is { } isUnknown && (isUnknown || HasUnknownClauses) && source == named && name.Identifiers.Count == 1);
+                canBeAlias is { } isUnknown && isUnknown && source == named && name.Identifiers.Count == 1);
     }
 
     /// <summary>
@@ -758,11 +767,14 @@ internal sealed class Walker(string? database) : TSqlFragmentVisitor
     private bool CanSayTarget(UpdateDeleteSpecificationBase node, TSqlFragment last)
     {
         static int End(TSqlFragment? of) => of is null ? 0 : of.StartOffset + of.FragmentLength;
+        // No FROM of the statement can follow its WHERE.
+        if (Omitted.Any(o => node.WhereClause is not { } where || (o >= node.StartOffset && o < where.StartOffset)))
+            return true;
         if (node.FromClause is { } from)
-            return Parts.Any(p => p.Start >= from.StartOffset && p.Start <= End(from));
+            return Clauses.Any(p => p.Start >= from.StartOffset && p.Start <= End(from));
         var end = Math.Max(End(last), Math.Max(End(node.OutputClause), End(node.OutputIntoClause)));
         // After `@`, a part is the name of a variable.
-        var parts = Parts.Where(p => p.Start > node.StartOffset && Whole[p.Start - 1] != '@');
+        var parts = Clauses.Where(p => p.Start > node.StartOffset && Whole[p.Start - 1] != '@');
         if (node.WhereClause is null)
             return parts.Any(p => p.End >= end && (p.Start <= end || string.IsNullOrWhiteSpace(Whole[end..p.Start])));
         // Before a WHERE, only a part that the statement does not need can be a clause.

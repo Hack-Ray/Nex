@@ -77,7 +77,7 @@ internal sealed class TextFlow(Solution solution, SourceFile file, SemanticModel
     private Texts Read(ExpressionSyntax expression, ExpressionSyntax whole, State state, int depth)
     {
         var line = LineOf(expression);
-        var unknown = Texts.Of(TextValue.Unknown(line));
+        var unknown = Texts.Of(IsNumber(expression) ? TextValue.UnknownNumber(line) : TextValue.Unknown(line));
         if (depth > MaxDepth)
             return unknown;
         Texts Next(ExpressionSyntax inner) => Read(inner, whole, state, depth + 1);
@@ -150,6 +150,18 @@ internal sealed class TextFlow(Solution solution, SourceFile file, SemanticModel
     }
 
     private int LineOf(SyntaxNode node) => file.LineAt(node.SpanStart);
+
+    /// <summary>A number, or the text of one without a format.</summary>
+    private bool IsNumber(ExpressionSyntax expression)
+    {
+        if (expression is InvocationExpressionSyntax { ArgumentList.Arguments.Count: 0, Expression: MemberAccessExpressionSyntax { Name.Identifier.ValueText: "ToString" } access })
+            expression = access.Expression;
+        var (type, converted) = (model.GetTypeInfo(expression).Type, model.GetTypeInfo(expression).ConvertedType);
+        if (type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T, TypeArguments: [var inner] })
+            type = inner;
+        // The text gets the name of an enum value.
+        return converted?.TypeKind != TypeKind.Enum && type?.TypeKind != TypeKind.Enum && type?.SpecialType is >= SpecialType.System_SByte and <= SpecialType.System_Double;
+    }
 
     private static bool IsText(ITypeSymbol? type) => type?.SpecialType == SpecialType.System_String;
 

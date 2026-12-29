@@ -20,7 +20,8 @@ internal static partial class SqlText
 
     public static bool Is(string text)
     {
-        text = Hidden().Replace(text, m => m.Value[0] == '\'' ? "''" : " ");
+        // What an unknown part is does not matter here.
+        text = Hidden().Replace(text.Replace('\uFDD1', '\uFDD0'), m => m.Value[0] == '\'' ? "''" : " ");
         // One space each keeps the patterns below simple and fast.
         text = Space().Replace(Start().Replace(text, ""), " ");
         if (!Statement().IsMatch(text) || Sentence().IsMatch(text))
